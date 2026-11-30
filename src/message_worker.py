@@ -774,11 +774,12 @@ class MessageJobProcessor:
         the review page enables it) is read by AI, in the background, after the
         trusted card has already been delivered. Nothing here changes job state.
         """
-        fallback_reply = mask_sensitive_operation_data(format_execution_result(result))
         try:
             plan = parse_plan(pending_job.plan_json, max_steps=self._config.muliu.max_steps)
         except (AttributeError, MuliuPlanError):
             plan = None
+        is_gmt = plan is not None and any(step.path == GMT_TAB_PATH for step in plan.steps)
+        fallback_reply = mask_sensitive_operation_data(format_execution_result(result, show_muliu_hint=not is_gmt))
         if plan is not None and any(step.path in {GMT_TAB_PATH, GVG_QUERY_PATH, GVG_TOPOLOGY_PATH} for step in plan.steps):
             # Use verified per-server outcomes even when the requester chose a summary-only card.
             details = [clean_muliu_execution_log(step.log) for step in result.step_results]

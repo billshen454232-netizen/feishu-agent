@@ -393,7 +393,7 @@ def build_job_failure_card(error: str) -> dict[str, object]:
     )
 
 
-def format_execution_result(result: MuliuExecutionResult) -> str:
+def format_execution_result(result: MuliuExecutionResult, *, show_muliu_hint: bool = True) -> str:
     if result.succeeded:
         lines = ["✅ 执行完成：{}".format(result.summary), ""]
     elif result.result_unknown:
@@ -429,7 +429,7 @@ def format_execution_result(result: MuliuExecutionResult) -> str:
             "",
         ])
 
-    if not result.step_results and not result.succeeded and not result.result_unknown:
+    if show_muliu_hint and not result.step_results and not result.succeeded and not result.result_unknown:
         lines.append("Muliu 尚未开始执行任何步骤。")
 
     return mask_sensitive_operation_data("\n".join(lines).rstrip())

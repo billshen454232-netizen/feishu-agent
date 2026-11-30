@@ -169,6 +169,75 @@ async def test_gmt_bot_previews_requires_requester_confirmation_and_verifies_wri
         assert "赛季 10，剧本 16" in result.step_results[0].log
 
 
+@pytest.mark.parametrize(("failure_path", "status", "reason"), [
+    ("/login", None, "GMT 读取登录页超时。"),
+    ("/api/login", 403, "GMT 提交登录失败（HTTP 403）。"),
+    (PAGE, 302, "GMT 读取选服列表页失败（HTTP 302）。"),
+    (QUERY, 503, "GMT 查询单服记录失败（HTTP 503）。"),
+])
+def test_gmt_preflight_reports_stage_without_private_response(failure_path, status, reason):
+    def handle(request):
+        path = request.url.path
+        assert path != UPDATE
+        if path == failure_path:
+            if status is None:
+                raise httpx.ReadTimeout("private transport detail", request=request)
+            return httpx.Response(status, text="private response body")
+        if path == "/login":
+            return httpx.Response(200)
+        if path == "/api/login":
+            return httpx.Response(200, json={"code": 0})
+        return httpx.Response(200, text='<meta name="csrf-token" content="fixture">')
+
+    region = "overseas"
+    origin = "https://gmt.example.test"
+    config = replace(make_config(), gmt_origins={region: origin})
+    contracts = MuliuScriptCatalog(CONFIG / "muliu_script_catalog.md").read_call_contracts()
+    resolver = MuliuPlanRouteResolver(str(CONFIG / "server_environments.json"), contracts)
+    worker = MuliuWorker(config, MuliuFirewall(config.muliu, contracts), RecordingGatewayClient(), resolver)
+    plan = MuliuPlan("修改 GMT 页签", [MuliuStep(GMT_TAB_PATH, ["preview", "5202", "10", "17"], "预检")])
+    with httpx.Client(base_url=origin, transport=httpx.MockTransport(handle)) as http:
+        worker._gmt_clients[region] = GmtClient(http)
+        result = worker._execute_gmt_tab(plan, region)
+    assert result.failed_step_number == 1
+    assert result.failure_reason == reason
+
+
+@pytest.mark.parametrize(("location", "relogin"), [
+    ("/", True),
+    ("http://gmt.example.test/", True),
+    ("https://gmt.example.test/login", True),
+    ("http://other.example.test/", False),
+    ("https://gmt.example.test/elsewhere", False),
+])
+def test_gmt_refreshes_expired_session_at_configured_https_origin(location, relogin):
+    requests = []
+
+    def handle(request):
+        requests.append((request.method, request.url.path))
+        assert request.url.scheme == "https" and request.url.host == "gmt.example.test"
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"Location": location})
+        assert "session=expired" not in request.headers.get("cookie", "")
+        if request.url.path == "/api/login":
+            return httpx.Response(200, json={"code": 0})
+        return httpx.Response(200, text='<meta name="csrf-token" content="fresh">')
+
+    with httpx.Client(base_url="https://gmt.example.test", follow_redirects=True,
+                      transport=httpx.MockTransport(handle)) as http:
+        client = GmtClient(http)
+        client._csrf = "expired"
+        http.cookies.set("session", "expired", domain="gmt.example.test")
+        if relogin:
+            client.ensure_session("fixture", "fixture")
+            assert client._csrf == "fresh"
+            assert requests == [("GET", PAGE), ("GET", "/login"), ("POST", "/api/login"), ("GET", PAGE)]
+        else:
+            with pytest.raises(httpx.HTTPStatusError):
+                client.ensure_session("fixture", "fixture")
+            assert requests == [("GET", PAGE)]
+
+
 def test_gmt_tab_routes_only_to_registered_test_servers():
     contracts = MuliuScriptCatalog(CONFIG / "muliu_script_catalog.md").read_call_contracts()
     resolver = MuliuPlanRouteResolver(str(CONFIG / "server_environments.json"), contracts)

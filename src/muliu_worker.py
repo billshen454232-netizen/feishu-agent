@@ -19,7 +19,7 @@ from .server_manager import ROUTE_API, ROUTES, ServerManagerClient, ServerManage
 from .baye_check import BayeCheckCoordinator, BayeCheckError, BayeCheckSubmitUnknown
 from .muliu_executor import MuliuStepResult
 from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
-from .gmt_server_tab import GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE
+from .gmt_server_tab import GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
 from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope
 from .worker_protocol import serialize_execution_result
 
@@ -313,8 +313,20 @@ class MuliuWorker:
             return MuliuExecutionResult(summary=plan.summary, step_results=[], result_unknown_reason=str(exc))
         except GmtError as exc:
             reason = str(exc)
-        except (httpx.HTTPError, ValueError):
-            reason = "GMT 登录或预检失败。"
+        except httpx.HTTPError as exc:
+            request = exc.response.request if isinstance(exc, httpx.HTTPStatusError) else exc.request
+            stage = {
+                "/login": "读取登录页",
+                "/api/login": "提交登录",
+                GMT_PAGE: "读取选服列表页",
+                GMT_QUERY: "查询单服记录",
+            }.get(request.url.path, "预检请求")
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = f"GMT {stage}失败（HTTP {exc.response.status_code}）。"
+            elif isinstance(exc, httpx.TimeoutException):
+                reason = f"GMT {stage}超时。"
+            else:
+                reason = f"GMT {stage}失败（{type(exc).__name__}）。"
         else:
             return MuliuExecutionResult(summary=plan.summary, step_results=[
                 MuliuStepResult(1, step.description, step.path, step.args, True, log),

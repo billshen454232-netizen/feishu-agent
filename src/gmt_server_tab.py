@@ -82,12 +82,15 @@ class GmtClient:
             headers={"Referer": str(self.http.base_url.join("/login"))},
         )
         response.raise_for_status()
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GmtError("GMT 登录接口返回的内容无法解析。") from exc
         if not isinstance(data, dict) or data.get("code") != 0:
             raise GmtError("GMT 登录未成功。")
 
     def load_csrf(self) -> str:
-        response = self.http.get(PAGE)
+        response = self.http.get(PAGE, follow_redirects=False)
         response.raise_for_status()
         page = ListPage()
         page.feed(response.text)
@@ -124,7 +127,12 @@ class GmtClient:
                 self.load_csrf()
                 return
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in {302, 303} or exc.response.headers.get("location") not in {"/", "/login"}:
+                # The GMT proxy may advertise an absolute HTTP redirect for an expired session.
+                # Use it only as a signal to log in again at the configured origin.
+                base = self.http.base_url
+                login_origins = ("", str(base).rstrip("/"), str(base.copy_with(scheme="http")).rstrip("/"))
+                login_redirects = {origin + path for origin in login_origins for path in ("/", "/login")}
+                if exc.response.status_code not in {302, 303} or exc.response.headers.get("location") not in login_redirects:
                     raise
             self.http.cookies.clear()
             self._csrf = ""
