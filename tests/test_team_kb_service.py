@@ -215,6 +215,39 @@ def _kb(tmp_path):
     return kb
 
 
+def test_configured_upload_groups_reload_on_next_request(tmp_path, monkeypatch):
+    import threading
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    kb = _kb(tmp_path)
+    config = tmp_path / "groups.json"
+    monkeypatch.setattr(server.Handler, "kb", kb)
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/groups"
+    payload = {"uploader": "tester", "group": "海外组", "files": [{"name": "用例.md", "content": _b64(TABLE)}]}
+    try:
+        with urlopen(url, timeout=5) as response:
+            assert json.load(response)["groups"] == ["系统组", "赛季组", "国服", "其他"]
+        assert not kb.upload(payload)["ok"]
+        config.write_text(json.dumps(["赛季组", "海外组"]), encoding="utf-8")
+        with urlopen(url, timeout=5) as response:
+            assert json.load(response)["groups"] == ["赛季组", "海外组"]
+            assert response.headers["Cache-Control"] == "no-store"
+        assert kb.upload(payload)["files"][0]["path"] == "海外组/用例.md"
+        config.write_text(json.dumps(["../逃逸"]), encoding="utf-8")
+        with pytest.raises(HTTPError) as error:
+            urlopen(url, timeout=5)
+        assert error.value.code == 503
+        assert not kb.upload(payload)["ok"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
 def test_upload_stores_rebuilds_and_becomes_searchable(tmp_path):
     kb = _kb(tmp_path)
     result = kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "唐黎艳",
@@ -334,6 +367,19 @@ def test_card_input_is_masked_compact_and_p0_first():
     assert cards.card_input("---\ntitle: \"说明\"\n---\n只有文字\n") is None
 
 
+def test_card_samples_identify_the_parent_module_when_submodule_names_match():
+    text = (
+        '| 模块 | 二级模块 | 分级 | 测试项 | 预期结果 |\n'
+        '| --- | --- | --- | --- | --- |\n'
+        '| 存盘 | 基础 | P0 | 保存战报 | 写入成功 |\n'
+        '| 科技 | 基础 | P1 | 保存战报 | 写入成功 |\n'
+    )
+    stored, _ = normalize.normalize(text, title_fallback="战斗", group="战斗组", owner="测试员", extra_meta={})
+    _, summary = cards.card_input(stored)
+    assert "- [P0] 存盘 / 基础｜保存战报" in summary
+    assert "- [P1] 科技 / 基础｜保存战报" in summary
+
+
 def test_card_input_skips_spilled_rows_and_counts_rows_when_the_header_was_not_recognised():
     spilled = TABLE + "| 2.停起服 | 数据存盘 |  |  |  | x |  |  |\n| （第4天中午12点前） | 初始状态 | ui |  | 点击 | y |  |  |\n"
     _, summary = cards.card_input(normalize.normalize(spilled, title_fallback="x", group="赛季组", owner="a", extra_meta={})[0])
@@ -418,6 +464,61 @@ class FakeAI:
         return cards.clean_card(REPLY, title), "fake-model"
 
 
+def test_structured_import_matches_sections_and_resumes_without_publishing_partial_batch(tmp_path):
+    kb = _kb(tmp_path)
+    document = """# 战斗组总文档
+
+## 赛季导航
+说明
+## 来源编号
+B01 示例
+## S6/W3 赛季示例
+### 功能与分工
+- 纯索引
+### S6/W3 赛季示例｜存盘｜测试员｜历史用例
+来源：示例。本组 1 条。
+- **S6｜测试员｜存盘｜B01 第2行**　模块：存盘；测试项：保存战报；预期结果：保存成功
+### S6/W3 赛季示例｜实验矩阵｜待确认｜补充对照实验
+来源：示例。本组 1 条。
+- **S6｜待确认｜实验矩阵｜B01 第3行**　开放问题：观测是否一致；观测指标：战报
+"""
+    ai = FakeAI()
+    original_generate = ai.generate
+
+    def fail_second(title, summary):
+        if title == "实验矩阵":
+            raise cards.CardError("fixture failure")
+        return original_generate(title, summary)
+
+    ai.generate = fail_second
+    kb.cards = server.CardWorker(kb, ai)
+    queued = []
+    kb.cards.enqueue = queued.append
+    payload = {"uploader": "tester", "group": "赛季组", "files": [{"name": "总文档.md", "content": _b64(document.replace("\n", "\r\n"))}]}
+    item = kb.upload(payload)["files"][0]
+    identifier = item["import_id"]
+    manifest = tmp_path / "inbox" / "_imports" / identifier / "state.json"
+    assert item["status"] == "queued" and item["cases"] == 2
+    assert queued == ["@import:" + identifier]
+
+    kb.cards.process_import(identifier)
+    assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "failed"
+    assert not list((tmp_path / "cases").rglob("*.md"))
+    assert len(ai.calls) == 1
+
+    ai.generate = original_generate
+    assert kb.upload(payload)["files"][0]["import_id"] == identifier
+    kb.cards.process_import(identifier)
+    assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "done"
+    assert len(ai.calls) == 2 and "观测指标：战报" in ai.calls[1]
+    expected = {"赛季组/测试员/S6-存盘-测试员.md", "赛季组/待确认/S6-实验矩阵-待确认.md"}
+    for area in ("cases", "cards", "site"):
+        assert {path.relative_to(tmp_path / area).as_posix() for path in (tmp_path / area).rglob("*.md")} >= expected
+    assert {feature["path"] for feature in kb.index.features} == expected
+    assert len(kb.index.rows) == 2
+    assert kb.upload(payload)["files"][0]["import_id"] == identifier and len(queued) == 2
+
+
 def test_upload_queues_an_ai_card_that_becomes_searchable(tmp_path):
     kb = _kb(tmp_path)
     kb.cards = server.CardWorker(kb, FakeAI())
@@ -433,6 +534,12 @@ def test_upload_queues_an_ai_card_that_becomes_searchable(tmp_path):
     assert (tmp_path / "cards/赛季组/唐黎艳/浮桥用例集.md").read_text(encoding="utf-8").startswith("功能名：浮桥 用例集\n")
     assert kb.index.search("浮桥")["features"][0]["summary"] == "同盟可建造和拆除的浮桥。"
     assert "> 同盟可建造和拆除的浮桥。" in (tmp_path / "site/赛季组/唐黎艳/浮桥用例集.md").read_text(encoding="utf-8")
+
+    unchanged = kb.upload({"uploader": "另一位上传人", "group": "赛季组", "owner": "唐黎艳",
+                           "files": [{"name": "浮桥用例集.md", "content": _b64(TABLE)}]})
+    assert unchanged["files"][0]["status"] == "unchanged"
+    assert queued == ["赛季组/唐黎艳/浮桥用例集.md"]
+    assert len(kb.cards.ai.calls) == 1
 
 
 def test_card_is_dropped_when_the_case_changed_during_the_ai_call(tmp_path):

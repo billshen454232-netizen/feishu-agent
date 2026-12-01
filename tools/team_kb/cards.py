@@ -45,6 +45,8 @@ PROMPT = """你是游戏测试组的资料整理员。我会给你一个「功�
 4. 使用简体中文；术语保持原文写法（如「霸业」「剧本9」「军令」）。
 5. 只输出卡片本身，不要任何解释、前言或总结，不要用代码块包裹。
 6. 摘要里的 *** 是打码，不要还原或猜测被打码的内容。
+7. 只有模块名、没有样例覆盖的模块，测试关注点只写「模块名：二级模块列表」，没有二级模块就只写模块名。具体测试行为必须有对应样例支持。
+8. 一句话和简介仅使用样例或模块结构中已有的说法。模块名本身不足以推断流程，比如「存盘」不足以推出「重新登录」，「科技」不足以推出「科技树」。
 
 卡片格式（字段名和顺序不能改）：
 
@@ -52,7 +54,7 @@ PROMPT = """你是游戏测试组的资料整理员。我会给你一个「功�
 一句话：<这个功能是什么，30 字以内>
 简介：<2–3 句：功能的玩法/机制，以及这份用例主要验证哪些方面>
 测试关注点：
-- <3–6 条，来自模块结构，每条一句>
+- <3–6 条，每条一句。依据规则 7 写测试关注点，只有模块结构时写原有模块名和二级模块名。>
 关键词：<8–15 个，用顿号分隔；包含功能名、主要模块名、测试人员可能使用的同义说法>
 典型问题：
 - <3 条测试人员可能会问机器人、且能用这份用例回答的问题，例如「XX 开启条件是什么」「XX 有哪些 P0 用例」>
@@ -93,8 +95,13 @@ def card_input(stored: str) -> Optional[Tuple[str, str]]:
     seen = set()
     for record in sorted(records, key=lambda r: (LEVEL_ORDER.get(r.get("分级", ""), 3), not r.get("预期结果"))):
         item = record.get("测试项") or record.get("执行步骤") or record.get("前置条件") or ""
-        line = "- [{}] {}｜{}｜预期：{}".format(record.get("分级", ""), record.get("二级模块") or record.get("模块", ""),
-                                              item[:80], record.get("预期结果", "")[:80])
+        module = record.get("模块") or "（未写模块）"
+        submodule = record.get("二级模块")
+        module_path = f"{module} / {submodule}" if submodule else module
+        line = "- [{}] {}｜{}｜预期：{}".format(record.get("分级", ""), module_path, item[:80], record.get("预期结果", "")[:80])
+        original = record.get("附加:原始记录")
+        if original and not record.get("预期结果"):
+            line += "｜原表记录：" + original[:240]
         if line not in seen:
             seen.add(line)
             lines.append(line)

@@ -30,18 +30,30 @@
   <form id="f">
     <label>上传人 <span class="hint">（必填，会记录在版本历史里）</span></label>
     <input type="text" id="uploader" maxlength="20" required>
-    <label>组别</label>
-    <select id="group"><option>系统组</option><option>赛季组</option><option>国服</option><option>其他</option></select>
+    <label for="group">组别</label>
+    <select id="group" required disabled><option value="">正在加载组别…</option></select>
     <label>测试（作者） <span class="hint">（默认同上传人；替别人上传时填原作者）</span></label>
     <input type="text" id="owner" maxlength="20">
     <label>文件</label>
     <input type="file" id="files" accept=".md" multiple required>
-    <br><button type="submit" id="go">上传</button>
+    <br><button type="submit" id="go" disabled>上传</button>
   </form>
   <div id="out"></div>
   <script>
     var $ = function (id) { return document.getElementById(id); };
     $('uploader').value = localStorage.getItem('kb-uploader') || '';
+    var groupSelect = $('group');
+    fetch('api/groups', {cache: 'no-store'}).then(function (response) {
+      if (!response.ok) throw new Error('groups unavailable');
+      return response.json();
+    }).then(function (data) {
+      groupSelect.options.length = 0;
+      data.groups.forEach(function (name) { groupSelect.add(new Option(name, name)); });
+      groupSelect.disabled = false;
+      $('go').disabled = false;
+    }).catch(function () {
+      groupSelect.options[0] = new Option('组别加载失败，请刷新重试', '');
+    });
     function esc(s) { return String(s || '').replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
     function read(file) {
       return new Promise(function (resolve, reject) {
@@ -55,7 +67,25 @@
         r.readAsArrayBuffer(file);   // raw bytes: the server detects UTF-8 / GBK
       });
     }
-    var LABEL = {added: '新增', updated: '已更新', unchanged: '无变化', rejected: '已拒绝', held: '待审核'};
+    var LABEL = {added: '新增', updated: '已更新', unchanged: '无变化', rejected: '已拒绝', held: '待审核', queued: '正在导入'};
+    function showImportProgress(id, element) {
+      fetch('api/imports/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (response) {
+        if (!response.ok) throw new Error('import status unavailable');
+        return response.json();
+      }).then(function (state) {
+        if (!element.isConnected) return;
+        if (state.status === 'done') {
+          element.textContent = '已入库 ' + state.total + ' 份资料';
+        } else if (state.status === 'failed') {
+          element.textContent = state.error || '导入未完成';
+        } else {
+          element.textContent = '已备齐 ' + state.ready + ' / ' + state.total + ' 张卡片';
+          setTimeout(function () { if (element.isConnected) showImportProgress(id, element); }, 3000);
+        }
+      }).catch(function () {
+        element.textContent = '暂时无法获取导入进度';
+      });
+    }
     $('f').addEventListener('submit', function (e) {
       e.preventDefault();
       var uploader = $('uploader').value.trim();
@@ -67,13 +97,20 @@
       }).then(function (r) { return r.json(); }).then(function (d) {
         if (!d.ok) { $('out').innerHTML = '<p class="rejected">' + d.errors.map(esc).join('<br>') + '</p>'; return; }
         var html = '<table><tr><th>文件</th><th>结果</th><th>用例数</th><th>说明</th></tr>';
+        var imports = [];
         d.files.forEach(function (f) {
+          var progress = '';
+          if (f.import_id) {
+            progress = '<span id="import-progress-' + imports.length + '">等待生成卡片…</span>';
+            imports.push(f.import_id);
+          }
           var link = f.path && (f.status === 'added' || f.status === 'updated' || f.status === 'unchanged') ? '<br><a href="./#/' + encodeURI(f.path.replace(/\.md$/, '')) + '">查看</a>' : '';
           html += '<tr><td>' + esc(f.name) + link + '</td><td class="' + f.status + '">' + LABEL[f.status] + '</td><td>'
             + (f.cases != null ? f.cases + (f.unrated ? '（未分级 ' + f.unrated + '）' : '') : '') + '</td><td>'
-            + (f.reasons || []).concat(f.warnings || []).map(esc).join('<br>') + '</td></tr>';
+            + (f.reasons || []).concat(f.warnings || []).map(esc).join('<br>') + progress + '</td></tr>';
         });
         $('out').innerHTML = html + '</table>';
+        imports.forEach(function (id, i) { showImportProgress(id, $('import-progress-' + i)); });
       }).catch(function () {
         $('out').innerHTML = '<p class="rejected">上传失败：服务暂不可用，请稍后重试或联系管理员。</p>';
       }).then(function () { $('go').disabled = false; $('go').textContent = '上传'; });

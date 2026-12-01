@@ -35,11 +35,13 @@ import build_site  # noqa: E402
 import cards  # noqa: E402
 import normalize  # noqa: E402
 import qa  # noqa: E402
+import split_upload  # noqa: E402
 import table_qa  # noqa: E402
 
 logger = logging.getLogger("team-kb")
 
-GROUPS = ("系统组", "赛季组", "国服", "其他")
+DEFAULT_GROUPS = ("系统组", "赛季组", "国服", "其他")
+GROUP_NAME = re.compile(r"[0-9A-Za-z_·一-龥][0-9A-Za-z_·一-龥 -]{0,19}")
 NAME = re.compile(r"^[0-9A-Za-z_·一-龥]{1,20}$")
 FILE_NAME = re.compile(r'^[^/\\:*?"<>|]{1,80}\.md$')
 MAX_FILE_BYTES = 3 * 1024 * 1024
@@ -145,7 +147,27 @@ class KnowledgeBase:
         self.cards: Optional["CardWorker"] = None  # set when an AI is configured
         self.ai: Optional["cards.CardAI"] = None  # answers Feishu questions; None = list the best features only
 
+    def groups(self) -> Tuple[str, ...]:
+        try:
+            groups = json.loads((self.root / "groups.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return DEFAULT_GROUPS
+        except (OSError, ValueError) as exc:
+            raise ValueError("无法读取 groups.json，请检查文件权限和 JSON 格式。") from exc
+        if not isinstance(groups, list) or not groups or any(
+            not isinstance(group, str) or group != group.strip() or not GROUP_NAME.fullmatch(group)
+            for group in groups
+        ):
+            raise ValueError("groups.json 需填写组名数组，组名限 20 个字符，可用中文、字母、数字、空格、下划线、短横线和中点。")
+        if len(groups) != len(set(groups)):
+            raise ValueError("groups.json 含有重复组名。")
+        return tuple(groups)
+
     def upload(self, payload: Dict) -> Dict:
+        try:
+            groups = self.groups()
+        except ValueError as exc:
+            return {"ok": False, "errors": [str(exc)], "files": []}
         uploader = str(payload.get("uploader") or "").strip()
         group = str(payload.get("group") or "").strip()
         owner = str(payload.get("owner") or "").strip() or uploader
@@ -153,8 +175,8 @@ class KnowledgeBase:
         problems = []
         if not NAME.match(uploader):
             problems.append("上传人必填：中文、字母、数字或下划线，20 字以内")
-        if group not in GROUPS:
-            problems.append("组别必须是：" + "、".join(GROUPS))
+        if group not in groups:
+            problems.append("组别必须是：" + "、".join(groups))
         if not NAME.match(owner):
             problems.append("测试（作者）格式不对：中文、字母、数字或下划线，20 字以内")
         if not isinstance(files, list) or not files:
@@ -200,6 +222,21 @@ class KnowledgeBase:
             except UnicodeDecodeError:
                 result["reasons"].append("无法识别文件编码（请另存为 UTF-8）")
                 return result
+        try:
+            sections = split_upload.split(text)
+            if sections is not None:
+                if any(not NAME.fullmatch(section.owner) for section in sections):
+                    raise ValueError("总文档中有不符合组内 Wiki 命名规则的负责人。")
+                if self.cards is None:
+                    raise ValueError("总文档入库需要启用功能卡片生成。")
+                if normalize.masked_hits(text):
+                    raise ValueError("总文档命中敏感信息检查。原件已留存，请处理敏感内容后重新上传。")
+                identifier = self.stage_import(raw, sections, uploader, group, stamp)
+                return {**result, "status": "queued", "import_id": identifier,
+                        "cases": sum(section.rows for section in sections)}
+        except ValueError as exc:
+            result["reasons"].append(str(exc))
+            return result
         rel = Path(group, owner, name) if group in ("系统组", "赛季组") or owner != uploader else Path(group, name)
         stored, summary = normalize.normalize(
             text, title_fallback=Path(name).stem, group=group, owner=owner,
@@ -221,6 +258,36 @@ class KnowledgeBase:
                       **self._write_case(rel, stored, summary))
         written.append(rel.as_posix())
         return result
+
+    def stage_import(self, raw: bytes, sections: List[split_upload.Section], uploader: str, group: str, stamp: str) -> str:
+        identity = json.dumps([group, uploader], ensure_ascii=False).encode("utf-8")
+        identifier = hashlib.sha256(identity + b"\0" + raw).hexdigest()[:32]
+        folder = self.root / "inbox" / "_imports" / identifier
+        state_path = folder / "state.json"
+        if state_path.is_file():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state["status"] == "failed":
+                state.update(status="queued", error="")
+                _save_import_state(folder, state)
+                self.cards.enqueue("@import:" + identifier)
+            return identifier
+
+        folder.mkdir(parents=True, exist_ok=True)
+        parts = []
+        for index, section in enumerate(sections):
+            rel = Path(group, section.owner, section.filename)
+            stored, summary = normalize.normalize(section.markdown, title_fallback=section.title, group=group,
+                                                  owner=section.owner, extra_meta={"uploaded_by": uploader, "uploaded_at": stamp})
+            if summary["cases"] != section.rows:
+                raise ValueError(f"{section.filename} 规范化后的记录数不一致。")
+            target = self.root / "cases" / rel
+            original = target.read_text(encoding="utf-8") if target.is_file() else None
+            part = {"path": rel.as_posix(), "original": _document_digest(original)}
+            build_site.write(folder / f"{index}.md", stored)
+            parts.append(part)
+        _save_import_state(folder, {"status": "queued", "uploader": uploader, "parts": parts, "ready": 0})
+        self.cards.enqueue("@import:" + identifier)
+        return identifier
 
     def _write_case(self, rel: Path, stored: str, summary: Dict) -> Dict:
         target = self.root / "cases" / rel
@@ -313,14 +380,19 @@ class KnowledgeBase:
                     return raw.decode("gb18030", errors="replace")
         return None
 
-    def _git_commit(self, uploader: str, written: List[str], approved_by: str = "") -> None:
+    def _git_commit(self, uploader: str, written: List[str], approved_by: str = "", *, include_cards: bool = False) -> None:
         author = "{} <{}@team-kb>".format(uploader, "upload")
         message = "upload by {}{}: {}".format(uploader, " (approved by {})".format(approved_by) if approved_by else "",
                                              ", ".join(written[:5]) + (" …" if len(written) > 5 else ""))
+        paths = ["cases", "index.md"]
+        commit_paths = []
+        if include_cards:
+            paths = ["index.md"] + [f"{area}/{rel}" for rel in written for area in ("cases", "cards")]
+            commit_paths = ["--only", "--", *paths]
         try:
-            subprocess.run(["git", "add", "-A", "cases", "index.md"], cwd=self.root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "-A", "--", *paths], cwd=self.root, check=True, capture_output=True)
             subprocess.run(["git", "-c", "user.name=team-kb", "-c", "user.email=team-kb@localhost", "commit", "-q",
-                            "--author", author, "-m", message], cwd=self.root, check=True, capture_output=True)
+                            "--author", author, "-m", message, *commit_paths], cwd=self.root, check=True, capture_output=True)
         except (OSError, subprocess.CalledProcessError) as exc:
             logger.error("git commit failed: %s", getattr(exc, "stderr", exc))
 
@@ -336,6 +408,16 @@ def _stamp_epoch(stamp: str) -> int:
 def _same_content(old: str, new: str) -> bool:
     strip = lambda text: re.sub(r"^uploaded_(by|at): .*\n", "", text, flags=re.M)  # noqa: E731
     return strip(old) == strip(new)
+
+
+def _document_digest(text: Optional[str]) -> Optional[str]:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None
+
+
+def _save_import_state(folder: Path, state: Dict) -> None:
+    temporary = folder / "state.tmp"
+    build_site.write(temporary, json.dumps(state, ensure_ascii=False))
+    temporary.replace(folder / "state.json")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -357,6 +439,21 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/api/health":
             return self._json(200, {"ok": True, "features": len(self.kb.index.features), "rows": len(self.kb.index.rows)})
+        imported = re.fullmatch(r"/api/imports/([a-f0-9]{32})", url.path)
+        if imported:
+            path = self.kb.root / "inbox" / "_imports" / imported[1] / "state.json"
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return self._json(404, {"error": "找不到导入记录"})
+            return self._json(200, {"status": state["status"], "ready": state["ready"], "total": len(state["parts"]),
+                                    "error": state.get("error", "")})
+        if url.path == "/api/groups":
+            try:
+                groups = self.kb.groups()
+            except ValueError as exc:
+                return self._json(503, {"error": str(exc)})
+            return self._json(200, {"groups": groups})
         if url.path.startswith("/api/pending/"):
             text = self.kb.pending_text(url.path[len("/api/pending/"):])
             if text is None:
@@ -581,12 +678,87 @@ class CardWorker(threading.Thread):
                 self._queued.discard(rel)
             for attempt in (1, 2):
                 try:
-                    logger.warning("card %s: %s", rel, self.process(rel))
+                    if rel.startswith("@import:"):
+                        self.process_import(rel.removeprefix("@import:"))
+                    else:
+                        logger.warning("card %s: %s", rel, self.process(rel))
                     break
                 except Exception as exc:  # noqa: BLE001 - one retry, then the page keeps showing no card
                     logger.error("card failed (attempt %s) path=%s: %s", attempt, rel, exc)
                     if attempt == 1:
                         time.sleep(self.RETRY_SECONDS)
+
+    def resume_imports(self) -> None:
+        for path in (self.kb.root / "inbox" / "_imports").glob("*/state.json"):
+            if not re.fullmatch(r"[a-f0-9]{32}", path.parent.name):
+                continue
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                logger.warning("cannot read Wiki import state id=%s", path.parent.name)
+                continue
+            if state.get("status") in {"queued", "running"}:
+                self.enqueue("@import:" + path.parent.name)
+
+    def process_import(self, identifier: str) -> None:
+        folder = self.kb.root / "inbox" / "_imports" / identifier
+        state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+        if state["status"] not in {"queued", "running"}:
+            return
+        state.update(status="running", ready=0)
+        _save_import_state(folder, state)
+        try:
+            prepared = []
+            for index, part in enumerate(state["parts"]):
+                rel = Path(part["path"])
+                target = self.kb.root / "cases" / rel
+                target_card = self.kb.root / "cards" / rel
+                staged_card = folder / f"{index}.card.md"
+                stored = (folder / f"{index}.md").read_text(encoding="utf-8")
+                old = target.read_text(encoding="utf-8") if target.is_file() else None
+                reuse = old is not None and _same_content(old, stored) and target_card.is_file()
+                if not reuse and not staged_card.is_file():
+                    card_data = cards.card_input(stored)
+                    if card_data is None:
+                        raise ValueError("用例无法生成卡片。")
+                    card, _ = self.ai.generate(*card_data)
+                    if not card:
+                        raise cards.CardError("卡片为空。")
+                    temporary = staged_card.with_suffix(".tmp")
+                    build_site.write(temporary, card)
+                    temporary.replace(staged_card)
+                prepared.append((part, target, target_card, stored, staged_card, reuse))
+                state["ready"] = index + 1
+                _save_import_state(folder, state)
+
+            with self.kb.lock:
+                for part, target, target_card, stored, _, reuse in prepared:
+                    old = target.read_text(encoding="utf-8") if target.is_file() else None
+                    same = old is not None and _same_content(old, stored)
+                    if (not same and _document_digest(old) != part["original"]) or (reuse and (not same or not target_card.is_file())):
+                        raise ValueError("等候生成卡片期间有同名用例更新，请核对新版本。")
+                publishing = folder / "publishing"
+                if any(not item[-1] for item in prepared):
+                    publishing.touch()
+                for _, target, target_card, stored, staged_card, reuse in prepared:
+                    if not reuse:
+                        # Write the companion first so the case can only match the staged version once its card is present.
+                        for path, content in ((target_card, staged_card.read_text(encoding="utf-8")), (target, stored)):
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            temporary = path.with_suffix(".import-tmp")
+                            build_site.write(temporary, content)
+                            temporary.replace(path)
+                if publishing.is_file():
+                    build_site.build(self.kb.root)
+                    self.kb._git_commit(state["uploader"], [part["path"] for part in state["parts"]], include_cards=True)
+                    self.kb.index.load()
+                state["status"] = "done"
+                _save_import_state(folder, state)
+        except (OSError, ValueError, cards.CardError) as exc:
+            logger.warning("Wiki import failed id=%s ready=%s kind=%s", identifier, state["ready"], type(exc).__name__)
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("等候生成卡片") else "导入未完成，可以重传原文继续。"
+            state.update(status="failed", error=reason)
+            _save_import_state(folder, state)
 
     def process(self, rel: str) -> str:
         case_path = self.kb.root / "cases" / rel
@@ -648,6 +820,7 @@ def main() -> None:
         logger.warning("gateway sync and Feishu questions disabled: no --agent-config with runtime.gateway_base_url / worker_token")
     if ai:
         kb.cards = CardWorker(kb, ai)
+        kb.cards.resume_imports()
         kb.cards.start()
         logger.warning("card generation enabled: %s", ", ".join(m["model"] for m in ai.models))
     else:
