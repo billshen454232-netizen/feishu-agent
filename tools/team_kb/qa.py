@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Answer Feishu questions from the team knowledge base (design: docs/superpowers/specs/2026-11-10-team-knowledge-base.md §5).
 
-Retrieval is deterministic (no AI): Chinese bigrams + ASCII words with IDF weights over each feature's title, card
-keywords and card text, then the case rows of the best features. Only the answer is written by the external AI, from
-a masked context. Questions naming a tester list that tester's features without AI.
+Retrieval uses Chinese bigrams and ASCII words weighted by IDF over the feature cards and case rows.
+The Pi Wiki engine can run additional searches through this same index before composing an answer.
+Questions naming a tester can list that tester's features directly.
 
     qa.py --root /opt/team-kb --eval                       # retrieval hit rate on the cards' 典型问题
     qa.py --root /opt/team-kb --ask "亲卫队是谁测的" [--ai-config /opt/team-kb/ai.json]
@@ -26,6 +26,7 @@ from typing import Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cards  # noqa: E402
 import normalize  # noqa: E402
+import pi_qa  # noqa: E402
 
 QUESTION_WORDS = re.compile(
     r"是谁|谁测|谁负责|测的|测过|写的|什么|怎么|如何|哪些|哪个|有没有|是否|需要|注意|之前|一下|可以|能否|会不会|"
@@ -51,6 +52,9 @@ ANSWER_PROMPT = """你是游戏测试组的组内知识库助手，根据「资�
 5. 问「谁测的 / 谁负责」时，回答资料里的测试（作者）；策划、程序信息知识库里没有，直接说明。
 6. 资料来自多个功能时，只用和问题相关的部分；都不相关就说没有找到。
 7. 资料开头的「已审核答案」是人工确认过的标准答案：与问题相关时优先依据它，与用例资料冲突时以它为准；不相关就忽略。"""
+
+PI_SYSTEM_PROMPT = ANSWER_PROMPT + "\n先调用 search_wiki 查询。资料足够时直接回答，只有缺少关键证据才继续检索。" \
+    "检索额度用完时，根据已有资料直接作答，证据不足就明确说明。"
 
 NOT_FOUND = "组内知识库里没有找到和这个问题相关的功能。可以换个说法（带上功能名会更准），或到内网知识库站点搜索。"
 
@@ -236,6 +240,31 @@ def answer(question: str, index: QAIndex, ai: Optional["cards.CardAI"], referenc
     references = [r for r in (references or []) if isinstance(r, dict) and r.get("answer")][:3]
     retrieval = index.retrieve(question)
     result: Dict = {"ok": True, "sources": [], "model": ""}
+    use_pi = ai is not None and getattr(ai, "wiki_engine", "direct") == "pi" and retrieval["kind"] != "owner"
+    if use_pi:
+        hits = {}
+
+        def search(query: str) -> str:
+            match = index.retrieve(query)
+            if match["kind"] != "features":
+                return ""
+            hits[query] = [source(feature) for feature in match["features"]]
+            return build_context(match)
+
+        try:
+            system = getattr(ai, "pi_system_prompt", None) or PI_SYSTEM_PROMPT
+            text, model, queries = pi_qa.answer(ai.models, ai.timeout, system, normalize.mask_text(question),
+                                               reference_context(references), search)
+        except cards.CardError as exc:
+            result["error"] = str(exc)[:300]
+            ai = None  # Return the retrieved sources if the agent ran out of budget.
+        else:
+            sources = {item["path"]: item for query in queries for item in hits.get(query, [])}
+            cited = [item for item in sources.values() if item["title"].replace("用例集", "").strip() in text]
+            result.update(text=normalize.mask_text(text)[:3000] if sources or references else NOT_FOUND,
+                          sources=(cited or list(sources.values()))[:MAX_FEATURES], model=model,
+                          elapsed_ms=int((time.perf_counter() - started) * 1000))
+            return result
     if references and retrieval["kind"] != "features":  # only reviewed answers fit: let the AI judge their relevance
         retrieval = {"kind": "features", "features": [], "rows": []}
     if retrieval["kind"] == "none":
@@ -262,6 +291,8 @@ def answer(question: str, index: QAIndex, ai: Optional["cards.CardAI"], referenc
         if not text and references and not retrieval["features"]:
             text = "AI 暂时不可用，以下是最接近的已审核答案（问答 #{}）：\n{}".format(references[0].get("id", ""),
                                                                     references[0]["answer"])
+        elif not text and use_pi:
+            text = "Pi 本次未能完成作答。下方来源栏列出检索到的候选资料，供查阅。"
         elif not text:  # no AI or it failed: still point to the right features
             text = "AI 暂时不可用，先列出最相关的功能：\n" + "\n".join(
                 "- {}（{} · {}）{}".format(f["title"], f.get("group", ""), f.get("owner") or "—",

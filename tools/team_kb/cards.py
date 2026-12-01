@@ -2,9 +2,10 @@
 """Feature cards (design §3.2) written by an external AI after an upload; same rules as the first 133 cards.
 
 The AI sees only a compact summary of the feature (module tree + at most 8 sample cases, P0 first) with every
-sensitive value masked. Models live in /opt/team-kb/ai.json (chmod 600, never in git) and are tried in order:
+sensitive value masked. Models live in /opt/team-kb/ai.json (chmod 600, never in git).
+They are tried from highest to lowest integer priority (default 0), with ties in file order.
 
-    {"models": [{"base_url": "https://…/v1", "api_key": "…", "model": "…"}, …], "timeout_seconds": 120}
+    {"models": [{"base_url": "https://…/v1", "api_key": "…", "model": "…", "priority": 100}, …], "timeout_seconds": 120}
 
 The team-kb service queues a card after every stored upload. One-off use (prints the cards; with --write stores and
 commits them — restart team-kb afterwards so its search index picks them up):
@@ -129,6 +130,8 @@ class CardAI:
 
     def __init__(self, models: List[Dict], timeout: float = 120.0, *, allow_redirects: bool = True) -> None:
         self.models, self.timeout = models, timeout
+        self.wiki_engine = "direct"
+        self.pi_system_prompt: Optional[str] = None
         self.wecom_tables_configured = any('wecom_tables' in model for model in models)
         self._open = None if allow_redirects else build_opener(_NoRedirects()).open
 
@@ -142,7 +145,26 @@ class CardAI:
                   and str(m.get("base_url") or "").startswith(("http://", "https://"))]
         if not models:
             return None
+
+        def priority(model: Dict) -> int:
+            value = model.get("priority", 0)
+            if type(value) is not int:
+                raise ValueError("ai.json 的 models[].priority 必须是整数")
+            return value
+
+        models.sort(key=priority, reverse=True)
         ai = cls(models, float(data.get("timeout_seconds") or 120))
+        ai.wiki_engine = data.get("wiki_engine", "direct")
+        if ai.wiki_engine not in ("direct", "pi"):
+            raise ValueError("ai.json 的 wiki_engine 必须是 direct 或 pi")
+        pi = data.get("pi", {})
+        if not isinstance(pi, dict):
+            raise ValueError("ai.json 的 pi 必须是对象")
+        if "system_prompt" in pi:
+            prompt = pi["system_prompt"]
+            if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 12000:
+                raise ValueError("ai.json 的 pi.system_prompt 必须是 1–12000 字符的非空文本")
+            ai.pi_system_prompt = prompt.strip()
         # A marked entry with missing fields must not trigger the legacy fallback.
         ai.wecom_tables_configured = any('wecom_tables' in model for model in entries)
         return ai

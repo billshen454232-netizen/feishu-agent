@@ -379,6 +379,34 @@ def test_card_ai_falls_back_to_the_next_model_and_reports_without_keys(tmp_path)
     assert cards.CardAI.from_file(str(tmp_path / "ai.json")) is None
 
 
+def test_ai_json_priority_orders_fallback_and_preserves_ties(tmp_path):
+    config = tmp_path / "ai.json"
+    models = [
+        {"model": "default"},
+        {"model": "high-first", "priority": 100},
+        {"model": "zero", "priority": 0},
+        {"model": "high-second", "priority": 100},
+        {"model": "low", "priority": -10},
+    ]
+    config.write_text(json.dumps({"models": [
+        {**model, "base_url": "https://fixture.example.invalid/v1", "api_key": "fixture"}
+        for model in models
+    ]}), encoding="utf-8")
+    ai = cards.CardAI.from_file(str(config))
+    assert [model["model"] for model in ai.models] == ["high-first", "high-second", "default", "zero", "low"]
+    attempts = []
+
+    def fake_chat(model, user, **kwargs):
+        attempts.append(model["model"])
+        if model["model"] == "high-first":
+            raise cards.CardError("HTTP 502")
+        return "测试答复"
+
+    ai._chat = fake_chat
+    assert ai.complete("提示", "问题") == ("测试答复", "high-second")
+    assert attempts == ["high-first", "high-second"]
+
+
 class FakeAI:
     def __init__(self, before_return=None):
         self.calls, self.before_return = [], before_return
@@ -481,6 +509,47 @@ def test_answer_masks_context_and_reply_and_lists_used_sources(tmp_path):
     owner = qa.answer("唐黎艳测过哪些", index, ai)
     assert owner["text"] == "唐黎艳 在知识库里有 1 份用例：\n- 浮桥 用例集（赛季组，3 条）" and owner["sources"] == []
     assert qa.answer("帮我重启5000服", index, ai)["text"] == qa.NOT_FOUND and len(ai.calls) == 1
+
+
+def test_pi_answer_uses_masked_index_results_and_reports_matching_sources(tmp_path, monkeypatch):
+    index = _qa_kb(tmp_path).index.qa
+    config = tmp_path / "ai.json"
+    config.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "pi": {"system_prompt": "自定义 Wiki 问答规则"},
+        "models": [{"model": "fixture", "api_key": "fixture", "base_url": "https://fixture.example.invalid/v1"}],
+    }), encoding="utf-8")
+    pi_ai = cards.CardAI.from_file(str(config))
+    assert pi_ai is not None
+
+    def agent(models, timeout, system, question, references, search):
+        assert system == "自定义 Wiki 问答规则"
+        assert question == "补兵连接地址"
+        query = "亲卫队连接服务器"
+        context = search(query)
+        assert "10.20.30.40" not in context and "10.***40" in context
+        return "见亲卫队用例。", "pi-fixture", [query]
+
+    monkeypatch.setattr(qa.pi_qa, "answer", agent)
+    result = qa.answer("补兵连接地址", index, pi_ai)
+    assert result["model"] == "pi-fixture" and result["text"] == "见亲卫队用例。"
+    assert [item["title"] for item in result["sources"]] == ["亲卫队"]
+
+
+def test_pi_failure_labels_sources_as_candidates_without_repeating_them(tmp_path, monkeypatch):
+    index = _qa_kb(tmp_path).index.qa
+    ai = FakeAnswerAI()
+    ai.wiki_engine, ai.models, ai.timeout = "pi", [], 20
+
+    def fail(*args):
+        raise cards.CardError("Pi 问答失败（tool_limit）")
+
+    monkeypatch.setattr(qa.pi_qa, "answer", fail)
+    result = qa.answer("浮桥建造条件", index, ai)
+    assert result["ok"] and not result["model"]
+    assert "未能完成作答" in result["text"] and "候选资料" in result["text"]
+    assert "浮桥 用例集" not in result["text"]
+    assert [item["title"] for item in result["sources"]] == ["浮桥 用例集"]
 
 
 def test_answer_falls_back_to_the_feature_list_when_the_ai_fails(tmp_path):

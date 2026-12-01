@@ -29,3 +29,4 @@ config/baye_accounts.*
 # Worker-local WeCom document links and installed dependencies
 config/wecom_tables.json
 tools/wecom_bot/node_modules/
+tools/team_kb/pi/node_modules/
