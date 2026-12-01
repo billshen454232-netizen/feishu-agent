@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from .config import AppConfig
@@ -14,13 +15,15 @@ logger = logging.getLogger(__name__)
 
 class FeishuEventHandler:
     def __init__(self, config: AppConfig, job_store: Any, job_queue: Any, job_processor: Any | None = None,
-                 *, duty_queries: Any = None, table_questions: TeamKbQuestionStore | None = None) -> None:
+                 *, duty_queries: Any = None, table_questions: TeamKbQuestionStore | None = None,
+                 is_wiki_only_chat: Callable[[str], bool] | None = None) -> None:
         self._config = config
         self._job_store = job_store
         self._job_queue = job_queue
         self._job_processor = job_processor
         self._duty_queries = duty_queries
         self._table_questions = table_questions
+        self._is_wiki_only_chat = is_wiki_only_chat
 
     async def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
         if "challenge" in payload:
@@ -212,7 +215,7 @@ class FeishuEventHandler:
         if chat_type == "p2p" or self._job_processor is None:
             return False
         token = self._extract_confirmation_token(text)
-        if token is None:
+        if token is None or (self._is_wiki_only_chat is not None and self._is_wiki_only_chat(chat_id)):
             return False
         await self._job_queue.enqueue_confirmation(message_id, chat_id, token)
         logger.warning(

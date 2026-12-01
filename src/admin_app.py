@@ -49,6 +49,8 @@ from .qa_library import (
     QaService,
 )
 from .execution_report import (
+    MESSAGE_ROUTING_MODES,
+    MESSAGE_ROUTING_WIKI_GROUP,
     PATTERN_CANDIDATE,
     PATTERN_OUTCOMES,
     PATTERN_STATUSES,
@@ -83,6 +85,7 @@ def create_admin_app(
     route_store: ExecutionRouteStore | None = None,
     route_contracts: Any | None = None,
     team_kb_reviews: TeamKbReviewStore | None = None,
+    wiki_chat_routing_available: bool = False,
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -141,6 +144,9 @@ def create_admin_app(
             result["doc_fixes"] = qa_service.store.count_doc_fixes()
         if team_kb_reviews is not None:
             result["team_kb_pending"] = team_kb_reviews.count_pending()
+        if wiki_chat_routing_available:
+            result["message_routing_mode"] = store.message_routing_mode()
+            result["message_routing_groups"] = store.message_routing_groups()
         return result
 
     @app.get("/api/patterns")
@@ -245,6 +251,40 @@ def create_admin_app(
         store.set_read_success_mode(mode)
         logger.info("template review read_success_mode=%s operator=%s", mode, request.state.operator)
         return {"read_success_mode": mode}
+
+    @app.put("/api/settings/message-routing-mode")
+    async def set_message_routing_mode(payload: dict[str, Any], request: Request) -> dict[str, str]:
+        if not wiki_chat_routing_available:
+            raise HTTPException(status_code=409, detail="仅 Gateway 支持消息分流设置")
+        mode = payload.get("mode")
+        if mode not in MESSAGE_ROUTING_MODES:
+            raise HTTPException(status_code=400, detail="无效的消息分流策略")
+        if mode == MESSAGE_ROUTING_WIKI_GROUP and "wiki" not in store.message_routing_groups().values():
+            raise HTTPException(status_code=409, detail="请先保存至少一个 Wiki 问答群")
+        store.set_message_routing_mode(mode)
+        logger.info("message routing mode=%s operator=%s", mode, request.state.operator)
+        return {"message_routing_mode": mode}
+
+    @app.put("/api/settings/message-routing-groups")
+    async def set_message_routing_groups(payload: dict[str, Any], request: Request) -> dict[str, dict[str, str]]:
+        if not wiki_chat_routing_available:
+            raise HTTPException(status_code=409, detail="仅 Gateway 支持消息分流设置")
+        groups: dict[str, str] = {}
+        for route in ("wiki", "operations"):
+            ids = payload.get(route)
+            if not isinstance(ids, list):
+                raise HTTPException(status_code=400, detail="请同时提供 Wiki 和运维群 ID 列表")
+            for chat_id in ids:
+                if not isinstance(chat_id, str) or not re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat_id):
+                    raise HTTPException(status_code=400, detail="群 ID 必须以 oc_ 开头")
+                if chat_id in groups:
+                    raise HTTPException(status_code=400, detail="群 ID 不可重复，也不能同时属于两条线路")
+                groups[chat_id] = route
+        if "wiki" not in groups.values() and store.message_routing_mode() == MESSAGE_ROUTING_WIKI_GROUP:
+            raise HTTPException(status_code=409, detail="请先切回原 AI 规划，再清空 Wiki 问答群")
+        store.set_message_routing_groups(groups)
+        logger.info("message routing groups updated count=%s operator=%s", len(groups), request.state.operator)
+        return {"message_routing_groups": groups}
 
     if qa_service is not None and qa_service.store is not None:
         _add_qa_routes(app, qa_service)
@@ -920,6 +960,21 @@ _INDEX_HTML = r"""<!doctype html>
     <div>
       <h1>执行结果审批台 <a class="plan-link" href="/plan" target="_blank" rel="noopener">项目计划</a><a class="plan-link" href="/thresholds" target="_blank" rel="noopener">热更阈值</a><a class="plan-link" href="/routes" target="_blank" rel="noopener">执行路线</a></h1>
       <p class="lede">失败经 AI 分析后会收进「待审核」。通过的模板会被同类错误直接复用，不再调用 AI；改错了可以退回或删除。</p>
+      <div id="routing-control" hidden>
+        <p>
+          <span id="routing-status" aria-live="polite"></span>
+          <button type="button" class="btn" id="routing-toggle" disabled></button>
+        </p>
+        <details>
+          <summary>编辑群线路</summary>
+          <p class="mode-hint">每行一个飞书群 ID。按群分流时，Wiki 群直接查 Wiki；运维群和未配置的群保留原 AI 规划。</p>
+          <form id="routing-groups">
+            <p><label>Wiki 问答群<br><textarea name="wiki" rows="2" cols="43" spellcheck="false"></textarea></label></p>
+            <p><label>服务器运维群<br><textarea name="operations" rows="2" cols="43" spellcheck="false"></textarea></label></p>
+            <button type="submit" class="btn">保存群线路</button>
+          </form>
+        </details>
+      </div>
     </div>
     <fieldset class="mode" id="mode" disabled>
       <legend>查询类操作成功后</legend>
@@ -1096,6 +1151,10 @@ function loadSummary() {
     $("#n-teamkb").textContent = summary.team_kb_pending ?? "–";
     setMode(summary.read_success_mode);
     $("#mode").disabled = false;
+    if (summaryRequest === request && !routingSaving) {
+      setRoutingMode(summary.message_routing_mode);
+      if (!routingGroupsLoaded && summary.message_routing_groups) setRoutingGroups(summary.message_routing_groups);
+    }
   }).catch(() => { if (summaryRequest === request) summaryRequest = null; });
 }
 
@@ -1531,6 +1590,25 @@ $("#filters").addEventListener("click", (e) => {
   state.filter = chip.dataset.filter; state.page = 1; load();
 });
 
+let routingMode = null;
+let routingSaving = false;
+let routingGroupsLoaded = false;
+function setRoutingGroups(groups) {
+  for (const route of ["wiki", "operations"]) {
+    $("#routing-groups").elements[route].value = Object.keys(groups).filter((id) => groups[id] === route).join("\n");
+  }
+  routingGroupsLoaded = true;
+}
+function setRoutingMode(mode) {
+  const label = { planner: "原 AI 规划", wiki_group: "按群分流" };
+  routingMode = mode === "planner" || mode === "wiki_group" ? mode : null;
+  $("#routing-control").hidden = !routingMode;
+  $("#routing-toggle").disabled = !routingMode || routingSaving;
+  if (!routingMode) return;
+  $("#routing-status").textContent = `消息分流：${label[routingMode]}`;
+  $("#routing-toggle").textContent = `切换为${label[routingMode === "planner" ? "wiki_group" : "planner"]}`;
+}
+
 function setMode(mode) {
   document.querySelectorAll('#mode input').forEach((i) => { i.checked = i.value === mode; });
   $("#mode-hint").textContent = MODE_HINT[mode] || "";
@@ -1768,6 +1846,49 @@ $("#select-all").onchange = (e) => { document.querySelectorAll(".pick").forEach(
 $("#batch-approve").onclick = () => act(selectedIds(), "approve");
 $("#batch-revert").onclick = () => act(selectedIds(), "revert");
 $("#batch-delete").onclick = () => act(selectedIds(), "delete");
+$("#routing-toggle").onclick = async () => {
+  if (!routingMode || routingSaving) return;
+  const next = routingMode === "planner" ? "wiki_group" : "planner";
+  routingSaving = true;
+  $("#routing-toggle").disabled = true;
+  summaryRequest = null;
+  try {
+    const result = await api("PUT", "/api/settings/message-routing-mode", { mode: next });
+    setRoutingMode(result.message_routing_mode);
+    toast("消息分流策略已切换，对后续处理的消息生效。");
+  } catch (err) {
+    toast(`切换失败：${err.message}`, true);
+  } finally {
+    routingSaving = false;
+    setRoutingMode(routingMode);
+    summaryRequest = null;
+    loadSummary();
+  }
+};
+$("#routing-groups").onsubmit = async (event) => {
+  event.preventDefault();
+  if (!routingGroupsLoaded || routingSaving) return;
+  const form = event.currentTarget;
+  const button = form.querySelector("button[type=submit]");
+  const payload = Object.fromEntries(["wiki", "operations"].map((route) => [route,
+    form.elements[route].value.split(/\s+/).filter(Boolean)]));
+  routingSaving = true;
+  button.disabled = true;
+  setRoutingMode(routingMode);
+  try {
+    const result = await api("PUT", "/api/settings/message-routing-groups", payload);
+    setRoutingGroups(result.message_routing_groups);
+    toast("群线路已保存。");
+  } catch (err) {
+    toast(`保存失败：${err.message}`, true);
+  } finally {
+    routingSaving = false;
+    button.disabled = false;
+    setRoutingMode(routingMode);
+    summaryRequest = null;
+    loadSummary();
+  }
+};
 document.querySelectorAll("#mode input").forEach((input) => input.addEventListener("change", async () => {
   try {
     await api("PUT", "/api/settings/read-success-mode", { mode: input.value });

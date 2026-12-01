@@ -37,6 +37,7 @@ from .operation_message import (
 from .execution_report import (
     INTERPRETATION_FAILURE,
     INTERPRETATION_READ_SUCCESS,
+    MESSAGE_ROUTING_WIKI_GROUP,
     OUTCOME_WARNING,
     PATTERN_VERIFIED,
     READ_SUCCESS_MODE_AI,
@@ -186,6 +187,14 @@ class MessageJobProcessor:
         if operation_tasks:
             await asyncio.gather(*operation_tasks, return_exceptions=True)
 
+    def is_wiki_only_chat(self, chat_id: str) -> bool:
+        return (
+            self._config.runtime.role == "gateway"
+            and self._report_store is not None
+            and self._report_store.message_routing_mode() == MESSAGE_ROUTING_WIKI_GROUP
+            and self._report_store.message_routing_groups().get(chat_id) == "wiki"
+        )
+
     async def process_one(self, message_id: str) -> None:
         job = self._store.get(message_id)
         if job is None:
@@ -204,8 +213,11 @@ class MessageJobProcessor:
 
         try:
             forced_question = strip_team_kb_prefix(job.text)
-            if forced_question is not None:  # 「问题 …」 always goes to the team knowledge base
-                await self._ask_team_kb(message_id, job, forced_question)
+            if forced_question is not None or (
+                job.chat_type == "group" and self.is_wiki_only_chat(job.chat_id)
+            ):
+                question = job.text if forced_question is None else forced_question
+                await self._ask_team_kb(message_id, job, question)
                 return
             topology = topology_request(job.text)
             if topology:
@@ -362,6 +374,8 @@ class MessageJobProcessor:
 
     async def process_confirmation(self, chat_id: str, confirmation_token: str, message_id: str) -> bool:
         """Accept a text-confirmed plan and run it outside the shared message queue."""
+        if self.is_wiki_only_chat(chat_id):
+            return False
         pending_job = self._store.claim_confirmation(
             chat_id,
             confirmation_token,
@@ -425,6 +439,8 @@ class MessageJobProcessor:
                 template="grey",
             )
 
+        if self.is_wiki_only_chat(chat_id):
+            return None
         if action == "resume_operation":
             return await self._resume_remaining_steps(
                 request_message_id=request_message_id,

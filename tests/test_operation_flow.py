@@ -18,6 +18,7 @@ from src.config import (
 )
 from src.conversation_log import ConversationLog
 from src.conversation import ConversationStore
+from src.execution_report import ExecutionReportStore, MESSAGE_ROUTING_PLANNER, MESSAGE_ROUTING_WIKI_GROUP
 from src.knowledge_base import KnowledgeSearchResult, KnowledgeSource
 from src.message_jobs import MessageJobStore
 from src.message_worker import MessageJobProcessor
@@ -35,6 +36,7 @@ from src.muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep
 from src.muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError
 from src.muliu_routing import MuliuPlanRouteResolver
 from src.muliu_script_catalog import MuliuScriptCatalog, parse_call_contracts
+from src.team_kb_questions import TeamKbQuestionStore
 
 
 class FakePlanner:
@@ -273,6 +275,14 @@ def make_knowledge_plan():
         summary="这是已登记的 Patch 查询能力说明，不会执行。",
         steps=[],
         kind=MuliuPlanKind.KNOWLEDGE,
+    )
+
+
+def make_rejected_plan():
+    return MuliuPlan(
+        summary="当前未登记列出所有剧本名称的查询能力。",
+        steps=[],
+        kind=MuliuPlanKind.REJECT,
     )
 
 
@@ -607,6 +617,78 @@ async def test_registry_knowledge_decision_answers_without_confirmation(tmp_path
     buttons = card["elements"][2]["actions"]
     assert [b["value"] for b in buttons] == [{"action": "qa_feedback", "request_message_id": feishu.cards[0][0], "vote": v}
                                              for v in ("up", "down")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chat_id", "text", "expected_question"), [
+    ("oc_wiki", "列出所有剧本的名字", "列出所有剧本的名字"),
+    ("oc_wiki", "Weekly GVG 停服", "Weekly GVG 停服"),
+    ("oc_ops", "问题 列出所有剧本的名字", "列出所有剧本的名字"),
+    ("oc_ops", "查询 6001 服信息", None),
+])
+async def test_wiki_group_bypasses_planner_and_operation_entrypoints(tmp_path, chat_id, text, expected_question):
+    config = make_config(runtime=RuntimeConfig(role="gateway"))
+    store = MessageJobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    questions = TeamKbQuestionStore(tmp_path / "jobs.sqlite3")
+    questions.initialize()
+    reports = ExecutionReportStore(tmp_path / "jobs.sqlite3")
+    reports.initialize()
+    reports.set_message_routing_groups({"oc_wiki": "wiki", "oc_ops": "operations"})
+    reports.set_message_routing_mode(MESSAGE_ROUTING_WIKI_GROUP)
+    store.create_if_new("om_route", "evt_route", chat_id, "ou_user", text, chat_type="group")
+    feishu = FakeFeishuClient()
+    planner = FakeTracePlanner(make_rejected_plan())
+    processor = MessageJobProcessor(
+        config, store, ConversationStore(4), FakeAIClient(), feishu,
+        operation_planner=planner, team_kb_questions=questions, report_store=reports,
+    )
+
+    await processor.process_one("om_route")
+
+    if expected_question is None:
+        assert planner.requests == [text]
+        assert questions.claim() == []
+    else:
+        assert planner.requests == []
+        assert [question["text"] for question in questions.claim()] == [expected_question]
+        assert not feishu.cards and not feishu.replies
+        assert store.get("om_route").status == "done"
+
+    if chat_id == "oc_wiki" and text.startswith("列出"):
+        reports.set_message_routing_groups({"oc_new_wiki": "wiki", "oc_wiki": "operations"})
+        assert not processor.is_wiki_only_chat("oc_wiki")
+        assert processor.is_wiki_only_chat("oc_new_wiki")
+        reports.set_message_routing_mode(MESSAGE_ROUTING_PLANNER)
+        assert not processor.is_wiki_only_chat("oc_new_wiki")
+        store.create_if_new("om_rollback", "evt_rollback", "oc_new_wiki", "ou_user", text, chat_type="group")
+        await processor.process_one("om_rollback")
+        assert planner.requests == [text]
+        assert questions.claim() == []
+        assert feishu.replies and feishu.replies[0][0] == "om_rollback"
+
+
+@pytest.mark.asyncio
+async def test_external_operation_reject_still_shows_contract_rejection(tmp_path):
+    config = make_config()
+    store = MessageJobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    request = "执行未登记的脚本列出所有剧本"
+    store.create_if_new("om_reject", "evt_reject", "oc_group", "ou_user", request, chat_type="group")
+    feishu = FakeFeishuClient()
+    script_knowledge = FakeScriptKnowledgeBase()
+    processor = MessageJobProcessor(
+        config, store, ConversationStore(4), FakeAIClient(), feishu,
+        operation_planner=FakeTracePlanner(make_rejected_plan()),
+        muliu_firewall=production_firewall(config), route_resolver=production_route_resolver(),
+        script_knowledge_base=script_knowledge, script_catalog=FakeCatalog(), intent_router=MuliuIntentRouter(),
+    )
+
+    await processor.process_one("om_reject")
+
+    assert store.get("om_reject").status == "done"
+    assert script_knowledge.queries == []
+    assert feishu.replies == [("om_reject", "❌ 未执行\n原因：当前未登记列出所有剧本名称的查询能力。")]
 
 
 @pytest.mark.asyncio

@@ -41,6 +41,11 @@ READ_SUCCESS_MODE_AI = "ai"
 READ_SUCCESS_MODE_TEMPLATE = "template"
 READ_SUCCESS_MODES = (READ_SUCCESS_MODE_AI, READ_SUCCESS_MODE_TEMPLATE)
 SETTING_READ_SUCCESS_MODE = "read_success_mode"
+MESSAGE_ROUTING_PLANNER = "planner"
+MESSAGE_ROUTING_WIKI_GROUP = "wiki_group"
+MESSAGE_ROUTING_MODES = (MESSAGE_ROUTING_PLANNER, MESSAGE_ROUTING_WIKI_GROUP)
+SETTING_MESSAGE_ROUTING_MODE = "message_routing_mode"
+SETTING_MESSAGE_ROUTING_GROUPS = "message_routing_groups"
 
 KEY_ERROR_LINE_COUNT = 3
 ERROR_KEYWORDS = (
@@ -365,11 +370,30 @@ class ExecutionReportStore:
     def set_read_success_mode(self, mode: str) -> None:
         if mode not in READ_SUCCESS_MODES:
             raise ValueError("unknown read success mode: {}".format(mode))
+        self._set_setting(SETTING_READ_SUCCESS_MODE, mode)
+
+    def message_routing_mode(self) -> str:
+        value = self._get_setting(SETTING_MESSAGE_ROUTING_MODE)
+        return value if value in MESSAGE_ROUTING_MODES else MESSAGE_ROUTING_PLANNER
+
+    def set_message_routing_mode(self, mode: str) -> None:
+        if mode not in MESSAGE_ROUTING_MODES:
+            raise ValueError("unknown message routing mode: {}".format(mode))
+        self._set_setting(SETTING_MESSAGE_ROUTING_MODE, mode)
+
+    def message_routing_groups(self) -> dict[str, str]:
+        value = self._get_setting(SETTING_MESSAGE_ROUTING_GROUPS)
+        return json.loads(value) if value else {}
+
+    def set_message_routing_groups(self, groups: dict[str, str]) -> None:
+        self._set_setting(SETTING_MESSAGE_ROUTING_GROUPS, json.dumps(groups, sort_keys=True))
+
+    def _set_setting(self, key: str, value: str) -> None:
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO execution_report_settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (SETTING_READ_SUCCESS_MODE, mode),
+                (key, value),
             )
             conn.commit()
 

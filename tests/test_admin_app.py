@@ -78,6 +78,34 @@ def test_mode_switch_and_samples(tmp_path):
     assert [s["message_id"] for s in samples] == ["om_1"]
 
 
+def test_message_routing_settings_switch_and_persist_group_changes(tmp_path):
+    store = _store(tmp_path)
+    client = _client_with(create_admin_app(store, wiki_chat_routing_available=True))
+    mode_url = "/api/settings/message-routing-mode"
+    groups_url = "/api/settings/message-routing-groups"
+    assert "编辑群线路" in client.get("/").text
+    assert client.get("/api/summary").json()["message_routing_mode"] == "planner"
+    assert client.put(mode_url, headers=HEADERS, json={"mode": "wiki_group"}).status_code == 409
+    assert client.put(mode_url, headers=HEADERS, json={"mode": "bad"}).status_code == 400
+    groups = {"wiki": ["oc_wiki"], "operations": ["oc_ops"]}
+    assert client.put(groups_url, json=groups).status_code == 403
+    assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": ["ou_wrong"]}).status_code == 400
+    assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": ["oc_ops"]}).status_code == 400
+    assert client.put(groups_url, headers=HEADERS, json=groups).json() == {
+        "message_routing_groups": {"oc_wiki": "wiki", "oc_ops": "operations"},
+    }
+    assert client.put(mode_url, headers=HEADERS, json={"mode": "wiki_group"}).status_code == 200
+    assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": []}).status_code == 409
+    assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": ["oc_new"]}).status_code == 200
+    reopened = _store(tmp_path)
+    assert reopened.message_routing_mode() == "wiki_group"
+    assert reopened.message_routing_groups() == {"oc_new": "wiki", "oc_ops": "operations"}
+    assert client.put(mode_url, json={"mode": "planner"}).status_code == 403
+    assert client.put(mode_url, headers=HEADERS, json={"mode": "planner"}).status_code == 200
+    assert reopened.message_routing_mode() == "planner"
+    assert reopened.message_routing_groups()["oc_new"] == "wiki"
+
+
 def test_admin_server_binds_loopback_only(tmp_path):
     import socket
     import time

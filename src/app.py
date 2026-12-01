@@ -157,6 +157,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     event_handler = FeishuEventHandler(
         config, job_store, job_queue, job_processor=job_processor, duty_queries=duty_queries,
         table_questions=team_kb_questions if config.runtime.role == "gateway" else None,
+        is_wiki_only_chat=job_processor.is_wiki_only_chat,
     )
 
     @asynccontextmanager
@@ -213,6 +214,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     route_store=route_store,
                     route_contracts=executable_contracts,
                     team_kb_reviews=team_kb_reviews,
+                    wiki_chat_routing_available=config.runtime.role == "gateway",
                 ),
                 port=config.admin.port,
             )
