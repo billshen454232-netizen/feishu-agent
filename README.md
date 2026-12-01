@@ -104,6 +104,20 @@ card.action.trigger
 
 实际权限名称、发布和重新授权以飞书开放平台提示为准。`card.action.trigger` 用于确认、取消和更新操作卡片，服务端需在飞书时限内返回。
 
+## JKS 更新 Team KB（Wiki）
+
+首次配置完成后，在 JKS 上**平时拉取 `feishu-agent` 代码的仓库目录**运行：
+
+```bash
+git pull --ff-only && sudo systemctl restart team-kb.service
+```
+
+不需要跑发布脚本或复制文件。首次安装 Pi 依赖，或本次更新改了 `tools/team_kb/pi/package-lock.json` 时，在拉取后、重启前运行 `npm --prefix tools/team_kb/pi ci --ignore-scripts`。如果拉取、安装或重启报错，先停下来查看输出。
+
+更新后打开内网 Wiki 的 `/wiki/` 和 `/wiki/upload.html`，或在 JKS 执行 `curl -fsS http://127.0.0.1:8091/api/health`，确认返回 `"ok": true`。只更新 Wiki 不必重启 Gateway 或 Worker；如果这次拉取也更新了同一目录下的 Worker 运行代码，应在同一个维护窗口按 Worker 流程重启它。
+
+旧部署仍从 `/opt/team-kb/tools/server.py` 启动的，先按[首次切换指南](deployment/team-kb/README.md)配置一次；原有资料不搬迁。
+
 ## 本地验证
 
 ```bash

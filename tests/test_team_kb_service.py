@@ -215,6 +215,34 @@ def _kb(tmp_path):
     return kb
 
 
+def test_wiki_entry_pages_are_read_from_checkout_not_data_directory(tmp_path, monkeypatch):
+    import threading
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    kb = _kb(tmp_path)
+    site = tmp_path / "site"
+    site.mkdir(exist_ok=True)
+    for name in ("index.html", "upload.html"):
+        (site / name).write_text("旧版页面", encoding="utf-8")
+    monkeypatch.setattr(server.Handler, "kb", kb)
+    with server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever)
+        thread.start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        try:
+            for path, name in (("/", "index.html"), ("/index.html", "index.html"), ("/upload.html", "upload.html")):
+                with urlopen(base + path, timeout=5) as response:
+                    assert response.read() == (_TOOLS / name).read_bytes()
+                    assert response.headers["Content-Type"] == "text/html; charset=utf-8"
+            with pytest.raises(HTTPError) as error:
+                urlopen(base + "/server.py", timeout=5)
+            assert error.value.code == 404
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
 def test_configured_upload_groups_reload_on_next_request(tmp_path, monkeypatch):
     import threading
     from urllib.error import HTTPError

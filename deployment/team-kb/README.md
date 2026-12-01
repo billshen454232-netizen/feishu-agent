@@ -1,44 +1,18 @@
-# Team KB 独立发布与迁机
+# Team KB 部署与迁机
 
-源码仍在同一仓库的 `tools/team_kb/`，但 Team KB 独立发布。Git 提交是程序源码的唯一来源。JKS 快照已核对：组别、拆分、上传页与本地源码一致，卡片生成规则与本地一致。实际运行配置和 Wiki 资料不是发布产物。
+Team KB 直接运行 `feishu-agent` 仓库里的 `tools/team_kb/`，有自己的 `team-kb.service`。日常更新见[仓库首页](../../README.md#jks-更新-team-kbwiki)。不需要运行 `release.py`、复制代码或维护 `current` 链接。如果此前运行过旧发布脚本，它生成的副本不参与这套部署，不必删除。
 
-## 目录约定
+## 首次切换 JKS（仅一次）
 
-- `/opt/team-kb-code/releases/<完整提交>`：完整代码、静态入口和按锁文件安装的 Pi 依赖。不要在版本目录修改文件。
-- `/opt/team-kb-code/current`：指向一个 release；systemd 和 Nginx 使用同一版本。
-- `/opt/team-kb`：现有持久目录，保留 `ai.json`、`groups.json`、`team-kb.env`、`cases/`、`cards/`、`inbox/`、`pending/`、`registry/`、数据仓库的 `.git` 和以后新增的 SQLite 文件及其备份。`site/_assets/` 是已有的离线 Docsify 资源，随数据备份或另行从受信来源恢复。`index.md` 和生成的页面可重建。保留现有数据仓库的权限和远程设置；源码发布不推送数据。
-- Gateway 的连接参数目前仍从本机 Worker 配置读取。单独迁走 Team KB 时，只在目标机安全配置所需的 Gateway 地址和 Worker token 并调整 `--agent-config`，无需搬运完整 Worker 配置。不要把真实配置写进代码仓库。
+1. 在 JKS 上进入**平时拉取 `feishu-agent` 的目录**，运行 `git rev-parse --show-toplevel` 确认仓库位置。用 Node ≥22.19 安装 Pi 依赖：`npm --prefix tools/team_kb/pi ci --ignore-scripts`。这些依赖留在仓库的 `tools/team_kb/pi/node_modules/`，不需要复制。
+2. 等上传和导入结束，备份现有 systemd unit、Nginx 站点和 `/opt/team-kb/team-kb.env`，备份不要放到网页目录。在 `team-kb.env` 中加入 `TEAM_KB_REPO`，值填第 1 步查到的仓库绝对路径，保留其他环境变量及文件权限。核对真正使用的 Gateway 连接配置路径与模板一致；不一致就保留实际路径。
+3. 在 `/etc/systemd/system/team-kb.service` 中应用 [`team-kb.service`](../../tools/team_kb/team-kb.service) 的启动配置。只修改 Nginx 的 **8090 Wiki 站点**：按 [Nginx 模板](../../tools/team_kb/nginx-team-kb.conf) 把 `/`、`/index.html`、`/upload.html` 三个入口转给 Team KB。资料页和离线资源仍由 Nginx 从现有 `site/` 提供。保留现网访问控制、其他站点和 `/wiki/` 反代。
+4. 运行 `sudo systemd-analyze verify /etc/systemd/system/team-kb.service` 和 `sudo nginx -t`。两项通过后运行 `sudo systemctl daemon-reload && sudo systemctl restart team-kb.service`。在 JKS 用 `curl -fsS http://127.0.0.1:8091/api/health` 和 `curl -fsS -o /dev/null http://127.0.0.1:8091/upload.html` 验证，再运行 `sudo systemctl reload nginx`。从浏览器验证 Wiki 首页、上传页、离线资源和搜索，从飞书复测一条问答。
 
-## 准备版本（不改线上进程）
+任何一步报错先停。首次切换需回退时，恢复先前备份的 unit、环境文件和 Nginx 站点，检查后重载和重启对应服务。不搬数据，也不用删除旧代码。
 
-在有独立源码副本、Python ≥3.9、Node ≥22.19 和 npm 的机器上，从已验收的**可信提交**执行：
+## 迁机要带什么
 
-```sh
-python3 deployment/team-kb/release.py --repo "$PWD" --ref <commit>
-```
-
-发布只读取提交对象，不读工作区的未提交文件。安装锁定依赖并验明 Python、Node 桥接可加载后才生成完整版本目录。失败不改变 `current`，不重试或切换线上版本。相同提交已经存在时先检查该版本目录，不直接覆盖。
-
-## 首次迁移（操作前确认窗口）
-
-1. 冻结上传，等现有导入任务结束，按内部方式备份持久目录和实际 systemd/Nginx 配置；避免把备份放在对外服务的目录。记录现有 Wiki 和健康检查状态。不要移动现有数据目录。
-2. 准备新 release。记录完整路径，创建 `/opt/team-kb-code/current` 指向该 release。确认 Python 入口、两个 HTML 入口及 `REVISION` 存在。
-3. 核对并安装 `tools/team_kb/team-kb.service`。只把 **8090 的 Team KB 站点**合入 `tools/team_kb/nginx-team-kb.conf` 的两个 HTML alias 和首页重写；保留现网的其他站点、访问控制和 `/wiki/` 反代。先做 `systemd-analyze verify` 和 `nginx -t`。通过后 `systemctl daemon-reload`，重启 `team-kb.service`，再热加载 Nginx。不要重启飞书 Gateway 或 Worker。
-4. 验证 `systemctl is-active team-kb.service`、`/wiki/`、`/wiki/upload.html`、`/wiki/_assets/docsify.min.js`、`/wiki/api/health`、`/wiki/api/groups` 和已知搜索结果，再从飞书发送一条 Wiki 问题。检查 Python 命令行指向 `current` 对应的版本。首次迁移回退使用原 unit 和原 Nginx 配置，保留现有 `tools/` 和 `site` 旧入口直到验收结束。
-
-## 后续更新与回滚
-
-先准备版本，保存 `readlink /opt/team-kb-code/current` 的结果，再从同一目录用临时链接原子替换指针（GNU/Linux）：
-
-```sh
-cd /opt/team-kb-code
-ln -s -- 'releases/<commit>' current.next
-mv -Tf -- current.next current
-systemctl restart team-kb.service
-```
-
-**同步指针和重启是同一次操作。** 健康检查失败先保留错误和状态，按约定确认后把链接切回上一版并重启。代码回滚不恢复或删除数据；未来引入不兼容的数据迁移时需另做备份及迁移/回滚验证。
-
-## 迁机验收
-
-先在隔离目录用合成或获准的持久数据备份，从同一提交准备 release。复制离线资源，运行 `python3 <release>/build_site.py <data-dir>` 重建生成页；启动一个不接生产 Gateway 的实例，验证健康、组别、搜索、上传、Pi 问答接口及两处静态入口。完成后再考虑生产切换。配置或数据中的秘密不得上传到源码仓库或未授权服务。
+- Git 仓库重新拉取，按锁文件安装 Pi 依赖。`TEAM_KB_REPO` 填新机实际仓库路径；不要把真实配置提交到仓库。
+- 备份并恢复 `/opt/team-kb` 中的 `ai.json`、`groups.json`、`team-kb.env`、`cases/`、`cards/`、`inbox/`、`pending/`、`registry/`、数据仓库的 `.git` 与新增的数据文件；`site/_assets/` 中的离线资源也要保留。`site/` 的生成页面和 `index.md` 可用 `python3 tools/team_kb/build_site.py /opt/team-kb` 重建。
+- 如果只迁 Wiki、不迁 Worker，在目标机安全配置 Gateway 地址和 Worker token，并在 unit 指定对应的 `--agent-config`，无需搬运完整 Worker 私有配置。先在不接生产 Gateway 的实例验证恢复结果。

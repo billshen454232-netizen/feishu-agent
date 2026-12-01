@@ -40,6 +40,7 @@ import table_qa  # noqa: E402
 
 logger = logging.getLogger("team-kb")
 
+ENTRY_PAGES = {"/": "index.html", "/index.html": "index.html", "/upload.html": "upload.html"}
 DEFAULT_GROUPS = ("系统组", "赛季组", "国服", "其他")
 GROUP_NAME = re.compile(r"[0-9A-Za-z_·一-龥][0-9A-Za-z_·一-龥 -]{0,19}")
 NAME = re.compile(r"^[0-9A-Za-z_·一-龥]{1,20}$")
@@ -437,6 +438,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         url = urlparse(self.path)
+        if url.path in ENTRY_PAGES:
+            body = Path(__file__).with_name(ENTRY_PAGES[url.path]).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if url.path == "/api/health":
             return self._json(200, {"ok": True, "features": len(self.kb.index.features), "rows": len(self.kb.index.rows)})
         imported = re.fullmatch(r"/api/imports/([a-f0-9]{32})", url.path)
