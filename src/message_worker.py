@@ -1194,15 +1194,25 @@ class MessageJobProcessor:
             await self._reply_answer(message_id, "📒 组内知识库",
                                      "已审核答案（问答 #{}）\n\n{}".format(exact["archive_id"], exact["answer"]), fallback=reply)
             self._store.mark_done(message_id)
-            self._conversations.append(job.chat_id, "user", job.text)
-            self._conversations.append(job.chat_id, "assistant", reply)
+            if self._config.runtime.role != "gateway":
+                self._conversations.append(job.chat_id, "user", job.text)
+                self._conversations.append(job.chat_id, "assistant", reply)
             self._record_team_kb_qa(job.message_id, question, exact["answer"], sources={"archives": [exact["archive_id"]]},
                                     model="", elapsed_ms=0, status=QA_REUSED)
             self._append_conversation_log(job, "team_kb", reply, generation=generation)
             return
         references = [{"id": item["archive_id"], "question": item["canonical_question"], "answer": item["answer"],
                        "stale": bool(item.get("stale"))} for item in similar]
-        self._team_kb_questions.ask(message_id, job.chat_id, question, references=references)
+        request_scope = {}
+        if self._config.runtime.role == "gateway":
+            request_scope = {
+                "chat_type": job.chat_type,
+                "user_id": job.user_id,
+                "thread_id": job.thread_id,
+                "root_id": job.root_id,
+                "scope": job.scope,
+            }
+        self._team_kb_questions.ask(message_id, job.chat_id, question, references=references, **request_scope)
         # The Gateway queue's part is done; a restart must not ask again (the answer is delivered by message id).
         self._store.mark_done(message_id)
         logger.warning("team kb question queued message_id=%s chars=%s references=%s",
@@ -1233,8 +1243,10 @@ class MessageJobProcessor:
         job = self._store.get(message_id)
         if job is None:
             return
-        self._conversations.append(job.chat_id, "user", job.text)
-        self._conversations.append(job.chat_id, "assistant", reply)
+        # The Team KB service owns Gateway history. Don't mix it into the legacy chat-wide buffer.
+        if self._config.runtime.role != "gateway":
+            self._conversations.append(job.chat_id, "user", job.text)
+            self._conversations.append(job.chat_id, "assistant", reply)
         self._append_conversation_log(
             job, kind, reply, source_paths=tuple(s.get("path", "") for s in question.get("sources") or []),
         )

@@ -139,6 +139,10 @@ class CardAI:
         self.models, self.timeout = models, timeout
         self.wiki_engine = "direct"
         self.pi_system_prompt: Optional[str] = None
+        self.pi_settings: Dict = {}
+        self.pi_embedding: Optional[Dict] = None
+        self.pi_import_batch_size = 0
+        self.pi_import_background: tuple[dict, ...] = ()
         self.wecom_tables_configured = any('wecom_tables' in model for model in models)
         self._open = None if allow_redirects else build_opener(_NoRedirects()).open
 
@@ -164,9 +168,22 @@ class CardAI:
         ai.wiki_engine = data.get("wiki_engine", "direct")
         if ai.wiki_engine not in ("direct", "pi"):
             raise ValueError("ai.json 的 wiki_engine 必须是 direct 或 pi")
+        from pi_context import import_background_from_config, settings_from_config
+
         pi = data.get("pi", {})
-        if not isinstance(pi, dict):
-            raise ValueError("ai.json 的 pi 必须是对象")
+        ai.pi_settings = settings_from_config(pi)
+        ai.pi_import_background = import_background_from_config(pi.get("import_background", []))
+        for model in models:
+            if "context_window" in model:
+                settings_from_config({**ai.pi_settings, "context_window": model["context_window"],
+                                      "reserve_tokens": 512})
+        ai.pi_embedding = pi.get("embedding")
+        if ai.pi_embedding is not None and not isinstance(ai.pi_embedding, dict):
+            raise ValueError("ai.json 的 pi.embedding 必须是对象")
+        batch_size = pi.get("import_batch_size", 0)
+        if type(batch_size) is not int or not 0 <= batch_size <= 8:
+            raise ValueError("ai.json 的 pi.import_batch_size 须为 0–8 的整数")
+        ai.pi_import_batch_size = batch_size
         if "system_prompt" in pi:
             prompt = pi["system_prompt"]
             if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 12000:

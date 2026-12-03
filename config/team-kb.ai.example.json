@@ -1,0 +1,24 @@
+{
+  "wiki_engine": "pi",
+  "timeout_seconds": 90,
+  "pi": {
+    "system_prompt": "你是组内 Wiki 助手。按问题选择查证方式，只依据可核实资料作答；资料不足时说明缺口，不把候选资料当成完整答案。",
+    "context_window": 256000,
+    "reserve_tokens": 2048,
+    "compact_ratio": 0.9,
+    "keep_recent_turns": 4,
+    "max_tool_calls": null,
+    "import_batch_size": 0,
+    "import_reserve_tokens": 4096,
+    "import_background": [],
+    "embedding": null
+  },
+  "models": [
+    {
+      "base_url": "https://example.invalid/v1",
+      "api_key": "REPLACE_ME",
+      "model": "REPLACE_ME",
+      "priority": 0
+    }
+  ]
+}

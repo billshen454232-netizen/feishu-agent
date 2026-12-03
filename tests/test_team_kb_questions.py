@@ -1,12 +1,16 @@
 import json
+import sqlite3
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from src.app import _deliver_expired_team_kb_questions, create_app
+from src.config import RuntimeConfig
 from src.conversation import ConversationStore
+from src.event_handler import FeishuEventHandler
 from src.message_jobs import MessageJobStore
-from src.message_worker import MessageJobProcessor
+from src.message_worker import MessageJobProcessor, MessageJobQueue
 from src.muliu_plan import MuliuPlan, MuliuPlanKind, parse_plan
 from src.muliu_planner import MuliuPlanGeneration, MuliuPlanner
 from src.team_kb_questions import (
@@ -59,6 +63,112 @@ def test_duty_queue_isolated_from_team_kb_and_rejects_late_result(tmp_path):
     assert store.finish("om_duty", answer, now=1121, source="wecom_duty", max_age=120) is None
     assert store.expire(now=1121) == []
     assert [item["question_id"] for item in store.expire(now=1121, source="wecom_duty")] == ["om_duty"]
+
+
+def test_question_scope_migration_keeps_existing_claim_packets(tmp_path):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as conn:
+        conn.executescript("""
+            CREATE TABLE team_kb_questions (
+                question_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL,
+                status TEXT NOT NULL, asked_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL DEFAULT 0,
+                answered_at INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
+                sources_json TEXT NOT NULL DEFAULT '[]', model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO team_kb_questions (question_id, chat_id, text, status, asked_at)
+            VALUES ('om_old', 'oc_group', 'old', 'pending', 10);
+        """)
+    store = TeamKbQuestionStore(database)
+    store.initialize()
+    store.initialize()
+    assert store.claim(now=11) == [{"id": "om_old", "text": "old", "asked_at": 10, "references": []}]
+    assert store.get("om_old")["scope"] == ""
+    assert store.ask("om_new", "oc_group", "new", now=12, scope="scope-one", thread_id="omt_topic", user_id="ou_a")
+    assert not store.ask("om_new", "oc_group", "duplicate", now=13, scope="scope-two")
+    assert store.claim(now=14) == [{"id": "om_new", "text": "new", "asked_at": 12, "references": [], "scope": "scope-one"}]
+    assert store.get("om_new")["thread_id"] == "omt_topic"
+
+
+def _scope_event(message_id, *, chat_id="oc_group", sender="ou_a", **metadata):
+    return {
+        "header": {"event_id": "ev_" + message_id, "event_type": "im.message.receive_v1", "token": "verify"},
+        "event": {
+            "sender": {"sender_id": {"open_id": sender}},
+            "message": {
+                "chat_type": "group", "chat_id": chat_id, "message_id": message_id, "message_type": "text",
+                "content": json.dumps({"text": "@_user_1 问题 浮桥谁测的"}),
+                "mentions": [{"key": "@_user_1"}], **metadata,
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_gateway_persists_scopes_through_event_restart_and_question_claim(tmp_path):
+    config = make_config(runtime=RuntimeConfig(role="gateway"))
+    jobs = MessageJobStore(tmp_path / "jobs.sqlite3")
+    jobs.initialize()
+    queue = MessageJobQueue()
+    handler = FeishuEventHandler(config, jobs, queue)
+    inputs = [
+        _scope_event("om_start", scope="caller-supplied"),
+        _scope_event("om_next"),
+        _scope_event("om_reply", root_id="om_start", thread_id="omt_topic"),
+        _scope_event("om_thread", thread_id="omt_topic"),
+        _scope_event("om_root_only", root_id="om_start"),
+        _scope_event("om_other_user", root_id="om_start", thread_id="omt_topic", sender="ou_b"),
+        _scope_event("om_other_chat", root_id="om_start", thread_id="omt_topic", chat_id="oc_other"),
+        _scope_event("om_other_topic", root_id="om_start", thread_id="omt_different"),
+        _scope_event("om_malformed", root_id={"id": "om_start"}, thread_id="invalid"),
+        _scope_event("om_unknown_sender", root_id="om_start", thread_id="omt_topic", sender=None),
+        _scope_event("om_unknown_sender_2", root_id="om_start", thread_id="omt_topic", sender=None),
+    ]
+    for payload in inputs:
+        assert await handler.handle(payload) == {"code": 0}
+
+    recovered = MessageJobStore(jobs.database_path)
+    recovered.initialize()
+    questions = _store(tmp_path)
+    conversations = ConversationStore(4)
+    processor = MessageJobProcessor(config, recovered, conversations, FakeAIClient(), FakeFeishuClient(),
+                                    team_kb_questions=questions)
+    for payload in inputs:
+        message_id = payload["event"]["message"]["message_id"]
+        assert (await queue.get()).message_id == message_id
+        await processor.process_one(message_id)
+    claimed = {item["id"]: item for item in questions.claim(limit=len(inputs))}
+    scopes = {message_id: item["scope"] for message_id, item in claimed.items()}
+    for message_id in ("om_reply", "om_thread", "om_root_only"):
+        assert scopes[message_id] == scopes["om_start"]
+    assert len(set(scopes.values())) == len(inputs) - 3
+    assert all(scope.startswith("feishu-v1-") for scope in scopes.values())
+    assert set(claimed["om_reply"]) == {"id", "text", "asked_at", "references", "scope"}
+    job = recovered.get("om_reply")
+    stored = questions.get("om_reply")
+    assert {key: stored[key] for key in ("chat_id", "chat_type", "user_id", "root_id", "thread_id", "scope")} == {
+        "chat_id": "oc_group", "chat_type": "group", "user_id": "ou_a", "root_id": "om_start",
+        "thread_id": "omt_topic", "scope": job.scope,
+    }
+    assert job.root_id == "om_start" and job.thread_id == "omt_topic"
+    assert recovered.get("om_other_chat").root_id == recovered.get("om_malformed").root_id == ""
+    answer = parse_answer(ANSWER)
+    await processor.deliver_team_kb_answer(questions.finish("om_reply", answer), format_reply(answer), answer=answer)
+    assert conversations.get("oc_group") == []
+    await processor.wait_for_background()
+
+
+@pytest.mark.asyncio
+async def test_gateway_without_verification_cannot_resume_context(tmp_path):
+    config = make_config(runtime=RuntimeConfig(role="gateway"))
+    config = replace(config, feishu=replace(config.feishu, verification_token=""))
+    jobs = MessageJobStore(tmp_path / "jobs.sqlite3")
+    jobs.initialize()
+    handler = FeishuEventHandler(config, jobs, MessageJobQueue())
+    for message_id in ("om_one", "om_two"):
+        await handler.handle(_scope_event(message_id, thread_id="omt_topic"))
+    one, two = jobs.get("om_one"), jobs.get("om_two")
+    assert one.scope and two.scope and one.scope != two.scope
+    assert one.thread_id == two.thread_id == ""
 
 
 def test_prefix_answer_validation_and_reply_format():
@@ -150,8 +260,13 @@ def test_gateway_question_endpoints_long_poll_and_deliver(monkeypatch, tmp_path)
     with TestClient(create_app(config_path)) as client:
         assert client.get("/internal/team-kb/questions").status_code == 401
         assert client.get("/internal/team-kb/questions?wait=0", headers=headers).json() == {"items": []}
-        TeamKbQuestionStore(tmp_path / "jobs.sqlite3").ask("om_1", "oc_1", "浮桥谁测的")
-        assert client.get("/internal/team-kb/questions?wait=5", headers=headers).json()["items"][0]["id"] == "om_1"
+        questions = TeamKbQuestionStore(tmp_path / "jobs.sqlite3")
+        questions.ask("om_1", "oc_1", "浮桥谁测的")
+        questions.ask("om_scoped", "oc_1", "追问", scope="opaque-scope", user_id="ou_private")
+        claimed = {item["id"]: item for item in client.get("/internal/team-kb/questions?wait=5", headers=headers).json()["items"]}
+        assert set(claimed["om_1"]) == {"id", "text", "asked_at", "references"}
+        assert set(claimed["om_scoped"]) == {"id", "text", "asked_at", "references", "scope"}
+        assert claimed["om_scoped"]["scope"] == "opaque-scope"
         assert client.post("/internal/team-kb/questions/om_1/answer", json={"ok": True}, headers=headers).status_code == 422
         assert client.post("/internal/team-kb/questions/om_1/answer", json=ANSWER, headers=headers).json() == {"status": "ok"}
         assert client.post("/internal/team-kb/questions/om_1/answer", json=ANSWER, headers=headers).status_code == 404

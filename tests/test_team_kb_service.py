@@ -547,6 +547,54 @@ B01 示例
     assert kb.upload(payload)["files"][0]["import_id"] == identifier and len(queued) == 2
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_pi_import_keeps_valid_partial_cards_and_only_regenerates_rejected_member(tmp_path, monkeypatch, resume):
+    import pi_cards
+
+    kb = _kb(tmp_path)
+    ai = FakeAI()
+    ai.pi_import_batch_size, ai.models, ai.timeout, ai.pi_settings = 2, [], 20, {}
+    kb.cards = server.CardWorker(kb, ai)
+    kb.cards.enqueue = lambda key: None
+    sections = [server.split_upload.Section(
+        title, "测试员", f"{title}.md",
+        TABLE.replace("# 浮桥 用例集\n", f"# 浮桥 用例集\n\n> S16/W13 星命｜{title}｜测试员｜历史用例\n\n"), 3,
+    ) for title in ("第一页", "第二页")]
+    identifier = kb.stage_import(b"fixture", sections, "tester", "赛季组", "20261202-000000")
+    folder = tmp_path / "inbox" / "_imports" / identifier
+    calls = []
+
+    def generate_batch(models, timeout, members, *, settings, context):
+        ids = [doc_id for doc_id, _ in members]
+        calls.append(ids)
+        first = ids[0]
+        tools = pi_cards.BatchTools(members, context)
+        if first == "1":
+            assert json.loads((folder / "state.json").read_text(encoding="utf-8"))["ready"] == 1
+            assert not list((tmp_path / "cases").rglob("*.md"))
+            recalled = tools("recall_import_context", {"doc_id": first})
+            assert [item["doc_id"] for item in recalled["earlier_excerpts"]] == ["0"]
+            if resume and len(calls) == 2:
+                raise cards.CardError("fixture interrupted")
+        row = tools("search_wiki", {"query": "点击建造浮桥"})["results"][0]
+        source = [{"doc_id": first, "line": row["line"], "quote": "点击建造浮桥"}]
+        return pi_cards.BatchResult({first: REPLY}, {first: source}, {key: "invalid_entry" for key in ids[1:]})
+
+    monkeypatch.setattr(pi_cards, "generate_batch", generate_batch)
+    kb.cards.process_import(identifier)
+    if resume:
+        assert json.loads((folder / "state.json").read_text(encoding="utf-8"))["status"] == "failed"
+        assert kb.stage_import(b"fixture", sections, "tester", "赛季组", "20261202-000000") == identifier
+        kb.cards = server.CardWorker(kb, ai)
+        kb.cards.process_import(identifier)
+    assert calls == [["0", "1"], ["1"]] + ([["1"]] if resume else [])
+    state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+    assert state["ready"] == 2 and state["status"] == "done"
+    assert (folder / "0.sources.json").is_file() and (folder / "1.sources.json").is_file()
+    assert len(kb.index.features) == 2
+    assert not ai.calls
+
+
 def test_upload_queues_an_ai_card_that_becomes_searchable(tmp_path):
     kb = _kb(tmp_path)
     kb.cards = server.CardWorker(kb, FakeAI())
@@ -669,6 +717,38 @@ def test_pi_answer_uses_masked_index_results_and_reports_matching_sources(tmp_pa
     result = qa.answer("补兵连接地址", index, pi_ai)
     assert result["model"] == "pi-fixture" and result["text"] == "见亲卫队用例。"
     assert [item["title"] for item in result["sources"]] == ["亲卫队"]
+
+
+def test_pi_sources_include_only_cited_evidence_and_failures_are_unsuccessful(monkeypatch):
+    from types import SimpleNamespace
+
+    ai = SimpleNamespace(pi_embedding=None, pi_system_prompt=None, models=[], timeout=20, pi_settings={})
+    candidate = {"doc_id": "a" * 32, "path": "group/old.md", "title": "同名"}
+    actual = {"doc_id": "b" * 32, "path": "group/new.md", "title": "同名"}
+
+    class Wiki:
+        def call(self, name, args):
+            if name == "list_wiki_docs":
+                return {"documents": [candidate, actual], "sources": [candidate, actual]}
+            return {"document": actual, "sources": [actual]}
+
+    def agent(models, timeout, system, question, tool, **options):
+        tool("list_wiki_docs", {})
+        if question == "目录":
+            return "请明确赛季。", "fixture"
+        tool("read_wiki_doc", {"doc_id": actual["doc_id"]})
+        return f"有资料 [wiki:{candidate['doc_id']}][wiki:{actual['doc_id']}]", "fixture"
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", agent)
+    assert qa.answer_with_agent("目录", ai, [], Wiki())["sources"] == []
+    result = qa.answer_with_agent("查证", ai, [], Wiki())
+    assert result["sources"] == [qa.source(actual)] and "[wiki:" not in result["text"]
+
+    def fail(*args, **kwargs):
+        raise cards.CardError("timeout")
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", fail)
+    assert not qa.answer_with_agent("查证", ai, [], Wiki())["ok"]
 
 
 def test_pi_failure_labels_sources_as_candidates_without_repeating_them(tmp_path, monkeypatch):

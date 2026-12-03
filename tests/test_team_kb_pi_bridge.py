@@ -65,3 +65,179 @@ def test_pi_answers_after_search_budget(monkeypatch, extra_calls):
     assert requests[-1]["tool_choice"] == "none"
     assert any(m["role"] == "tool" and "零散剧本" in m["content"] for m in requests[-1]["messages"])
     assert "Wiki 自定义提示词" in requests[0]["messages"][0]["content"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+@pytest.mark.parametrize("long_result", [False, True])
+def test_scoped_agent_compacts_then_reads_document_without_forced_search(monkeypatch, caplog, long_result):
+    caplog.set_level("INFO", logger="pi_qa")
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    requests, calls = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(requests) == 1 or (long_result and len(requests) == 2):
+                page_args = {"doc_id": "a"}
+                if len(requests) == 2:
+                    page_args["max_chars"] = 200
+                delta = {"tool_calls": [{"index": 0, "id": f"read-{len(requests)}", "type": "function",
+                                       "function": {"name": "read_wiki_doc", "arguments": json.dumps(page_args)}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "查阅原文得出答案。"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": "answer", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def tool(name, args):
+        calls.append((name, args))
+        if name == "compact_history":
+            return {"summary": "压缩后的术语", "turns": [{"question": "最近的问题", "answer": "最近的答案"}]}
+        if long_result and "max_chars" not in args:
+            return {"text": "原" * 6000}
+        return {"text": "测试原稿"}
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = pi_qa.run_agent([
+                {"model": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "fixture"}
+            ], 15, "Wiki 提示词", "请解释那个术语", tool,
+                tool_names=("read_wiki_doc", "get_context_usage"),
+                history={"turns": [{"question": "早期" * 500, "answer": "长段落" * 500}] * 5},
+                settings={"context_window": 8192, "reserve_tokens": 1024})
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert result == ("查阅原文得出答案。", "fixture")
+    expected = [("compact_history", {"keep": 4}), ("read_wiki_doc", {"doc_id": "a"})]
+    if long_result:
+        expected.append(("read_wiki_doc", {"doc_id": "a", "max_chars": 200}))
+        assert any(message["role"] == "tool" and "超出当前上下文容量" in message["content"]
+                   for message in requests[1]["messages"])
+    assert calls == expected
+    assert "Pi model_http" in caplog.text and "'status': 200" in caplog.text
+    assert "Pi model_first_chunk" in caplog.text
+    assert "测试原稿" not in caplog.text
+    assert any("压缩后的术语" in message.get("content", "") for message in requests[0]["messages"])
+    assert any(message["role"] == "tool" and "测试原稿" in message["content"]
+               for message in requests[-1]["messages"])
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_pi_fallback_can_answer_with_evidence_after_tool_budget(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            if len(requests) == 1:
+                delta = {"tool_calls": [{"index": 0, "id": "read-1", "type": "function", "function": {
+                    "name": "read_wiki_doc", "arguments": '{"doc_id":"a"}'}}]}
+                finish = "tool_calls"
+            elif request["model"] == "primary":
+                delta, finish = {"content": "片段"}, "length"
+            else:
+                delta, finish = {"content": "备用模型完成作答"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for content, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": request["model"],
+                         "choices": [{"index": 0, "delta": content, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as service:
+        worker = Thread(target=service.serve_forever)
+        worker.start()
+        try:
+            endpoint = f"http://127.0.0.1:{service.server_port}/v1"
+            result = pi_qa.run_agent([{"model": model, "base_url": endpoint, "api_key": "fixture"}
+                                      for model in ("primary", "backup")], 15, "Wiki", "问题",
+                                     lambda name, args: {"text": "已读取原文证据"},
+                                     tool_names=("read_wiki_doc",), settings={"max_tool_calls": 1})
+        finally:
+            service.shutdown()
+            worker.join()
+
+    assert result == ("备用模型完成作答", "backup")
+    assert requests[-1]["tool_choice"] == "none"
+    assert any("已读取原文证据" in (message.get("content") or "") for message in requests[-1]["messages"])
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node not installed")
+def test_pi_watchdog_reports_process_timeout(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    entry = tmp_path / "unresponsive.mjs"
+    entry.write_text("setInterval(() => {}, 1000);", encoding="utf-8")
+    monkeypatch.setattr(pi_qa, "WATCHDOG_GRACE_SECONDS", 0)
+
+    def exchange(child):
+        assert child.stdout.readline() == ""
+        raise pi_qa.CardError("Pi 问答进程未返回有效结果")
+
+    with pytest.raises(pi_qa.CardError, match="外层终止子进程"):
+        pi_qa._invoke(entry, 1.0, exchange)
+
+
+def test_context_storage_keeps_raw_turns_and_isolates_scope(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_context
+
+    first = pi_context.SessionStore(tmp_path / "context.db", "topic-a")
+    other = pi_context.SessionStore(first.path, "topic-b")
+    for index in range(50):
+        first.append(str(index), f"问{index}", f"答{index}")
+    compact = first.compact(2)
+    assert "答47" in compact["summary"]
+    assert [turn["answer"] for turn in compact["turns"]] == ["答48", "答49"]
+    with pi_context.closing(first.connect()) as db:
+        assert db.execute("SELECT count(*) FROM wiki_turns").fetchone()[0] == 50
+        assert db.execute("SELECT count(*) FROM wiki_turn_extracts").fetchone()[0] == 48
+    assert first.recall("答0")["items"][0]["source_question"] == "0"
+    first.remember("讨论范围是国服", "0")
+    assert first.recall("国服")["items"] and other.recall("国服")["items"] == []
+    assert other.history()["turns"] == []
+
+
+def test_memory_uses_same_embedding_identity_and_scope(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_context
+
+    class Embedder:
+        identity = "fixture-vectors"
+
+        def embed(self, texts):
+            return [[0, 1] if "海外" in text else [1, 0] for text in texts]
+
+    path = tmp_path / "context.db"
+    scope = pi_context.SessionStore(path, "topic-a", Embedder())
+    assert scope.remember("这个话题只考虑国服", "om_source")["vectorized"]
+    assert scope.recall("国内环境")["items"] == [
+        {"text": "这个话题只考虑国服", "source_question": "om_source"},
+    ]
+    assert scope.recall("海外") == {"items": []}
+    assert pi_context.SessionStore(path, "topic-b", Embedder()).recall("国服") == {"items": []}

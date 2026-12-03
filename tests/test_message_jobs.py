@@ -238,6 +238,8 @@ def test_initialize_migrates_legacy_database_with_empty_chat_type(tmp_path):
     job = store.get("legacy")
     assert job is not None
     assert job.chat_type == ""
+    assert (job.thread_id, job.root_id, job.scope) == ("", "", "")
+    assert store.list_recoverable_unfinished(now=1001, recovery_window_seconds=10) == [job]
     assert job.include_execution_logs is True
 
 

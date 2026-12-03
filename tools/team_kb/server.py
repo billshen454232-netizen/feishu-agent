@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_site  # noqa: E402
 import cards  # noqa: E402
 import normalize  # noqa: E402
+import pi_context  # noqa: E402
 import qa  # noqa: E402
 import split_upload  # noqa: E402
 import table_qa  # noqa: E402
@@ -68,6 +69,7 @@ class SearchIndex:
         cases, cards = self._root / "cases", self._root / "cards"
         for path in sorted(cases.rglob("*.md")):
             rel = path.relative_to(cases).as_posix()
+            info = path.stat()
             meta, body = build_site.parse_frontmatter(path.read_text(encoding="utf-8"))
             card_path = cards / rel
             card = build_site.parse_card(card_path.read_text(encoding="utf-8")) if card_path.is_file() else {}
@@ -83,7 +85,8 @@ class SearchIndex:
                 "_text": " ".join([title, keywords, one, " ".join(meta.get("modules") or []), meta.get("owner", "")]).lower(),
                 "_title": title.lower(),
             })
-            qa_features.append(dict(features[-1], card=card, modules=meta.get("modules") or []))
+            qa_features.append(dict(features[-1], card=card, modules=meta.get("modules") or [],
+                                    _case_mtime_ns=info.st_mtime_ns, _case_size=info.st_size))
             rows.extend(self._rows(rel, title, meta.get("owner", ""), body))
         self.features, self.rows, self.qa = features, rows, qa.QAIndex(qa_features, rows)
         logger.warning("search index loaded: %s features, %s rows", len(features), len(rows))
@@ -588,6 +591,28 @@ class QuestionPoller(threading.Thread):
         self._queue_path = "/internal/team-kb/table-questions-v2" if table_answer else "/internal/team-kb/questions"
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="team-kb-answer") if not table_answer else None
         self._last_error = ""
+        self._tools_lock = threading.Lock()
+        self._tools = None
+        self._tool_index = None
+        self._session_locks = [threading.Lock() for _ in range(32)]
+
+    def _wiki_agent(self, item, question_id):
+        from wiki_tools import Embeddings, WikiTools
+
+        ai = self.kb.ai
+        index = self.kb.index.qa
+        with self._tools_lock:
+            if self._tools is None or self._tool_index is not index:
+                self._tools = WikiTools(self.kb.root, index, Embeddings.from_config(ai.pi_embedding))
+                self._tool_index = index
+            tools = self._tools
+        scope = item.get("scope")
+        question, references = str(item.get("text") or ""), item.get("references") or []
+        if not isinstance(scope, str) or not re.fullmatch(r"feishu-v1-[a-f0-9]{32}-[a-f0-9]{32}", scope):
+            return qa.answer_with_agent(question, ai, references, tools)
+        with self._session_locks[hash(scope) % len(self._session_locks)]:
+            session = pi_context.SessionStore(self.kb.root / "registry" / "pi-sessions.sqlite3", scope, tools.embedding)
+            return qa.answer_with_agent(question, ai, references, tools, session, question_id)
 
     def run(self) -> None:
         while True:
@@ -626,8 +651,11 @@ class QuestionPoller(threading.Thread):
                 logger.warning("table answer delivery failed")
             return result
         try:
-            result = qa.answer(str(item.get("text") or ""), self.kb.index.qa, self.kb.ai,
-                               references=item.get("references") or [])
+            if getattr(self.kb.ai, "wiki_engine", "direct") == "pi" and hasattr(self.kb.ai, "pi_settings"):
+                result = self._wiki_agent(item, question_id)
+            else:
+                result = qa.answer(str(item.get("text") or ""), self.kb.index.qa, self.kb.ai,
+                                   references=item.get("references") or [])
         except Exception as exc:  # noqa: BLE001 - the asker still gets a reply from the Gateway
             logger.exception("question failed id=%s", question_id)
             result = {"ok": False, "reason": type(exc).__name__, "text": "", "sources": []}
@@ -727,19 +755,67 @@ class CardWorker(threading.Thread):
                 stored = (folder / f"{index}.md").read_text(encoding="utf-8")
                 old = target.read_text(encoding="utf-8") if target.is_file() else None
                 reuse = old is not None and _same_content(old, stored) and target_card.is_file()
-                if not reuse and not staged_card.is_file():
+                prepared.append((part, target, target_card, stored, staged_card, reuse))
+
+            pending = [(str(index), item[3]) for index, item in enumerate(prepared)
+                       if not item[-1] and not item[-2].is_file()]
+            state["ready"] = len(prepared) - len(pending)
+            _save_import_state(folder, state)
+
+            def stage_card(doc_id, card, sources=None):
+                target = prepared[int(doc_id)][-2]
+                if sources:
+                    evidence = folder / f"{doc_id}.sources.json"
+                    temporary = evidence.with_suffix(".tmp")
+                    build_site.write(temporary, json.dumps(sources, ensure_ascii=False))
+                    temporary.replace(evidence)
+                temporary = target.with_suffix(".tmp")
+                build_site.write(temporary, card)
+                temporary.replace(target)
+                state["ready"] += 1
+                _save_import_state(folder, state)
+
+            size = getattr(self.ai, "pi_import_batch_size", 0)
+            if size and pending:
+                from pi_cards import ImportContext, generate_batch
+
+                context = ImportContext(getattr(self.ai, "pi_import_background", ()))
+                for index, (_, _, _, stored, staged_card, _) in enumerate(prepared):
+                    evidence = folder / f"{index}.sources.json"
+                    if staged_card.is_file() and evidence.is_file():
+                        try:
+                            sources = json.loads(evidence.read_text(encoding="utf-8"))
+                        except (ValueError, OSError):
+                            logger.warning("Cannot restore Pi card evidence for import %s, document %s", identifier, index)
+                        else:
+                            context.remember(str(index), stored, sources)
+
+                def generate(members):
+                    result = generate_batch(self.ai.models, self.ai.timeout, members,
+                                            settings=self.ai.pi_settings, context=context)
+                    for doc_id, stored in members:
+                        if doc_id in result.cards:
+                            stage_card(doc_id, result.cards[doc_id], result.sources[doc_id])
+                            context.remember(doc_id, stored, result.sources[doc_id])
+                    return result
+
+                for offset in range(0, len(pending), size):
+                    batch = pending[offset:offset + size]
+                    result = generate(batch)
+                    for doc_id, stored in batch:
+                        if doc_id not in result.cards:
+                            partial = generate([(doc_id, stored)])
+                            if doc_id not in partial.cards:
+                                raise cards.CardError("Pi 未能生成可追溯的卡片。")
+            else:
+                for doc_id, stored in pending:
                     card_data = cards.card_input(stored)
                     if card_data is None:
                         raise ValueError("用例无法生成卡片。")
                     card, _ = self.ai.generate(*card_data)
                     if not card:
                         raise cards.CardError("卡片为空。")
-                    temporary = staged_card.with_suffix(".tmp")
-                    build_site.write(temporary, card)
-                    temporary.replace(staged_card)
-                prepared.append((part, target, target_card, stored, staged_card, reuse))
-                state["ready"] = index + 1
-                _save_import_state(folder, state)
+                    stage_card(doc_id, card)
 
             with self.kb.lock:
                 for part, target, target_card, stored, _, reuse in prepared:

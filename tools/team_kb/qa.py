@@ -233,6 +233,67 @@ def reference_context(references: List[Dict]) -> str:
         for r in references))[:3000]
 
 
+WIKI_AGENT_PROMPT = """你是游戏测试组的 Wiki 助手。理解问题和话题上下文后，自行决定是否澄清、查目录、检索或读原文。
+只用可核实的资料回答游戏事实。注明适用剧本、版本或测试状态，旧卡片和记忆仅用于寻找线索。
+列全名单需要完整来源；只有相关资料或部分结果时，说明核实范围和缺口。首句给结论，使用简洁中文。
+记忆工具只保存对这条话题有持续价值的已知范围、约束和资料线索。"""
+WIKI_CITATION = re.compile(r"\[wiki:([a-f0-9]{32})\]")
+
+
+def answer_with_agent(question, ai, references, wiki, session=None, question_id=""):
+    started = time.perf_counter()
+    question = normalize.mask_text((question or "").strip()[:500])
+    references = [r for r in references if isinstance(r, dict) and r.get("answer")][:3]
+    sources = {}
+    tool_names = ["search_wiki", "search_recent_wiki", "list_wiki_docs", "read_wiki_doc", "get_context_usage"]
+    if ai.pi_embedding:
+        tool_names.append("semantic_search_wiki")
+    if session is not None:
+        tool_names.extend(("save_memory", "recall_memory"))
+
+    def call(name, args):
+        if name == "compact_history":
+            return session.compact(args["keep"])
+        if name == "save_memory":
+            return session.remember(args["text"], question_id)
+        if name == "recall_memory":
+            return session.recall(args["query"])
+        if name == "list_wiki_docs":
+            keys = {"query": "title", "group": "category"}
+            args = {keys.get(key, key): value for key, value in args.items()}
+        elif name == "read_wiki_doc" and "limit" in args:
+            args = dict(args)
+            args["end_line"] = args.get("start_line", 1) + args.pop("limit") - 1
+        result = wiki.call(name, args)
+        if name != "list_wiki_docs":
+            evidence = [*result.get("results", [])]
+            if result.get("document"):
+                evidence.append(result["document"])
+            for item in evidence:
+                doc_id = item.get("doc_id")
+                if doc_id:
+                    sources[doc_id] = source(item)
+        return result
+
+    try:
+        text, model = pi_qa.run_agent(
+            ai.models, ai.timeout, (ai.pi_system_prompt or WIKI_AGENT_PROMPT) +
+            "\n引用证据时用 [wiki:文档ID] 标记实际使用的检索或原文结果。只浏览目录或需要澄清时省略标记。", question, call,
+            tool_names=tool_names, settings=ai.pi_settings, references=reference_context(references),
+            history=session.history() if session is not None else None,
+        )
+    except cards.CardError as exc:
+        return {"ok": False, "text": "本次未能完成 Wiki 作答。", "sources": [], "model": "", "error": str(exc),
+                "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+    cited_ids = dict.fromkeys(WIKI_CITATION.findall(text))
+    cited = [sources[doc_id] for doc_id in cited_ids if doc_id in sources]
+    text = normalize.mask_text(WIKI_CITATION.sub("", text))[:3000]
+    if session is not None:
+        session.append(question_id, question, text)
+    return {"ok": True, "text": text, "model": model, "sources": cited[:MAX_FEATURES],
+            "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+
+
 def answer(question: str, index: QAIndex, ai: Optional["cards.CardAI"], references: Optional[List[Dict]] = None) -> Dict:
     """``{ok, text, sources, model, elapsed_ms}`` for the Gateway; text is already masked."""
     started = time.perf_counter()
@@ -374,8 +435,13 @@ def main() -> None:
         for question, want, got in report["misses"][:20]:
             print("MISS", question, "| want", want, "| got", got)
     ai = cards.CardAI.from_file(args.ai_config) if args.ai_config else None
+    wiki_agent = None
+    if args.ask and ai is not None and ai.wiki_engine == "pi":
+        from wiki_tools import Embeddings, WikiTools
+
+        wiki_agent = WikiTools(Path(args.root), search.qa, Embeddings.from_config(ai.pi_embedding))
     for question in args.ask:
-        result = answer(question, search.qa, ai)
+        result = answer_with_agent(question, ai, [], wiki_agent) if wiki_agent else answer(question, search.qa, ai)
         print("Q:", question)
         print(result["text"])
         print("sources:", [s["title"] for s in result["sources"]], "model:", result["model"], "ms:", result["elapsed_ms"])

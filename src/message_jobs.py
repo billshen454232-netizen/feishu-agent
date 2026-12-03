@@ -43,6 +43,9 @@ class MessageJob:
     route_region: str
     worker_id: str
     worker_leased_at: int | None
+    thread_id: str = ""
+    root_id: str = ""
+    scope: str = ""
 
 
 class MessageJobStore:
@@ -94,6 +97,16 @@ class MessageJobStore:
             self._add_column_if_missing(conn, "resume_from_step", "INTEGER")
             self._add_column_if_missing(conn, "resume_offered_at", "INTEGER")
             self._add_column_if_missing(conn, "resume_used", "INTEGER NOT NULL DEFAULT 0")
+            for column in ("thread_id", "root_id", "scope"):
+                self._add_column_if_missing(conn, column, "TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_jobs_thread_scope ON message_jobs (thread_id, scope) "
+                "WHERE thread_id != '' AND scope != ''"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_jobs_scope_thread ON message_jobs (scope, thread_id) "
+                "WHERE thread_id != '' AND scope != ''"
+            )
             conn.commit()
 
     def create_if_new(
@@ -106,27 +119,47 @@ class MessageJobStore:
         now: int | None = None,
         *,
         chat_type: str = "",
+        thread_id: str = "",
+        root_id: str = "",
+        scope: str = "",
     ) -> tuple[MessageJob, bool]:
-        current = self.get(message_id)
-        if current is not None:
-            return current, False
         timestamp = self._now(now)
         with self._connect() as conn:
-            conn.execute(
+            inserted = conn.execute(
                 """
                 INSERT INTO message_jobs (
                     message_id, event_id, chat_id, chat_type, user_id, text,
-                    status, attempts, created_at, updated_at, last_error
+                    status, attempts, created_at, updated_at, last_error, thread_id, root_id, scope
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, '')
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, '', ?, ?, ?)
+                ON CONFLICT(message_id) DO NOTHING
                 """,
-                (message_id, event_id, chat_id, chat_type, user_id, text, timestamp, timestamp),
+                (message_id, event_id, chat_id, chat_type, user_id, text, timestamp, timestamp,
+                 thread_id, root_id, scope),
             )
             conn.commit()
         job = self.get(message_id)
         if job is None:
             raise RuntimeError(f"Failed to create message job: {message_id}")
-        return job, True
+        return job, inserted.rowcount == 1
+
+    def find_thread_scope(self, thread_id: str, owner_prefix: str) -> str:
+        """Keep a native thread on its first scope, even when later events omit root_id."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT scope FROM message_jobs WHERE thread_id = ? AND thread_id != '' AND scope != '' "
+                "AND scope GLOB ? ORDER BY rowid LIMIT 1",
+                (thread_id, owner_prefix + "*"),
+            ).fetchone()
+        return row["scope"] if row is not None else ""
+
+    def scope_has_other_thread(self, scope: str, thread_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM message_jobs WHERE scope = ? AND scope != '' AND thread_id != '' AND thread_id != ? LIMIT 1",
+                (scope, thread_id),
+            ).fetchone()
+        return row is not None
 
     def get(self, message_id: str) -> MessageJob | None:
         with self._connect() as conn:
@@ -135,7 +168,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE message_id = ?
                 """,
@@ -197,7 +230,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE status = 'queued_for_worker'
                 ORDER BY created_at ASC
@@ -345,7 +378,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE chat_id = ? AND confirmation_token = ?
                       AND confirmation_method = 'text'
@@ -396,7 +429,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE message_id = ? AND confirmation_message_id = ?
                       AND chat_id = ? AND user_id = ?
@@ -446,7 +479,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE message_id = ? AND confirmation_message_id = ?
                       AND chat_id = ? AND user_id = ?
@@ -551,9 +584,9 @@ class MessageJobStore:
                 INSERT OR IGNORE INTO message_jobs (
                     message_id, event_id, chat_id, chat_type, user_id, text, status, attempts,
                     created_at, updated_at, last_error, plan_json, confirmation_message_id,
-                    confirmation_token, confirmation_method, include_execution_logs, route_region
+                    confirmation_token, confirmation_method, include_execution_logs, route_region, thread_id, root_id, scope
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'confirmed', 0, ?, ?, '', ?, ?, '', 'card', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'confirmed', 0, ?, ?, '', ?, ?, '', 'card', ?, ?, ?, ?, ?)
                 """,
                 (
                     message_id,
@@ -568,6 +601,9 @@ class MessageJobStore:
                     original.confirmation_message_id,
                     1 if original.include_execution_logs else 0,
                     original.route_region,
+                    original.thread_id,
+                    original.root_id,
+                    original.scope,
                 ),
             )
             conn.commit()
@@ -642,7 +678,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE status IN ('queued', 'processing') AND created_at >= ?
                 ORDER BY created_at ASC
@@ -660,7 +696,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE status IN ('queued', 'processing', 'awaiting_confirmation') AND created_at < ?
                 ORDER BY created_at ASC
@@ -732,4 +768,7 @@ class MessageJobStore:
             route_region=str(row["route_region"]),
             worker_id=str(row["worker_id"]),
             worker_leased_at=(int(row["worker_leased_at"]) if row["worker_leased_at"] is not None else None),
+            thread_id=row["thread_id"],
+            root_id=row["root_id"],
+            scope=row["scope"],
         )

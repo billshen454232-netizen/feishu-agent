@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -104,9 +105,16 @@ class FeishuEventHandler:
             return {"code": 0}
         sender = event.get("sender", {})
         sender_id = sender.get("sender_id", {}) if isinstance(sender, dict) else {}
-        user_id = ""
+        sender_kind, sender_value = "", ""
         if isinstance(sender_id, dict):
-            user_id = str(sender_id.get("open_id") or sender_id.get("user_id") or sender_id.get("union_id") or "")
+            for kind in ("open_id", "user_id", "union_id"):
+                if sender_id.get(kind):
+                    sender_kind, sender_value = kind, sender_id[kind]
+                    break
+        user_id = str(sender_value)
+        scope_metadata = {}
+        if self._config.runtime.role == "gateway":
+            scope_metadata = self._team_kb_scope(message, chat_type, sender_kind, sender_value)
 
         logger.warning(
             "received event_id=%s message_id=%s chat_id=%s text_len=%s",
@@ -122,6 +130,7 @@ class FeishuEventHandler:
             user_id,
             user_text,
             chat_type=chat_type,
+            **scope_metadata,
         )
         if not created:
             logger.warning("job duplicate message_id=%s status=%s", message_id, job.status)
@@ -130,6 +139,37 @@ class FeishuEventHandler:
         await self._job_queue.enqueue(message_id)
         logger.warning("job queued message_id=%s", message_id)
         return {"code": 0}
+
+    def _team_kb_scope(
+        self, message: dict[str, Any], chat_type: str, sender_kind: str, sender_id: Any,
+    ) -> dict[str, str]:
+        message_id = _feishu_id(message.get("message_id"), "om_")
+        if not message_id:
+            return {}
+        chat_id = _feishu_id(message.get("chat_id"), "oc_")
+        if (not self._config.feishu.verification_token or chat_type not in {"group", "p2p"}
+                or not chat_id or not _feishu_id(sender_id)):
+            # An unverified event or incomplete identity can only start a one-message context.
+            return {"scope": f"feishu-v1-{_scope_digest('isolated')}-{_scope_digest('message', message_id)}"}
+
+        owner_prefix = f"feishu-v1-{_scope_digest(chat_type, chat_id, sender_kind, sender_id)}-"
+        thread_id = _feishu_id(message.get("thread_id"), "omt_")
+        root_id = _feishu_id(message.get("root_id"), "om_")
+        if root_id == message_id:
+            root_id = ""
+        root_job = self._job_store.get(root_id) if root_id else None
+        if root_job is not None and (root_job.chat_id, root_job.chat_type) != (chat_id, chat_type):
+            root_job, root_id = None, ""
+
+        scope = self._job_store.find_thread_scope(thread_id, owner_prefix) if thread_id else ""
+        if not scope and root_job is not None and root_job.scope.startswith(owner_prefix):
+            # A native thread created by replying to a previously standalone message can keep that message's scope.
+            if not thread_id or not self._job_store.scope_has_other_thread(root_job.scope, thread_id):
+                scope = root_job.scope
+        if not scope:
+            anchor = _scope_digest("thread", thread_id) if thread_id else _scope_digest("message", root_id or message_id)
+            scope = owner_prefix + anchor
+        return {"thread_id": thread_id, "root_id": root_id, "scope": scope}
 
     async def _handle_card_action(self, payload: dict[str, Any], event_id: str) -> dict[str, Any]:
         """Confirm or cancel a stored plan from a CardKit callback.
@@ -263,6 +303,15 @@ class FeishuEventHandler:
             if name:
                 cleaned = cleaned.replace("@{}".format(name), "")
         return cleaned.strip()
+
+
+def _feishu_id(value: Any, prefix: str = "") -> str:
+    return value if isinstance(value, str) and re.fullmatch(prefix + r"[A-Za-z0-9_-]{1,128}", value) else ""
+
+
+def _scope_digest(*parts: str) -> str:
+    encoded = json.dumps(parts, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()[:32]
 
 
 def _card_action_response(content: str, toast_type: str) -> dict[str, Any]:
