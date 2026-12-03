@@ -50,6 +50,19 @@ def test_store_claims_once_answers_only_claimed_and_expires_slow_questions(tmp_p
     assert store.finish("om_2", parse_answer(ANSWER), now=2122) is None  # a late answer is dropped
 
 
+def test_failed_wiki_question_keeps_partial_result_and_citations(tmp_path):
+    store = _store(tmp_path)
+    assert store.ask("om_partial", "oc_1", "浮桥建造有哪些限制", now=1000)
+    store.claim(now=1001)
+    answer = parse_answer({**ANSWER, "ok": False, "partial": True, "error": "timeout"})
+    saved = store.finish("om_partial", answer, now=1090)
+    assert saved["status"] == "failed" and saved["error"] == "timeout"
+    assert saved["answer"] == ANSWER["text"] and saved["sources"] == ANSWER["sources"]
+    reply = format_reply(answer)
+    assert "本次未完成" in reply and ANSWER["text"] in reply and "来源：浮桥 用例集" in reply
+    assert format_reply(parse_answer({"ok": False, "partial": True, "text": "无出处的描述"})) == FAILED_REPLY
+
+
 def test_duty_queue_isolated_from_team_kb_and_rejects_late_result(tmp_path):
     store = _store(tmp_path)
     assert store.ask("om_kb", "oc_group", "产品问题", now=1000)

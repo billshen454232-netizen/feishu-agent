@@ -20,7 +20,9 @@ from pi_research import ResearchPool
     not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",
 )
-def test_main_pi_delegates_to_distinct_apis_in_parallel_and_cites_their_evidence(tmp_path):
+@pytest.mark.parametrize("decision_reason", [None, "independent_checks", "fixture-private-reason"])
+def test_main_pi_delegates_to_distinct_apis_in_parallel_and_cites_their_evidence(tmp_path, caplog, decision_reason):
+    caplog.set_level("INFO", logger="pi_qa")
     both_started = Barrier(2, timeout=8)
     doc_ids = {"a": "a" * 32, "b": "b" * 32}
     counts = Counter()
@@ -42,7 +44,13 @@ def test_main_pi_delegates_to_distinct_apis_in_parallel_and_cites_their_evidence
             if counts[endpoint] == 1:
                 if endpoint == "main":
                     name = "delegate_wiki_research"
+                    schema = next(tool["function"]["parameters"] for tool in request["tools"]
+                                  if tool["function"]["name"] == name)
+                    assert ("decision_reason" in schema["properties"]) == (decision_reason is not None)
+                    assert "decision_reason" not in schema.get("required", [])
                     args = {"tasks": ["查规则原文", "核对适用版本"]}
+                    if decision_reason is not None:
+                        args["decision_reason"] = decision_reason
                 else:
                     # Both endpoints must receive the first request before either can answer.
                     both_started.wait()
@@ -83,10 +91,11 @@ def test_main_pi_delegates_to_distinct_apis_in_parallel_and_cites_their_evidence
         models = {name: {"model": f"child-{name}" if name != "main" else name,
                          "base_url": f"{base}/{name}", "api_key": key} for name, key in keys.items()}
         config.write_text(json.dumps({"models": [models["main"]], "wiki_engine": "pi", "timeout_seconds": 45,
-                                      "pi": {"subagents": {"models": [models["a"], models["b"]]}}}), encoding="utf-8")
+                                      "pi": {"trace_retrieval_decisions": decision_reason is not None,
+                                             "subagents": {"models": [models["a"], models["b"]]}}}), encoding="utf-8")
         ai = cards.CardAI.from_file(str(config))
         try:
-            answer = qa.answer_with_agent("请分别查证两条规则", ai, [], Wiki())
+            answer = qa.answer_with_agent("请分别查证两条规则", ai, [], Wiki(), question_id="om_trace_fixture")
         finally:
             ai.pi_subagents.close()
             server.shutdown()
@@ -96,6 +105,19 @@ def test_main_pi_delegates_to_distinct_apis_in_parallel_and_cites_their_evidence
     assert [item["path"] for item in answer["sources"]] == [f"{doc_ids['a']}.md", f"{doc_ids['b']}.md"]
     assert set(delegated.values()) == {"查规则原文", "核对适用版本"}
     assert dict(counts) == {"main": 2, "a": 2, "b": 2}
+    trace = [record.getMessage() for record in caplog.records if "Pi retrieval_trace" in record.getMessage()]
+    if decision_reason is None:
+        assert trace == []
+    else:
+        assert any("question_id=om_trace_fixture stage=request delegate_available=True" in line for line in trace)
+        assert any("stage=model_payload round=1 delegate_listed=True tools_disabled=False" in line for line in trace)
+        assert any("stage=model_end" in line and "'round': 1" in line and "'delegate_requested': True" in line
+                   for line in trace)
+        expected = "independent_checks" if decision_reason == "independent_checks" else "unreported"
+        assert any(f"stage=choice round=1 tool=delegate_wiki_research blocked=False reason={expected}" in line
+                   for line in trace)
+    for value in ("请分别查证两条规则", "查规则原文", "原文条件", "fixture-private-reason", *keys.values()):
+        assert value not in caplog.text
 
 
 def test_delegation_timeout_returns_completed_reports_without_waiting_for_stalled_task():

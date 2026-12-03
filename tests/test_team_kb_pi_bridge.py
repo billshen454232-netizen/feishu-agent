@@ -141,19 +141,23 @@ def test_scoped_agent_compacts_then_reads_document_without_forced_search(monkeyp
     not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",
 )
-def test_pi_fallback_can_answer_with_evidence_after_tool_budget(monkeypatch):
+def test_pi_fallback_can_answer_with_evidence_after_tool_budget(monkeypatch, caplog):
     monkeypatch.syspath_prepend(str(TOOLS))
     import pi_qa
 
-    requests = []
+    caplog.set_level("INFO", logger="pi_qa")
+    requests, calls = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(request)
             if len(requests) == 1:
-                delta = {"tool_calls": [{"index": 0, "id": "read-1", "type": "function", "function": {
-                    "name": "read_wiki_doc", "arguments": '{"doc_id":"a"}'}}]}
+                delta = {"tool_calls": [
+                    {"index": index, "id": f"read-{index}", "type": "function", "function": {
+                        "name": "read_wiki_doc", "arguments": json.dumps({"doc_id": doc_id})}}
+                    for index, doc_id in enumerate(("a", "b"))
+                ]}
                 finish = "tool_calls"
             elif request["model"] == "primary":
                 delta, finish = {"content": "片段"}, "length"
@@ -175,15 +179,19 @@ def test_pi_fallback_can_answer_with_evidence_after_tool_budget(monkeypatch):
             endpoint = f"http://127.0.0.1:{service.server_port}/v1"
             result = pi_qa.run_agent([{"model": model, "base_url": endpoint, "api_key": "fixture"}
                                       for model in ("primary", "backup")], 15, "Wiki", "问题",
-                                     lambda name, args: {"text": "已读取原文证据"},
-                                     tool_names=("read_wiki_doc",), settings={"max_tool_calls": 1})
+                                     lambda name, args: calls.append(args["doc_id"]) or {"text": "已读取原文证据"},
+                                     tool_names=("read_wiki_doc",), settings={"max_tool_calls": 1},
+                                     retrieval_trace_id="om_budget_fixture")
         finally:
             service.shutdown()
             worker.join()
 
     assert result == ("备用模型完成作答", "backup")
+    assert calls == ["a"]
     assert requests[-1]["tool_choice"] == "none"
     assert any("已读取原文证据" in (message.get("content") or "") for message in requests[-1]["messages"])
+    assert "stage=choice round=1 tool=read_wiki_doc blocked=True reason=unreported" in caplog.text
+    assert "stage=model_payload round=1 delegate_listed=False tools_disabled=True" in caplog.text
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node not installed")

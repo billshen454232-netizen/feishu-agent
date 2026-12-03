@@ -260,6 +260,37 @@ class WikiTools:
         self.index = index
         self.embedding = embedding
 
+    def initial_evidence(self, question: str) -> list[dict]:
+        lookup, paths = self.index.initial_candidates(question)
+        if not paths:
+            return []
+        docs = {doc.rel: doc for doc in self._catalog()}
+        features = self._features()
+        terms = sorted(set(qa.grams(lookup)), key=lambda term: (-len(term), term))
+        patterns = [re.compile(re.escape(term), re.IGNORECASE) for term in [lookup, *terms]]
+        evidence = []
+        for path in paths:
+            doc = docs.get(path)
+            text = self._read(doc) if doc is not None else None
+            if not text:
+                continue
+            ranked = []
+            for number, line in enumerate(text.splitlines(), 1):
+                if not line.startswith('|'):
+                    continue
+                matches = [pattern.search(line) for pattern in patterns]
+                score = 10 * bool(matches[0]) + sum(match is not None for match in matches[1:])
+                if score:
+                    # Keep the matching phrase visible even when it occurs late in a case row.
+                    match = next(match for match in matches if match is not None)
+                    offset = max(0, match.start() - MAX_SNIPPET // 2)
+                    ranked.append((-score, number, line[offset:offset + MAX_SNIPPET].strip()))
+            if ranked:
+                snippets = [{"line": line, "text": snippet} for _, line, snippet in sorted(ranked)[:4]]
+                scope = next((line[2:][:240] for line in text.splitlines() if line.startswith('> ')), '')
+                evidence.append(self._result(doc, self._source(doc, features, text), scope=scope, excerpts=snippets))
+        return evidence
+
     def call(self, name: str, args: dict) -> dict:
         tools = {
             "search_wiki": (self._search, {"query", "limit"}),

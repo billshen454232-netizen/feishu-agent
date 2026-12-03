@@ -755,6 +755,102 @@ def test_pi_sources_include_only_cited_evidence_and_failures_are_unsuccessful(mo
     assert not qa.answer_with_agent("查证", ai, [], Wiki())["ok"]
 
 
+def test_pi_timeout_keeps_raw_excerpts_without_a_checkpoint(monkeypatch):
+    from types import SimpleNamespace
+
+    ai = SimpleNamespace(pi_embedding=None, pi_system_prompt=None, models=[], timeout=20, pi_settings={})
+    doc_id = "a" * 32
+    evidence = {"doc_id": doc_id, "title": "亲卫队", "path": "系统组/亲卫队.md",
+                "excerpts": [{"line": 4, "text": "补兵额度用完后显示提示"}]}
+    wiki = SimpleNamespace(initial_evidence=lambda question: [evidence])
+
+    def timeout(models, budget, system, question, tool, **options):
+        assert not tool("save_wiki_checkpoint", {"conclusion": f"无依据 [wiki:{'b' * 32}]"})["ok"]
+        raise cards.CardError("Pi 问答超时（外层终止子进程）")
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", timeout)
+    result = qa.answer_with_agent("补兵额度", ai, [], wiki)
+    assert not result["ok"] and result["partial"]
+    assert "尚未完成分析" in result["text"] and evidence["excerpts"][0]["text"] in result["text"]
+    assert result["sources"] == [qa.source(evidence)]
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (_TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+@pytest.mark.parametrize("checkpoint_then_fail", [False, True])
+def test_pi_receives_initial_evidence_and_can_keep_a_checkpoint(tmp_path, checkpoint_then_fail):
+    from wiki_tools import WikiTools
+
+    kb = _qa_kb(tmp_path)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            user = next(message for message in request["messages"] if message["role"] == "user")
+            question = json.loads(user["content"])
+            assert question["question"] == "介绍一下亲卫队"
+            evidence = question["initial_wiki_evidence"]
+            assert len(evidence) == 1 and evidence[0]["title"] == "亲卫队"
+            assert "显示今日补兵额度已全部消耗" in json.dumps(evidence, ensure_ascii=False)
+            assert "10.20.30.40" not in user["content"]
+            assert {tool["function"]["name"] for tool in request["tools"]} >= {"search_wiki", "read_wiki_doc"}
+            assert request.get("tool_choice") not in ("none", "required")
+            timing = question["task_timing"]
+            assert timing["total_ms"] == 30_000 and timing["answer_reserve_ms"] == 6000
+            assert 0 < timing["remaining_ms"] <= timing["total_ms"]
+            assert timing["phase"] == "retrieval"
+            assert timing["retrieval_remaining_ms"] == timing["remaining_ms"] - timing["answer_reserve_ms"]
+            answer = f"用例覆盖亲卫队的补兵额度提示。[wiki:{evidence[0]['doc_id']}]"
+            if checkpoint_then_fail and len(requests) == 1:
+                calls = [("get_task_time", {}), ("save_wiki_checkpoint", {
+                    "conclusion": answer, "unresolved": "其他版本"})]
+                delta = {"tool_calls": [{"index": index, "id": f"fixture-{index}", "type": "function",
+                                         "function": {"name": name, "arguments": json.dumps(args)}}
+                                        for index, (name, args) in enumerate(calls)]}
+                finish = "tool_calls"
+            elif checkpoint_then_fail:
+                outcomes = [json.loads(message["content"]) for message in request["messages"] if message["role"] == "tool"]
+                assert outcomes[0]["total_ms"] == 30_000
+                assert timing["remaining_ms"] <= outcomes[0]["remaining_ms"]
+                assert outcomes[1]["ok"] is True
+                delta, finish = {"content": "此段尚未生成完毕"}, "length"
+            else:
+                delta, finish = {"content": answer}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta, finish in ((dict(role="assistant", **delta), None), ({}, finish)):
+                chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as endpoint:
+        worker = Thread(target=endpoint.serve_forever)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{endpoint.server_port}/v1"
+            ai = server.cards.CardAI([{"model": "fixture", "base_url": base, "api_key": "fixture"}], timeout=30)
+            result = qa.answer_with_agent("介绍一下亲卫队", ai, [], WikiTools(kb.root, kb.index.qa))
+        finally:
+            endpoint.shutdown()
+            worker.join()
+    if checkpoint_then_fail:
+        assert not result["ok"] and result["partial"], result
+        assert len(requests) == 2
+        assert "待核实：其他版本" in result["text"]
+        assert "此段尚未生成完毕" not in result["text"]
+    else:
+        assert result["ok"], result
+        assert len(requests) == 1
+        assert result["text"] == "用例覆盖亲卫队的补兵额度提示。"
+    assert [item["title"] for item in result["sources"]] == ["亲卫队"]
+
+
 @pytest.mark.skipif(
     not shutil.which("node") or not (_TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",

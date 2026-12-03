@@ -65,14 +65,21 @@ def parse_answer(raw: Any) -> dict[str, Any]:
         elapsed_ms = max(0, int(raw.get("elapsed_ms") or 0))
     except (TypeError, ValueError):
         elapsed_ms = 0
-    return {"ok": ok, "text": text, "sources": sources, "model": str(raw.get("model") or "")[:100],
-            "error": str(raw.get("error") or raw.get("reason") or "")[:300], "elapsed_ms": elapsed_ms}
+    answer = {"ok": ok, "text": text, "sources": sources, "model": str(raw.get("model") or "")[:100],
+              "error": str(raw.get("error") or raw.get("reason") or "")[:300], "elapsed_ms": elapsed_ms}
+    if not ok and raw.get("partial") is True and text and sources:
+        answer["partial"] = True
+    return answer
 
 
 def format_reply(answer: dict[str, Any]) -> str:
-    if not answer["ok"]:
+    if answer["ok"]:
+        header = REPLY_HEADER
+    elif answer.get("partial"):
+        header = f"{REPLY_HEADER}（本次未完成，以下为阶段结果）"
+    else:
         return FAILED_REPLY
-    reply = "{}\n\n{}".format(REPLY_HEADER, answer["text"])
+    reply = "{}\n\n{}".format(header, answer["text"])
     named = ["{}（{} · {}）".format(s["title"], s["group"], s["owner"] or "—") for s in answer["sources"] if s["title"]]
     if named:
         reply += "\n\n来源：" + "、".join(named)

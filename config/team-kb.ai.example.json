@@ -8,6 +8,7 @@
     "compact_ratio": 0.9,
     "keep_recent_turns": 4,
     "max_tool_calls": null,
+    "trace_retrieval_decisions": false,
     "import_batch_size": 0,
     "import_reserve_tokens": 4096,
     "import_background": [],

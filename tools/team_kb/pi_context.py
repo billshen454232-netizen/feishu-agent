@@ -12,7 +12,8 @@ import time
 import normalize
 
 DEFAULTS = {"context_window": 32000, "reserve_tokens": 2048, "compact_ratio": 0.9,
-            "keep_recent_turns": 4, "max_tool_calls": None, "import_reserve_tokens": 4096}
+            "keep_recent_turns": 4, "max_tool_calls": None, "import_reserve_tokens": 4096,
+            "trace_retrieval_decisions": False}
 
 
 def settings_from_config(config):
@@ -23,6 +24,8 @@ def settings_from_config(config):
                                   ("keep_recent_turns", 1, 12), ("import_reserve_tokens", 512, 8192)):
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ValueError(f"ai.json 的 pi.{key} 须为 {minimum}–{maximum} 的整数")
+    if type(settings["trace_retrieval_decisions"]) is not bool:
+        raise ValueError("ai.json 的 pi.trace_retrieval_decisions 须为布尔值")
     limit = settings["max_tool_calls"]
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("ai.json 的 pi.max_tool_calls 须为正整数或 null")

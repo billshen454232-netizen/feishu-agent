@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sqlite3
 import subprocess
 import threading
@@ -34,7 +35,7 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
 
 
 def run_agent(models, timeout, system, question, tool, *, tool_names=(), settings=None, history=None,
-              references="", max_runtime=90.0, pool=None):
+              references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
     model_keys = ("model", "base_url", "api_key", "context_window")
@@ -42,6 +43,12 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
                "scoped": history is not None, "settings": settings, "tool_names": list(tool_names),
                "models": [{key: row[key] for key in model_keys if key in row} for row in models],
                "timeout_ms": int(budget * 1000)}
+    if initial_evidence:
+        payload["initial_evidence"] = initial_evidence
+    if retrieval_trace_id is not None:
+        payload["trace_retrieval_decisions"] = True
+        payload["retrieval_trace_id"] = (retrieval_trace_id if re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", retrieval_trace_id)
+                                         else "local")
     exchange = lambda child: _agent_exchange(child, payload, tool)
     if pool is not None:
         return pool.run(budget, exchange)
@@ -174,7 +181,11 @@ def _agent_exchange(child, payload, tool):
         child.stdin.flush()
 
     send(payload)
-    allowed = set(payload["tool_names"]) - {"get_context_usage"}
+    allowed = set(payload["tool_names"]) - {"get_context_usage", "get_task_time"}
+    trace_id = payload.get("retrieval_trace_id")
+    if trace_id:
+        logger.info("Pi retrieval_trace question_id=%s stage=request delegate_available=%s",
+                    trace_id, "delegate_wiki_research" in allowed)
     if payload["scoped"]:
         allowed.add("compact_history")
     while True:  # Node owns tool scheduling. The watchdog bounds a stalled exchange.
@@ -196,7 +207,29 @@ def _agent_exchange(child, payload, tool):
                 stop = message.get("stop")
                 if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred"):
                     counts["stop"] = stop
-                logger.info("Pi %s tool=%s %s", stage, name if isinstance(name, str) and name in allowed else "-", counts)
+                tool_name = name if isinstance(name, str) and name in allowed else "-"
+                if trace_id:
+                    if stage == "model_end" and type(message.get("delegate_requested")) is bool:
+                        counts["delegate_requested"] = message["delegate_requested"]
+                    logger.info("Pi retrieval_trace question_id=%s stage=%s tool=%s %s", trace_id, stage, tool_name, counts)
+                else:
+                    logger.info("Pi %s tool=%s %s", stage, tool_name, counts)
+            elif trace_id and stage == "model_payload":
+                round_number = message.get("round")
+                delegate_listed = message.get("delegate_listed")
+                tools_disabled = message.get("tools_disabled")
+                if type(round_number) is int and type(delegate_listed) is bool and type(tools_disabled) is bool:
+                    logger.info("Pi retrieval_trace question_id=%s stage=model_payload round=%d delegate_listed=%s tools_disabled=%s",
+                                trace_id, round_number, delegate_listed, tools_disabled)
+            elif trace_id and stage == "retrieval_choice":
+                name, reason = message.get("name"), message.get("reason")
+                round_number, blocked = message.get("round"), message.get("blocked")
+                if isinstance(name, str) and name in allowed and type(round_number) is int and type(blocked) is bool:
+                    if reason not in ("single_lookup", "known_document", "dependent_checks", "independent_checks",
+                                      "more_evidence", "other"):
+                        reason = "unreported"
+                    logger.info("Pi retrieval_trace question_id=%s stage=choice round=%d tool=%s blocked=%s reason=%s",
+                                trace_id, round_number, name, blocked, reason)
             continue
         if kind == "tool":
             name, args = message.get("name"), message.get("args")
