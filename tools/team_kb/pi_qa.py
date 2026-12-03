@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import sqlite3
 import subprocess
 import threading
@@ -33,7 +34,7 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
 
 
 def run_agent(models, timeout, system, question, tool, *, tool_names=(), settings=None, history=None,
-              references="", max_runtime=90.0):
+              references="", max_runtime=90.0, pool=None):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
     model_keys = ("model", "base_url", "api_key", "context_window")
@@ -41,44 +42,130 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
                "scoped": history is not None, "settings": settings, "tool_names": list(tool_names),
                "models": [{key: row[key] for key in model_keys if key in row} for row in models],
                "timeout_ms": int(budget * 1000)}
-    return _invoke(PI_DIR / "agent.mjs", budget, lambda child: _agent_exchange(child, payload, tool))
+    exchange = lambda child: _agent_exchange(child, payload, tool)
+    if pool is not None:
+        return pool.run(budget, exchange)
+    return _invoke(PI_DIR / "agent.mjs", budget, exchange)
 
 
-def _invoke(entry, budget, exchange):
+class _AgentTerminalError(CardError):
+    """A complete error response from Node, leaving the pipe ready for the next task."""
+
+
+class AgentPool:
+    """Keep a bounded number of Node processes for independent Wiki questions."""
+
+    def __init__(self, workers):
+        self._slots = queue.LifoQueue(maxsize=workers)
+        for _ in range(workers):
+            self._slots.put_nowait(None)
+        self._children = set()
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def warm(self):
+        self.run(10.0, lambda child: child.pid)
+
+    def run(self, budget, exchange):
+        try:
+            child = self._slots.get(timeout=budget)
+        except queue.Empty:
+            raise CardError("Pi 常驻进程繁忙") from None
+        reusable = False
+        try:
+            with self._lock:
+                if self._closed:
+                    raise CardError("Pi 常驻进程池已关闭")
+                if child is not None and child.poll() is not None:
+                    self._children.discard(child)
+                    _close_child(child)
+                    child = None
+                if child is None:
+                    child = _start_child(PI_DIR / "agent.mjs", "--resident")
+                    self._children.add(child)
+                    started = True
+                else:
+                    started = False
+            if started:
+                def await_ready(process):
+                    if json.loads(process.stdout.readline(1024)) != {"type": "ready"}:
+                        raise CardError("Pi 常驻进程未返回就绪信号")
+
+                _timed_exchange(child, 10.0, await_ready)
+                logger.info("Pi 常驻进程已就绪 pid=%s", child.pid)
+            try:
+                result = _timed_exchange(child, budget, exchange)
+            except _AgentTerminalError:
+                reusable = True
+                raise
+            reusable = True
+            return result
+        finally:
+            with self._lock:
+                if child is not None and (not reusable or self._closed):
+                    if child in self._children:
+                        self._children.remove(child)
+                        _close_child(child)
+                    child = None
+                self._slots.put_nowait(child)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for child in self._children:
+                _close_child(child)
+            self._children.clear()
+
+
+def _start_child(entry, *args):
     child_env = {key: value for key, value in os.environ.items() if key.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
     try:
-        child = subprocess.Popen(["node", str(entry)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, encoding="utf-8", env=child_env)
+        return subprocess.Popen(["node", str(entry), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, encoding="utf-8", env=child_env)
     except OSError:
         raise CardError("Pi 子进程启动失败") from None
 
+
+def _close_child(child):
     with child:
-        watchdog_expired = threading.Event()
+        if child.poll() is None:
+            child.kill()
 
-        def stop_unresponsive_child():
-            if child.poll() is None:
-                watchdog_expired.set()
-                child.kill()
 
-        # Let the child report its own deadline before terminating an unresponsive process.
-        timer = threading.Timer(budget + WATCHDOG_GRACE_SECONDS, stop_unresponsive_child)
-        timer.daemon = True
-        timer.start()
-        try:
-            return exchange(child)
-        except (CardError, OSError, ValueError) as exc:
-            if watchdog_expired.is_set():
-                raise CardError("Pi 问答超时（外层终止子进程）") from None
-            status = child.poll()
-            if status not in (None, 0):
-                raise CardError(f"Pi 子进程异常退出（退出码 {status}）") from None
-            if isinstance(exc, CardError):
-                raise
-            raise CardError("Pi 桥接未返回有效结果") from None
-        finally:
-            timer.cancel()
-            if child.poll() is None:
-                child.kill()
+def _invoke(entry, budget, exchange):
+    child = _start_child(entry)
+    try:
+        return _timed_exchange(child, budget, exchange)
+    finally:
+        _close_child(child)
+
+
+def _timed_exchange(child, budget, exchange):
+    watchdog_expired = threading.Event()
+
+    def stop_unresponsive_child():
+        if child.poll() is None:
+            watchdog_expired.set()
+            child.kill()
+
+    # Let the child report its own deadline before terminating an unresponsive process.
+    timer = threading.Timer(budget + WATCHDOG_GRACE_SECONDS, stop_unresponsive_child)
+    timer.daemon = True
+    timer.start()
+    try:
+        return exchange(child)
+    except (CardError, OSError, ValueError) as exc:
+        if watchdog_expired.is_set():
+            raise CardError("Pi 问答超时（外层终止子进程）") from None
+        status = child.poll()
+        if status not in (None, 0):
+            raise CardError(f"Pi 子进程异常退出（退出码 {status}）") from None
+        if isinstance(exc, CardError):
+            raise
+        raise CardError("Pi 桥接未返回有效结果") from None
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 def _agent_exchange(child, payload, tool):
@@ -139,7 +226,7 @@ def _agent_exchange(child, payload, tool):
                                     "context_budget", "agent_runtime"):
                             attempts.append(f"{stop}/HTTP {status}" if type(status) is int and 400 <= status <= 599 else stop)
                 detail = "；模型终态 " + "、".join(attempts) if attempts else ""
-                raise CardError(f"Pi 问答失败（{reason}{detail}）")
+                raise _AgentTerminalError(f"Pi 问答失败（{reason}{detail}）")
             break
         else:
             break

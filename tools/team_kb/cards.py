@@ -141,6 +141,7 @@ class CardAI:
         self.pi_system_prompt: Optional[str] = None
         self.pi_settings: Dict = {}
         self.pi_embedding: Optional[Dict] = None
+        self.pi_subagents = None
         self.pi_import_batch_size = 0
         self.pi_import_background: tuple[dict, ...] = ()
         self.wecom_tables_configured = any('wecom_tables' in model for model in models)
@@ -189,6 +190,9 @@ class CardAI:
             if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 12000:
                 raise ValueError("ai.json 的 pi.system_prompt 必须是 1–12000 字符的非空文本")
             ai.pi_system_prompt = prompt.strip()
+        from pi_research import ResearchPool
+
+        ai.pi_subagents = ResearchPool.from_config(pi.get("subagents"))
         # A marked entry with missing fields must not trigger the legacy fallback.
         ai.wecom_tables_configured = any('wecom_tables' in model for model in entries)
         return ai

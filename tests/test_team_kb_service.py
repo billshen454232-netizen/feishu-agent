@@ -1,8 +1,12 @@
 import base64
 import importlib.util
 import json
+import shutil
+import sqlite3
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -749,6 +753,94 @@ def test_pi_sources_include_only_cited_evidence_and_failures_are_unsuccessful(mo
 
     monkeypatch.setattr(qa.pi_qa, "run_agent", fail)
     assert not qa.answer_with_agent("查证", ai, [], Wiki())["ok"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (_TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_resident_pi_reuses_process_and_recalls_scoped_sqlite_memory_after_restart(tmp_path):
+    requests = []
+    memory = "测试记忆甲"
+    first_scope = "feishu-v1-" + "a" * 32 + "-" + "b" * 32
+    other_scope = "feishu-v1-" + "a" * 32 + "-" + "c" * 32
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v1/embeddings":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"index": i, "embedding": [1, 0]}
+                                                       for i, _ in enumerate(request["input"])]}).encode())
+                return
+            requests.append(request)
+            turn = len(requests)
+            tools = {1: ("save_memory", {"text": memory}), 3: ("recall_memory", {"query": "找一条旧记忆"}),
+                     5: ("recall_memory", {"query": "找一条旧记忆"}), 7: ("recall_memory", {"query": "找一条旧记忆"})}
+            if turn in tools:
+                name, args = tools[turn]
+                delta = {"tool_calls": [{"index": 0, "id": f"call-{turn}", "type": "function",
+                                        "function": {"name": name, "arguments": json.dumps(args)}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "问答完成"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def ask(poller, scope, number):
+        answer = poller.answer_one({"id": f"om_{number}", "text": f"问题{number}", "scope": scope})
+        assert answer["ok"], answer
+
+    kb = _qa_kb(tmp_path)
+    database = kb.root / "registry/pi-sessions.sqlite3"
+    server.pi_context.SessionStore.initialize(database)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as endpoint:
+        thread = Thread(target=endpoint.serve_forever)
+        thread.start()
+        pool = server.pi_qa.AgentPool(1)
+        restarted = server.pi_qa.AgentPool(1)
+        try:
+            base = f"http://127.0.0.1:{endpoint.server_port}/v1"
+            ai = server.cards.CardAI([{"model": "fixture", "base_url": base, "api_key": "fixture"}], timeout=20)
+            ai.wiki_engine = "pi"
+            ai.pi_embedding = {"model": "fixture-embedding", "base_url": base}
+            kb.ai = ai
+            pool.warm()
+            child = pool.run(10, lambda child: child)
+            poller = server.QuestionPoller(kb, base, "fixture", workers=1, agent_pool=pool)
+            poller._call = lambda *args, **kwargs: {}
+            ask(poller, first_scope, 1)
+            ask(poller, first_scope, 2)
+            assert pool.run(10, lambda proc: proc.pid) == child.pid and child.poll() is None
+            pool.close()
+            assert child.poll() is not None
+            poller._agent_pool = restarted
+            ask(poller, first_scope, 3)
+            ask(poller, other_scope, 4)
+            with server.pi_context.closing(sqlite3.connect(database)) as db:
+                saved = db.execute("SELECT scope, text, vector FROM wiki_memories").fetchall()
+                assert len(saved) == 1 and saved[0][:2] == (first_scope, memory)
+                assert json.loads(saved[0][2]) == [1, 0]
+                assert db.execute("SELECT count(*) FROM wiki_turns WHERE scope=?", (first_scope,)).fetchone()[0] == 3
+        finally:
+            pool.close()
+            restarted.close()
+            endpoint.shutdown()
+            thread.join()
+    assert len(requests) == 8
+    assert any("问题1" in (message.get("content") or "") for message in requests[2]["messages"])
+    for request in (requests[3], requests[5]):
+        assert any(message["role"] == "tool" and memory in message["content"] for message in request["messages"])
+    assert all("问题1" not in (message.get("content") or "") for message in requests[6]["messages"])
+    assert any(message["role"] == "tool" and json.loads(message["content"]) == {"items": []}
+               for message in requests[7]["messages"])
 
 
 def test_pi_failure_labels_sources_as_candidates_without_repeating_them(tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -62,8 +63,18 @@ def similarity(left, right):
 class SessionStore:
     def __init__(self, path: Path, scope: str, embedding=None):
         self.path, self.scope, self.embedding = path, scope, embedding
+        self.initialize(path)
+
+    @staticmethod
+    def initialize(path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self.connect()) as db:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        with closing(sqlite3.connect(path, timeout=4)) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS wiki_turns (
                     seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, question_id TEXT NOT NULL,

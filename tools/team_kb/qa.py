@@ -240,7 +240,7 @@ WIKI_AGENT_PROMPT = """你是游戏测试组的 Wiki 助手。理解问题和话
 WIKI_CITATION = re.compile(r"\[wiki:([a-f0-9]{32})\]")
 
 
-def answer_with_agent(question, ai, references, wiki, session=None, question_id=""):
+def answer_with_agent(question, ai, references, wiki, session=None, question_id="", *, pool=None):
     started = time.perf_counter()
     question = normalize.mask_text((question or "").strip()[:500])
     references = [r for r in references if isinstance(r, dict) and r.get("answer")][:3]
@@ -248,16 +248,14 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
     tool_names = ["search_wiki", "search_recent_wiki", "list_wiki_docs", "read_wiki_doc", "get_context_usage"]
     if ai.pi_embedding:
         tool_names.append("semantic_search_wiki")
+    research_tools = tuple(tool_names)
+    subagents = getattr(ai, "pi_subagents", None)
+    if subagents is not None:
+        tool_names.append("delegate_wiki_research")
     if session is not None:
         tool_names.extend(("save_memory", "recall_memory"))
 
-    def call(name, args):
-        if name == "compact_history":
-            return session.compact(args["keep"])
-        if name == "save_memory":
-            return session.remember(args["text"], question_id)
-        if name == "recall_memory":
-            return session.recall(args["query"])
+    def wiki_call(name, args, evidence_sources):
         if name == "list_wiki_docs":
             keys = {"query": "title", "group": "category"}
             args = {keys.get(key, key): value for key, value in args.items()}
@@ -272,15 +270,44 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             for item in evidence:
                 doc_id = item.get("doc_id")
                 if doc_id:
-                    sources[doc_id] = source(item)
+                    evidence_sources[doc_id] = source(item)
         return result
 
+    def research(models, budget, task):
+        from pi_research import run_research
+
+        found_sources = {}
+        report = run_research(models, budget, task, lambda name, args: wiki_call(name, args, found_sources),
+                              research_tools, ai.pi_settings)
+        citations = dict.fromkeys(WIKI_CITATION.findall(report["findings"]))
+        report["findings"] = WIKI_CITATION.sub(lambda match: match[0] if match[1] in found_sources else "", report["findings"])
+        report["sources"] = [{"doc_id": doc_id, **found_sources[doc_id]} for doc_id in citations if doc_id in found_sources]
+        return report
+
+    def call(name, args):
+        if name == "compact_history":
+            return session.compact(args["keep"])
+        if name == "save_memory":
+            return session.remember(args["text"], question_id)
+        if name == "recall_memory":
+            return session.recall(args["query"])
+        if name == "delegate_wiki_research":
+            result = subagents.delegate(args.get("tasks"), args["remaining_ms"], research)
+            for report in result.get("reports", ()):
+                sources.update((item["doc_id"], source(item)) for item in report.get("sources", ()))
+            return result
+        return wiki_call(name, args, sources)
+
+    prompt = (ai.pi_system_prompt or WIKI_AGENT_PROMPT) + (
+        "\n引用证据时用 [wiki:文档ID] 标记实际使用的检索或原文结果。只浏览目录或需要澄清时省略标记。"
+    )
+    if subagents is not None:
+        prompt += "\n只有在独立的查证可以并行时才按需委派。用已返回的报告判断是否够答、是否补查，并保留适用范围和未核实的点。"
     try:
         text, model = pi_qa.run_agent(
-            ai.models, ai.timeout, (ai.pi_system_prompt or WIKI_AGENT_PROMPT) +
-            "\n引用证据时用 [wiki:文档ID] 标记实际使用的检索或原文结果。只浏览目录或需要澄清时省略标记。", question, call,
+            ai.models, ai.timeout, prompt, question, call,
             tool_names=tool_names, settings=ai.pi_settings, references=reference_context(references),
-            history=session.history() if session is not None else None,
+            history=session.history() if session is not None else None, pool=pool,
         )
     except cards.CardError as exc:
         return {"ok": False, "text": "本次未能完成 Wiki 作答。", "sources": [], "model": "", "error": str(exc),

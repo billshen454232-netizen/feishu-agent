@@ -35,6 +35,7 @@ import build_site  # noqa: E402
 import cards  # noqa: E402
 import normalize  # noqa: E402
 import pi_context  # noqa: E402
+import pi_qa  # noqa: E402
 import qa  # noqa: E402
 import split_upload  # noqa: E402
 import table_qa  # noqa: E402
@@ -583,11 +584,14 @@ class QuestionPoller(threading.Thread):
     """Long-polls the Gateway for Feishu questions (design §5.1) and answers them in a small thread pool."""
 
     WAIT_SECONDS = 25
+    WORKERS = 3
 
-    def __init__(self, kb: KnowledgeBase, base_url: str, token: str, workers: int = 3, *, table_answer=None) -> None:
+    def __init__(self, kb: KnowledgeBase, base_url: str, token: str, workers: int = WORKERS, *, table_answer=None,
+                 agent_pool: Optional[pi_qa.AgentPool] = None) -> None:
         super().__init__(name="team-kb-table-questions" if table_answer else "team-kb-questions", daemon=True)
         self.kb, self.base_url, self.token = kb, base_url.rstrip("/"), token
         self._table_answer = table_answer
+        self._agent_pool = agent_pool
         self._queue_path = "/internal/team-kb/table-questions-v2" if table_answer else "/internal/team-kb/questions"
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="team-kb-answer") if not table_answer else None
         self._last_error = ""
@@ -609,10 +613,10 @@ class QuestionPoller(threading.Thread):
         scope = item.get("scope")
         question, references = str(item.get("text") or ""), item.get("references") or []
         if not isinstance(scope, str) or not re.fullmatch(r"feishu-v1-[a-f0-9]{32}-[a-f0-9]{32}", scope):
-            return qa.answer_with_agent(question, ai, references, tools)
+            return qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
         with self._session_locks[hash(scope) % len(self._session_locks)]:
             session = pi_context.SessionStore(self.kb.root / "registry" / "pi-sessions.sqlite3", scope, tools.embedding)
-            return qa.answer_with_agent(question, ai, references, tools, session, question_id)
+            return qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
 
     def run(self) -> None:
         while True:
@@ -893,9 +897,17 @@ def main() -> None:
     gateway = _gateway_settings(args.agent_config)
     ai = cards.CardAI.from_file(args.ai_config)
     kb.ai = ai
+    agent_pool = None
+    if gateway and ai is not None and ai.wiki_engine == "pi":
+        pi_context.SessionStore.initialize(kb.root / "registry" / "pi-sessions.sqlite3")
+        agent_pool = pi_qa.AgentPool(QuestionPoller.WORKERS)
+        try:
+            agent_pool.warm()
+        except cards.CardError as exc:
+            logger.error("Pi 常驻进程初始化失败 %s", exc)
     if gateway:
         GatewaySync(kb, *gateway).start()
-        QuestionPoller(kb, *gateway).start()
+        QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()
         legacy_origins = os.getenv("WECOM_TABLE_AI_ORIGINS", "").strip()
         if legacy_origins or (ai is not None and ai.wecom_tables_configured):
             table_ai = table_qa.select_company_ai(ai, legacy_origins)
@@ -911,9 +923,15 @@ def main() -> None:
         logger.warning("card generation enabled: %s", ", ".join(m["model"] for m in ai.models))
     else:
         logger.warning("card generation disabled: no usable --ai-config")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    logger.warning("team-kb service listening on 127.0.0.1:%s", args.port)
-    server.serve_forever()
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+            logger.warning("team-kb service listening on 127.0.0.1:%s", args.port)
+            server.serve_forever()
+    finally:
+        if agent_pool is not None:
+            agent_pool.close()
+        if ai is not None and ai.pi_subagents is not None:
+            ai.pi_subagents.close()
 
 
 if __name__ == "__main__":
