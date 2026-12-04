@@ -813,9 +813,10 @@ def test_pi_receives_initial_evidence_and_can_keep_a_checkpoint(tmp_path, checkp
                                         for index, (name, args) in enumerate(calls)]}
                 finish = "tool_calls"
             elif checkpoint_then_fail:
+                assert request["messages"][:2] == requests[0]["messages"][:2]
                 outcomes = [json.loads(message["content"]) for message in request["messages"] if message["role"] == "tool"]
                 assert outcomes[0]["total_ms"] == 30_000
-                assert timing["remaining_ms"] <= outcomes[0]["remaining_ms"]
+                assert outcomes[0]["remaining_ms"] <= timing["remaining_ms"]
                 assert outcomes[1]["ok"] is True
                 delta, finish = {"content": "此段尚未生成完毕"}, "length"
             else:
@@ -1077,3 +1078,24 @@ def test_advise_endpoint_is_internal_only(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_wiki_agent_uses_fast_owner_path_without_calling_ai(tmp_path, monkeypatch):
+    kb = _qa_kb(tmp_path)
+    ai = cards.CardAI([{"model": "fixture", "base_url": "https://fixture.example.invalid/v1", "api_key": "fixture"}])
+    ai.wiki_engine = "pi"
+    kb.ai = ai
+    database = kb.root / "registry/pi-sessions.sqlite3"
+    server.pi_context.SessionStore.initialize(database)
+
+    def fail_run(*args, **kwargs):
+        raise AssertionError("owner fast path must not call Pi agent")
+
+    monkeypatch.setattr(server.qa.pi_qa, "run_agent", fail_run)
+    poller = server.QuestionPoller(kb, "https://gateway.example", "token", workers=2)
+    scope = "feishu-v1-" + "a" * 32 + "-" + "b" * 32
+    result = poller._wiki_agent({"id": "om_owner", "text": "唐黎艳测过哪些功能", "scope": scope}, "om_owner")
+    assert result["ok"] and result["model"] == "" and result["sources"] == []
+    assert "唐黎艳 在知识库里有 1 份用例：\n- 浮桥 用例集（赛季组，3 条）" == result["text"]
+    store = server.pi_context.SessionStore(database, scope)
+    assert len(store.history()["turns"]) == 1

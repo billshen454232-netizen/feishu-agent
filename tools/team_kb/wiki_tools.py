@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -37,7 +38,7 @@ MAX_SNIPPET = 420
 MAX_RECENT_DOCS = 64
 MAX_RECENT_BYTES = 4 * 1024 * 1024
 RG_TIMEOUT = 5
-MAX_SEMANTIC_DOCS = 128
+MAX_SEMANTIC_DOCS = 512
 CHUNK_SIZE = 1200
 CHUNKS_PER_DOC = 6
 NEW_CHUNKS_PER_QUERY = 12
@@ -259,6 +260,12 @@ class WikiTools:
         self.cases = self.root / "cases"
         self.index = index
         self.embedding = embedding
+        self._cache_lock = threading.Lock()
+        self._text_cache: dict[str, tuple[str, str]] = {}
+        self._fts_signature: tuple[tuple[str, str, str], ...] | None = None
+        self._vector_cache: dict[tuple[str, str, int], tuple[str, tuple[float, ...]]] = {}
+        self._preindexing = threading.Event()
+        self._preindex_lock = threading.Lock()
 
     def initial_evidence(self, question: str) -> list[dict]:
         lookup, paths = self.index.initial_candidates(question)
@@ -293,9 +300,9 @@ class WikiTools:
 
     def call(self, name: str, args: dict) -> dict:
         tools = {
-            "search_wiki": (self._search, {"query", "limit"}),
+            "search_wiki": (self._search, {"query", "limit", "group"}),
             "search_recent_wiki": (self._recent, {"query", "limit", "mode"}),
-            "semantic_search_wiki": (self._semantic, {"query", "limit"}),
+            "semantic_search_wiki": (self._semantic, {"query", "limit", "group"}),
             "list_wiki_docs": (self._list, {"offset", "limit", "title", "category"}),
             "read_wiki_doc": (self._read_slice, {"doc_id", "start_line", "end_line", "char_offset", "max_chars"}),
         }
@@ -359,6 +366,10 @@ class WikiTools:
             info = doc.path.lstat()
             if _linked(info) or not stat.S_ISREG(info.st_mode) or _stamp(info) != doc.stamp:
                 return None
+            with self._cache_lock:
+                cached = self._text_cache.get(doc.rel)
+            if cached is not None and cached[0] == doc.stamp:
+                return cached[1]
             if doc.path.resolve(strict=True) != doc.path:
                 return None
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -373,9 +384,12 @@ class WikiTools:
         except FileNotFoundError:
             return None
         try:
-            return _mask(data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n"))
+            masked = _mask(data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n"))
         except UnicodeDecodeError:
             return None
+        with self._cache_lock:
+            self._text_cache[doc.rel] = (doc.stamp, masked)
+        return masked
 
     def _features(self) -> dict:
         return {feature["path"]: feature for feature in self.index.features}
@@ -408,6 +422,10 @@ class WikiTools:
         return sqlite3.connect(path, timeout=3)
 
     def _refresh_fts(self, db: sqlite3.Connection, docs: list[_Doc], features: dict) -> bool:
+        signature = tuple((doc.doc_id, doc.stamp, self._source(doc, features)["title"]) for doc in docs)
+        with self._cache_lock:
+            if self._fts_signature == signature:
+                return False
         partial = False
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -433,10 +451,14 @@ class WikiTools:
                 title = self._source(doc, features, text)["title"]
                 db.execute("INSERT INTO case_fts VALUES (?, ?, ?)", (doc.doc_id, _tokens(title), _tokens(text)))
                 db.execute("INSERT INTO fts_stamps VALUES (?, ?, ?)", (doc.doc_id, doc.stamp, title_key))
+        if not partial:
+            with self._cache_lock:
+                self._fts_signature = signature
         return partial
 
     def _search(self, args: dict) -> dict:
         query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
+        group = _string(args, "group").casefold()
         terms = [_tokens(term) for term in query.split()]
         phrases = [f'"{term}"' for term in terms if term]
         if not phrases:
@@ -456,11 +478,19 @@ class WikiTools:
                 if doc is None or doc.stamp != stamp:
                     partial = True
                     continue
+                if group and "/" in doc.rel and doc.rel.split("/", 1)[0].casefold() != group:
+                    # Only skip early if directory prefix differs and no frontmatter group override is likely;
+                    # still check source["group"] below when needed.
+                    feature = features.get(doc.rel)
+                    if feature is not None and str(feature.get("group") or "").casefold() != group:
+                        continue
                 text = self._read(doc)
                 if text is None:
                     partial = True
                     continue
                 source = self._source(doc, features, text)
+                if group and source["group"].casefold() != group:
+                    continue
                 if any(term not in source["title"] and term not in text for term in han_terms):
                     continue
                 line, snippet = _snippet(text, visible) or (None, source["title"])
@@ -616,17 +646,27 @@ class WikiTools:
                 "truncated": bool(next_offset) or last < min(end, len(lines)),
                 "next_line": next_line if next_line <= len(lines) else None, "next_char_offset": next_offset}
 
-    def _semantic(self, args: dict) -> dict:
-        query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
+    def _embedding_identity(self) -> str:
         if self.embedding is None:
             raise _ToolError("embeddings_unconfigured")
         identity = getattr(self.embedding, "identity", None)
         if not isinstance(identity, str) or not identity or len(identity) > 512:
             raise _ToolError("invalid_embedding_identity")
-        identity = hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+        return hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+    def _collect_chunks(self, group: str = "") -> tuple[dict, dict, bool]:
         docs = sorted(self._catalog(), key=lambda doc: (-doc.updated, doc.rel))
-        partial = len(docs) > MAX_SEMANTIC_DOCS
         features = self._features()
+        if group:
+            group_cf = group.casefold()
+            filtered = []
+            for doc in docs:
+                feature = features.get(doc.rel)
+                if feature is not None and str(feature.get("group") or "").casefold() != group_cf:
+                    continue
+                filtered.append(doc)
+            docs = filtered
+        partial = len(docs) > MAX_SEMANTIC_DOCS
         sources = {}
         chunks = {}
         for doc in docs[:MAX_SEMANTIC_DOCS]:
@@ -635,6 +675,8 @@ class WikiTools:
                 partial = True
                 continue
             source = self._source(doc, features, text)
+            if group and source["group"].casefold() != group.casefold():
+                continue
             sources[doc.doc_id] = source
             line = 1
             for number in range(CHUNKS_PER_DOC):
@@ -644,38 +686,128 @@ class WikiTools:
                     chunks[(doc.doc_id, number)] = (doc, line, fragment, content, _digest(content))
                 line += fragment.count("\n")
             partial |= len(text) > CHUNKS_PER_DOC * CHUNK_SIZE
+        return sources, chunks, partial
+
+    def _load_cached_vectors(self, db: sqlite3.Connection, identity: str, chunks: dict) -> dict:
+        cached = {}
+        need_sql = False
+        with self._cache_lock:
+            for key, item in chunks.items():
+                hit = self._vector_cache.get((identity, key[0], key[1]))
+                if hit is not None and hit[0] == item[4]:
+                    cached[key] = hit[1]
+                else:
+                    need_sql = True
+        if need_sql:
+            loaded = {}
+            for doc_id, number, digest, blob in db.execute(
+                "SELECT doc_id, chunk, digest, vector FROM vectors WHERE identity = ?", (identity,)
+            ):
+                key = (doc_id, number)
+                if key in chunks and chunks[key][4] == digest and 0 < len(blob) <= MAX_DIMENSIONS * 4 and len(blob) % 4 == 0:
+                    vec = struct.unpack(f"<{len(blob) // 4}f", blob)
+                    cached[key] = vec
+                    loaded[(identity, doc_id, number)] = (digest, vec)
+            if loaded:
+                with self._cache_lock:
+                    self._vector_cache.update(loaded)
+        return cached
+
+    def preindex_vectors(self, batch_size: int = 4) -> dict:
+        """Warm the SQLite and in-memory vector cache in the background."""
+        if self.embedding is None:
+            return {"indexed": 0, "total": 0, "added": 0}
+        if not self._preindex_lock.acquire(blocking=False):
+            return {"indexed": 0, "total": 0, "added": 0, "busy": True}
+        self._preindexing.set()
+        added = 0
+        try:
+            identity = self._embedding_identity()
+            _, chunks, _ = self._collect_chunks()
+            if not chunks:
+                return {"indexed": 0, "total": 0, "added": 0}
+            with closing(self._connect()) as db:
+                with db:
+                    db.execute("CREATE TABLE IF NOT EXISTS vectors (identity TEXT, doc_id TEXT, chunk INTEGER, "
+                               "digest TEXT, vector BLOB, PRIMARY KEY(identity, doc_id, chunk))")
+                cached = self._load_cached_vectors(db, identity, chunks)
+                missing = [key for key in sorted(chunks, key=lambda key: (key[1], key[0])) if key not in cached]
+                step = min(max(1, batch_size), NEW_CHUNKS_PER_QUERY)
+                for offset in range(0, len(missing), step):
+                    batch = missing[offset:offset + step]
+                    try:
+                        vectors = _vectors(self.embedding.embed([chunks[key][3] for key in batch]), len(batch))
+                    except EmbeddingError:
+                        break
+                    with db:
+                        new_mem = {}
+                        for key, vector in zip(batch, vectors):
+                            unit = _unit(vector)
+                            cached[key] = unit
+                            new_mem[(identity, key[0], key[1])] = (chunks[key][4], unit)
+                            blob = struct.pack(f"<{len(unit)}f", *unit)
+                            db.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?, ?)",
+                                       (identity, *key, chunks[key][4], blob))
+                        with self._cache_lock:
+                            self._vector_cache.update(new_mem)
+                    added += len(batch)
+            return {"indexed": len(cached), "total": len(chunks), "added": added}
+        finally:
+            self._preindexing.clear()
+            self._preindex_lock.release()
+
+    def _semantic(self, args: dict) -> dict:
+        query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
+        group = _string(args, "group")
+        identity = self._embedding_identity()
+        sources, chunks, partial = self._collect_chunks(group)
         if not chunks:
             return {"results": [], "indexed_chunks": 0, "total_chunks": 0, "partial": partial}
         with closing(self._connect()) as db:
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS vectors (identity TEXT, doc_id TEXT, chunk INTEGER, "
                            "digest TEXT, vector BLOB, PRIMARY KEY(identity, doc_id, chunk))")
-            cached = {}
-            for doc_id, number, digest, blob in db.execute(
-                "SELECT doc_id, chunk, digest, vector FROM vectors WHERE identity = ?", (identity,)
-            ):
-                key = (doc_id, number)
-                if key in chunks and chunks[key][4] == digest and 0 < len(blob) <= MAX_DIMENSIONS * 4 and len(blob) % 4 == 0:
-                    cached[key] = struct.unpack(f"<{len(blob) // 4}f", blob)
+            cached = self._load_cached_vectors(db, identity, chunks)
             missing = [key for key in sorted(chunks, key=lambda key: (key[1], key[0])) if key not in cached]
-            batch = missing[:NEW_CHUNKS_PER_QUERY]
+            batch = [] if self._preindexing.is_set() else missing[:NEW_CHUNKS_PER_QUERY]
             try:
                 vectors = _vectors(self.embedding.embed([query] + [chunks[key][3] for key in batch]), len(batch) + 1)
+            except EmbeddingError as exc:
+                if batch and str(exc) == "embedding_timeout" and cached:
+                    batch = []
+                    try:
+                        vectors = _vectors(self.embedding.embed([query]), 1)
+                    except Exception:
+                        raise _ToolError("embedding_failed") from None
+                else:
+                    raise _ToolError("embedding_failed") from None
             except Exception:
                 raise _ToolError("embedding_failed") from None
             needle = _unit(vectors[0])
-            with db:
-                for key, vector in zip(batch, vectors[1:]):
-                    cached[key] = _unit(vector)
-                    blob = struct.pack(f"<{len(needle)}f", *cached[key])
-                    db.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?, ?)",
-                               (identity, *key, chunks[key][4], blob))
-                # If dimensions change for the same configured identity, re-index on the next call.
-                for key, vector in list(cached.items()):
-                    if len(vector) != len(needle) or not all(map(math.isfinite, vector)):
+            if batch:
+                with db:
+                    new_mem = {}
+                    for key, vector in zip(batch, vectors[1:]):
+                        unit = _unit(vector)
+                        cached[key] = unit
+                        new_mem[(identity, key[0], key[1])] = (chunks[key][4], unit)
+                        blob = struct.pack(f"<{len(needle)}f", *unit)
+                        db.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?, ?)",
+                                   (identity, *key, chunks[key][4], blob))
+                    with self._cache_lock:
+                        self._vector_cache.update(new_mem)
+            # If dimensions change for the same configured identity, re-index on the next call.
+            bad_keys = [key for key, vector in cached.items()
+                        if len(vector) != len(needle) or not all(map(math.isfinite, vector))]
+            if bad_keys:
+                with db:
+                    for key in bad_keys:
                         db.execute("DELETE FROM vectors WHERE identity = ? AND doc_id = ? AND chunk = ? AND digest = ?",
                                    (identity, *key, chunks[key][4]))
                         del cached[key]
+                with self._cache_lock:
+                    for key in bad_keys:
+                        self._vector_cache.pop((identity, key[0], key[1]), None)
         best = {}
         for key, vector in cached.items():
             doc_id, _ = key

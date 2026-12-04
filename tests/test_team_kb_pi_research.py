@@ -160,3 +160,90 @@ def test_delegate_returns_completed_research_when_another_task_fails():
         ]
     finally:
         pool.close()
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_group_scoped_delegation_injects_group_uses_fallback_and_reuses_pool(tmp_path):
+    doc_id = "c" * 32
+    seen_wiki_args = []
+    seen_models = []
+
+    class Wiki:
+        index = type("Idx", (), {"features": [{"group": "战斗组"}, {"group": "赛季组"}]})()
+
+        def call(self, name, args):
+            seen_wiki_args.append((name, dict(args)))
+            return {"results": [{"doc_id": doc_id, "path": "战斗组/甲.md", "title": "战斗规则",
+                                 "group": "战斗组", "owner": "甲", "line": 1, "snippet": "命中"}],
+                    "sources": [{"title": "战斗规则", "group": "战斗组", "owner": "甲", "path": "战斗组/甲.md"}]}
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            endpoint = self.path.split("/")[1]
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen_models.append((endpoint, request["model"]))
+            if endpoint == "sub1":
+                self.send_response(503)
+                self.end_headers()
+                return
+            if endpoint == "main":
+                has_tool = any(m["role"] == "tool" for m in request["messages"])
+                if not has_tool:
+                    delta = {"tool_calls": [{"index": 0, "id": "del-1", "type": "function",
+                                             "function": {"name": "delegate_wiki_research",
+                                                          "arguments": json.dumps({"tasks": [{"task": "查战斗规则", "group": "战斗组"}]})}}]}
+                    reason = "tool_calls"
+                else:
+                    reports = json.loads(next(m for m in request["messages"] if m["role"] == "tool")["content"])["reports"]
+                    assert reports[0]["status"] == "answered" and reports[0]["group"] == "战斗组"
+                    assert reports[0]["model"] == "sub-backup"
+                    delta, reason = {"content": f"已汇总 [wiki:{doc_id}]"}, "stop"
+            else:
+                has_tool = any(m["role"] == "tool" for m in request["messages"])
+                if not has_tool:
+                    delta = {"tool_calls": [{"index": 0, "id": "s-1", "type": "function",
+                                             "function": {"name": "search_wiki",
+                                                          "arguments": json.dumps({"query": "战斗"})}}]}
+                    reason = "tool_calls"
+                else:
+                    delta, reason = {"content": f"战斗组证据 [wiki:{doc_id}]"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, stop in ((dict(role="assistant", **delta), None), ({}, reason)):
+                chunk = {"id": "f", "object": "chat.completion.chunk", "created": 0, "model": request["model"],
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": stop}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        config = tmp_path / "team-kb.ai.json"
+        config.write_text(json.dumps({
+            "models": [{"model": "main", "base_url": f"{base}/main", "api_key": "k"}],
+            "wiki_engine": "pi",
+            "timeout_seconds": 30,
+            "pi": {"subagents": {
+                "max_tool_calls": 2,
+                "models": [
+                    {"model": "sub-primary", "base_url": f"{base}/sub1", "api_key": "k"},
+                    {"model": "sub-backup", "base_url": f"{base}/sub2", "api_key": "k"},
+                ],
+            }},
+        }), encoding="utf-8")
+        ai = cards.CardAI.from_file(str(config))
+        try:
+            answer = qa.answer_with_agent("战斗规则是什么", ai, [], Wiki())
+        finally:
+            ai.pi_subagents.close()
+            server.shutdown()
+            thread.join()
+
+    assert answer["ok"] and answer["text"].strip() == "已汇总"
+    assert ("search_wiki", {"query": "战斗", "group": "战斗组"}) in seen_wiki_args
+    assert ("sub1", "sub-primary") in seen_models and ("sub2", "sub-backup") in seen_models

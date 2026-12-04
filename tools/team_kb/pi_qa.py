@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
 
@@ -176,9 +177,19 @@ def _timed_exchange(child, budget, exchange):
 
 
 def _agent_exchange(child, payload, tool):
+    write_lock = threading.Lock()
+    closed = threading.Event()
+
     def send(value):
-        child.stdin.write(json.dumps(value, ensure_ascii=True) + "\n")
-        child.stdin.flush()
+        data = json.dumps(value, ensure_ascii=True) + "\n"
+        with write_lock:
+            if closed.is_set():
+                return
+            try:
+                child.stdin.write(data)
+                child.stdin.flush()
+            except (OSError, ValueError):
+                pass
 
     send(payload)
     allowed = set(payload["tool_names"]) - {"get_context_usage", "get_task_time"}
@@ -188,82 +199,95 @@ def _agent_exchange(child, payload, tool):
                     trace_id, "delegate_wiki_research" in allowed)
     if payload["scoped"]:
         allowed.add("compact_history")
-    while True:  # Node owns tool scheduling. The watchdog bounds a stalled exchange.
-        raw = child.stdout.readline(262145)
-        if len(raw) > 262144:
-            raise CardError("Pi 桥接消息超出传输上限")
-        if not raw.endswith("\n"):
-            break
-        message = json.loads(raw)
-        if not isinstance(message, dict):
-            break
-        kind = message.get("type")
-        if kind == "progress":
-            stage = message.get("stage")
-            if stage in ("model_start", "model_http", "model_first_chunk", "model_end", "tool_start", "tool_end"):
-                name = message.get("name")
-                counts = {key: message[key] for key in ("round", "elapsed_ms", "final", "status")
-                          if type(message.get(key)) in (int, bool)}
-                stop = message.get("stop")
-                if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred"):
-                    counts["stop"] = stop
-                tool_name = name if isinstance(name, str) and name in allowed else "-"
-                if trace_id:
-                    if stage == "model_end" and type(message.get("delegate_requested")) is bool:
-                        counts["delegate_requested"] = message["delegate_requested"]
-                    logger.info("Pi retrieval_trace question_id=%s stage=%s tool=%s %s", trace_id, stage, tool_name, counts)
-                else:
-                    logger.info("Pi %s tool=%s %s", stage, tool_name, counts)
-            elif trace_id and stage == "model_payload":
-                round_number = message.get("round")
-                delegate_listed = message.get("delegate_listed")
-                tools_disabled = message.get("tools_disabled")
-                if type(round_number) is int and type(delegate_listed) is bool and type(tools_disabled) is bool:
-                    logger.info("Pi retrieval_trace question_id=%s stage=model_payload round=%d delegate_listed=%s tools_disabled=%s",
-                                trace_id, round_number, delegate_listed, tools_disabled)
-            elif trace_id and stage == "retrieval_choice":
-                name, reason = message.get("name"), message.get("reason")
-                round_number, blocked = message.get("round"), message.get("blocked")
-                if isinstance(name, str) and name in allowed and type(round_number) is int and type(blocked) is bool:
-                    if reason not in ("single_lookup", "known_document", "dependent_checks", "independent_checks",
-                                      "more_evidence", "other"):
-                        reason = "unreported"
-                    logger.info("Pi retrieval_trace question_id=%s stage=choice round=%d tool=%s blocked=%s reason=%s",
-                                trace_id, round_number, name, blocked, reason)
-            continue
-        if kind == "tool":
-            name, args = message.get("name"), message.get("args")
-            if not isinstance(name, str) or name not in allowed or not isinstance(args, dict):
+    tool_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="pi-tool")
+
+    def run_tool(name, args, msg_id):
+        try:
+            response = tool(name, args)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error):
+            response = {"error": "工具暂不可用。"}
+        send({"id": msg_id, "result": response} if msg_id is not None else response)
+
+    try:
+        while True:  # Node owns tool scheduling. The watchdog bounds a stalled exchange.
+            raw = child.stdout.readline(262145)
+            if len(raw) > 262144:
+                raise CardError("Pi 桥接消息超出传输上限")
+            if not raw.endswith("\n"):
                 break
-            try:
-                response = tool(name, args)
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error):
-                response = {"error": "工具暂不可用。"}
-            send(response)
-        elif kind == "answer":
-            text, model = message.get("text"), message.get("model")
-            if isinstance(text, str) and text.strip() and model in [row["model"] for row in payload["models"]]:
-                return text, model
-            break
-        elif kind == "error":
-            reason = message.get("kind")
-            if reason in {"timeout", "no_valid_answer", "context_budget", "agent_runtime"}:
-                attempts = []
-                details = message.get("attempts")
-                if isinstance(details, list):
-                    for attempt in details[:len(payload["models"])]:
-                        if not isinstance(attempt, dict):
-                            continue
-                        stop, status = attempt.get("reason"), attempt.get("status")
-                        if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred", "no_reply",
-                                    "context_budget", "agent_runtime"):
-                            attempts.append(f"{stop}/HTTP {status}" if type(status) is int and 400 <= status <= 599 else stop)
-                detail = "；模型终态 " + "、".join(attempts) if attempts else ""
-                raise _AgentTerminalError(f"Pi 问答失败（{reason}{detail}）")
-            break
-        else:
-            break
-    raise CardError("Pi 问答进程未返回有效结果")
+            message = json.loads(raw)
+            if not isinstance(message, dict):
+                break
+            kind = message.get("type")
+            if kind == "progress":
+                stage = message.get("stage")
+                if stage in ("model_start", "model_http", "model_first_chunk", "model_end", "tool_start", "tool_end"):
+                    name = message.get("name")
+                    counts = {key: message[key] for key in ("round", "elapsed_ms", "final", "status")
+                              if type(message.get(key)) in (int, bool)}
+                    stop = message.get("stop")
+                    if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred"):
+                        counts["stop"] = stop
+                    tool_name = name if isinstance(name, str) and name in allowed else "-"
+                    if trace_id:
+                        if stage == "model_end" and type(message.get("delegate_requested")) is bool:
+                            counts["delegate_requested"] = message["delegate_requested"]
+                        logger.info("Pi retrieval_trace question_id=%s stage=%s tool=%s %s", trace_id, stage, tool_name, counts)
+                    else:
+                        logger.info("Pi %s tool=%s %s", stage, tool_name, counts)
+                elif trace_id and stage == "model_payload":
+                    round_number = message.get("round")
+                    delegate_listed = message.get("delegate_listed")
+                    tools_disabled = message.get("tools_disabled")
+                    if type(round_number) is int and type(delegate_listed) is bool and type(tools_disabled) is bool:
+                        logger.info("Pi retrieval_trace question_id=%s stage=model_payload round=%d delegate_listed=%s tools_disabled=%s",
+                                    trace_id, round_number, delegate_listed, tools_disabled)
+                elif trace_id and stage == "retrieval_choice":
+                    name, reason = message.get("name"), message.get("reason")
+                    round_number, blocked = message.get("round"), message.get("blocked")
+                    if isinstance(name, str) and name in allowed and type(round_number) is int and type(blocked) is bool:
+                        if reason not in ("single_lookup", "known_document", "dependent_checks", "independent_checks",
+                                          "more_evidence", "other"):
+                            reason = "unreported"
+                        logger.info("Pi retrieval_trace question_id=%s stage=choice round=%d tool=%s blocked=%s reason=%s",
+                                    trace_id, round_number, name, blocked, reason)
+                continue
+            if kind == "tool":
+                name, args = message.get("name"), message.get("args")
+                msg_id = message.get("id")
+                if not isinstance(name, str) or name not in allowed or not isinstance(args, dict):
+                    break
+                if msg_id is not None and type(msg_id) is int:
+                    tool_pool.submit(run_tool, name, args, msg_id)
+                else:
+                    run_tool(name, args, None)
+            elif kind == "answer":
+                text, model = message.get("text"), message.get("model")
+                if isinstance(text, str) and text.strip() and model in [row["model"] for row in payload["models"]]:
+                    return text, model
+                break
+            elif kind == "error":
+                reason = message.get("kind")
+                if reason in {"timeout", "no_valid_answer", "context_budget", "agent_runtime"}:
+                    attempts = []
+                    details = message.get("attempts")
+                    if isinstance(details, list):
+                        for attempt in details[:len(payload["models"])]:
+                            if not isinstance(attempt, dict):
+                                continue
+                            stop, status = attempt.get("reason"), attempt.get("status")
+                            if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred", "no_reply",
+                                        "context_budget", "agent_runtime"):
+                                attempts.append(f"{stop}/HTTP {status}" if type(status) is int and 400 <= status <= 599 else stop)
+                    detail = "；模型终态 " + "、".join(attempts) if attempts else ""
+                    raise _AgentTerminalError(f"Pi 问答失败（{reason}{detail}）")
+                break
+            else:
+                break
+        raise CardError("Pi 问答进程未返回有效结果")
+    finally:
+        closed.set()
+        tool_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _exchange(child: subprocess.Popen, payload: Dict, search: Callable[[str], str]) -> Tuple[str, str, List[str]]:

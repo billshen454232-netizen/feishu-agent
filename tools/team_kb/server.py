@@ -151,6 +151,28 @@ class KnowledgeBase:
         self.lock = threading.Lock()
         self.cards: Optional["CardWorker"] = None  # set when an AI is configured
         self.ai: Optional["cards.CardAI"] = None  # answers Feishu questions; None = list the best features only
+        self._on_index_loaded = None
+        self._tools_lock = threading.Lock()
+        self._wiki_tools = None
+        self._wiki_index = None
+        self._wiki_embedding = None
+
+    def wiki_tools(self, embedding=None):
+        from wiki_tools import WikiTools
+
+        index = self.index.qa
+        with self._tools_lock:
+            if (self._wiki_tools is None or self._wiki_index is not index
+                    or getattr(self._wiki_embedding, "identity", None) != getattr(embedding, "identity", None)):
+                self._wiki_tools = WikiTools(self.root, index, embedding)
+                self._wiki_index = index
+                self._wiki_embedding = embedding
+            return self._wiki_tools
+
+    def _reload_index(self) -> None:
+        self.index.load()
+        if self._on_index_loaded is not None:
+            self._on_index_loaded()
 
     def groups(self) -> Tuple[str, ...]:
         try:
@@ -201,7 +223,7 @@ class KnowledgeBase:
             if written:
                 build_site.build(self.root)
                 self._git_commit(uploader, written)
-                self.index.load()
+                self._reload_index()
         return {"ok": True, "errors": [], "files": results}
 
     def _one_file(self, item: Dict, uploader: str, group: str, owner: str, stamp: str, inbox: Path, written: List[str]) -> Dict:
@@ -362,7 +384,7 @@ class KnowledgeBase:
                 outcome = self._write_case(rel, (box / "stored.md").read_text(encoding="utf-8"), meta.get("summary") or {})
                 build_site.build(self.root)
                 self._git_commit(meta["uploader"], [meta["path"]], approved_by=str(decision.get("operator") or "管理员"))
-                self.index.load()
+                self._reload_index()
                 destination, message = "_done", "已入库（{}）：{}".format("更新" if outcome["status"] == "updated" else "新增", meta["path"])
             else:
                 destination, message = "_rejected", "已拒绝，未入库"
@@ -580,11 +602,39 @@ class GatewaySync(threading.Thread):
         return gateway_request(self.base_url, self.token, method, path, payload)
 
 
+class _LockedSession:
+    """Serialize only SQLite session operations per topic without blocking parallel AI calls."""
+
+    def __init__(self, store, lock: threading.Lock) -> None:
+        self._store = store
+        self._lock = lock
+
+    def history(self):
+        with self._lock:
+            return self._store.history()
+
+    def append(self, question_id, question, answer):
+        with self._lock:
+            return self._store.append(question_id, question, answer)
+
+    def compact(self, keep):
+        with self._lock:
+            return self._store.compact(keep)
+
+    def remember(self, text, question_id):
+        with self._lock:
+            return self._store.remember(text, question_id)
+
+    def recall(self, query):
+        with self._lock:
+            return self._store.recall(query)
+
+
 class QuestionPoller(threading.Thread):
     """Long-polls the Gateway for Feishu questions (design §5.1) and answers them in a small thread pool."""
 
     WAIT_SECONDS = 25
-    WORKERS = 3
+    WORKERS = 4
 
     def __init__(self, kb: KnowledgeBase, base_url: str, token: str, workers: int = WORKERS, *, table_answer=None,
                  agent_pool: Optional[pi_qa.AgentPool] = None) -> None:
@@ -601,22 +651,36 @@ class QuestionPoller(threading.Thread):
         self._session_locks = [threading.Lock() for _ in range(32)]
 
     def _wiki_agent(self, item, question_id):
-        from wiki_tools import Embeddings, WikiTools
+        from wiki_tools import Embeddings
 
+        started = time.perf_counter()
         ai = self.kb.ai
         index = self.kb.index.qa
+        question, references = str(item.get("text") or ""), item.get("references") or []
+        scope = item.get("scope")
+        scoped = isinstance(scope, str) and re.fullmatch(r"feishu-v1-[a-f0-9]{32}-[a-f0-9]{32}", scope)
         with self._tools_lock:
             if self._tools is None or self._tool_index is not index:
-                self._tools = WikiTools(self.kb.root, index, Embeddings.from_config(ai.pi_embedding))
+                self._tools = self.kb.wiki_tools(Embeddings.from_config(ai.pi_embedding))
                 self._tool_index = index
             tools = self._tools
-        scope = item.get("scope")
-        question, references = str(item.get("text") or ""), item.get("references") or []
-        if not isinstance(scope, str) or not re.fullmatch(r"feishu-v1-[a-f0-9]{32}-[a-f0-9]{32}", scope):
+        session = None
+        if scoped:
+            lock = self._session_locks[hash(scope) % len(self._session_locks)]
+            with lock:
+                store = pi_context.SessionStore(self.kb.root / "registry" / "pi-sessions.sqlite3", scope, tools.embedding)
+            session = _LockedSession(store, lock)
+        clean_question = normalize.mask_text(question.strip()[:500])
+        if not references:
+            retrieval = index.retrieve(clean_question)
+            if retrieval["kind"] == "owner":
+                result = qa.format_owner_answer(retrieval, started)
+                if session is not None:
+                    session.append(question_id, clean_question, result["text"])
+                return result
+        if session is None:
             return qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
-        with self._session_locks[hash(scope) % len(self._session_locks)]:
-            session = pi_context.SessionStore(self.kb.root / "registry" / "pi-sessions.sqlite3", scope, tools.embedding)
-            return qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
+        return qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
 
     def run(self) -> None:
         while True:
@@ -841,7 +905,7 @@ class CardWorker(threading.Thread):
                 if publishing.is_file():
                     build_site.build(self.kb.root)
                     self.kb._git_commit(state["uploader"], [part["path"] for part in state["parts"]], include_cards=True)
-                    self.kb.index.load()
+                    self.kb._reload_index()
                 state["status"] = "done"
                 _save_import_state(folder, state)
         except (OSError, ValueError, cards.CardError) as exc:
@@ -870,7 +934,7 @@ class CardWorker(threading.Thread):
                 cards.commit(self.kb.root, [rel], model)
             except (OSError, subprocess.CalledProcessError) as exc:
                 logger.error("git commit (card) failed: %s", getattr(exc, "stderr", exc))
-            self.kb.index.load()
+            self.kb._reload_index()
         return "written by " + model
 
 
@@ -903,8 +967,23 @@ def main() -> None:
         agent_pool = pi_qa.AgentPool(QuestionPoller.WORKERS)
         try:
             agent_pool.warm()
+            if ai.pi_subagents is not None:
+                ai.pi_subagents._agent_pool.warm()
         except cards.CardError as exc:
             logger.error("Pi 常驻进程初始化失败 %s", exc)
+        if ai.pi_embedding:
+            def schedule_preindex():
+                def run_preindex():
+                    from wiki_tools import Embeddings
+
+                    tools = kb.wiki_tools(Embeddings.from_config(ai.pi_embedding))
+                    stats = tools.preindex_vectors()
+                    logger.info("Wiki 向量预热完成 %s", stats)
+
+                threading.Thread(target=run_preindex, name="team-kb-vector-preindex", daemon=True).start()
+
+            kb._on_index_loaded = schedule_preindex
+            schedule_preindex()
     if gateway:
         GatewaySync(kb, *gateway).start()
         QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()

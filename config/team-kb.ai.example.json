@@ -16,6 +16,7 @@
     "subagents": {
       "models": [],
       "max_parallel": null,
+      "max_tool_calls": 4,
       "timeout_seconds": null
     }
   },

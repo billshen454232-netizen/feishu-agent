@@ -238,3 +238,43 @@ def test_embedding_client_request_order_response_validation_and_safe_errors(kb, 
     monkeypatch.setattr(client._opener, "open", transport_error)
     with pytest.raises(kb.EmbeddingError, match="^embedding_request_failed$"):
         client.embed(["甲", "乙"])
+
+
+def test_group_filtered_search_preindex_and_timeout_fallback(kb, tmp_path):
+    f1 = dict(title="战斗浮桥", path="战斗组/甲.md", group="战斗组", owner="甲")
+    f2 = dict(title="赛季浮桥", path="赛季组/乙.md", group="赛季组", owner="乙")
+    publish(tmp_path, f1["path"], "# 战斗浮桥\n战斗规则 浮桥\n")
+    publish(tmp_path, f2["path"], "# 赛季浮桥\n赛季规则 浮桥\n")
+
+    class Embedder:
+        identity = "group-test"
+
+        def __init__(self):
+            self.fail_batch = False
+
+        def embed(self, texts):
+            if self.fail_batch and len(texts) > 1:
+                raise kb.EmbeddingError("embedding_timeout")
+            return [[1.0, 0.2] if "战斗" in text else [0.2, 1.0] for text in texts]
+
+    embedder = Embedder()
+    wiki = kb.WikiTools(tmp_path, index(kb, f1, f2), embedder)
+
+    # FTS group filter
+    fts_combat = wiki.call("search_wiki", {"query": "浮桥", "group": "战斗组"})
+    assert fts_combat["ok"] and [s["path"] for s in fts_combat["sources"]] == ["战斗组/甲.md"]
+
+    # Background preindex covers all chunks cleanly
+    stats = wiki.preindex_vectors(batch_size=1)
+    assert stats["indexed"] == 2 and stats["total"] == 2 and stats["added"] == 2
+
+    # Semantic group filter returns only the requested group
+    sem_season = wiki.call("semantic_search_wiki", {"query": "战斗", "group": "赛季组"})
+    assert sem_season["ok"] and [s["path"] for s in sem_season["sources"]] == ["赛季组/乙.md"]
+
+    # When a new doc exists and batch embedding times out, live search falls back to cached vectors
+    f3 = dict(title="国服浮桥", path="国服/丙.md", group="国服", owner="丙")
+    publish(tmp_path, f3["path"], "# 国服浮桥\n国服规则\n")
+    embedder.fail_batch = True
+    fallback = wiki.call("semantic_search_wiki", {"query": "战斗"})
+    assert fallback["ok"] and fallback["partial"] is True and fallback["sources"]

@@ -249,3 +249,57 @@ def test_memory_uses_same_embedding_identity_and_scope(tmp_path, monkeypatch):
     ]
     assert scope.recall("海外") == {"items": []}
     assert pi_context.SessionStore(path, "topic-b", Embedder()).recall("国服") == {"items": []}
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_parallel_tool_execution_runs_same_turn_tools_concurrently(monkeypatch):
+    from threading import Barrier
+
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    entered = Barrier(2, timeout=5)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(requests) == 1:
+                delta = {"tool_calls": [
+                    {"index": i, "id": f"call_{i}", "type": "function",
+                     "function": {"name": "search_wiki", "arguments": json.dumps({"query": f"q{i}"})}}
+                    for i in range(2)
+                ]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "并发工具已完成"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": "p", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def tool(name, args):
+        entered.wait()
+        return {"ok": True, "query": args["query"]}
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            text, model = pi_qa.run_agent([
+                {"model": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "fixture"}
+            ], 15, "Wiki", "并发查证", tool, tool_names=("search_wiki",))
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert (text, model) == ("并发工具已完成", "fixture")
+    tool_msgs = [m for m in requests[1]["messages"] if m["role"] == "tool"]
+    assert [json.loads(m["content"])["query"] for m in tool_msgs] == ["q0", "q1"]
