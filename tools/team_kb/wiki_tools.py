@@ -733,12 +733,23 @@ class WikiTools:
                 cached = self._load_cached_vectors(db, identity, chunks)
                 missing = [key for key in sorted(chunks, key=lambda key: (key[1], key[0])) if key not in cached]
                 step = min(max(1, batch_size), NEW_CHUNKS_PER_QUERY)
+                consecutive_failures = 0
                 for offset in range(0, len(missing), step):
                     batch = missing[offset:offset + step]
-                    try:
-                        vectors = _vectors(self.embedding.embed([chunks[key][3] for key in batch]), len(batch))
-                    except EmbeddingError:
-                        break
+                    vectors = None
+                    for attempt in range(2):
+                        try:
+                            vectors = _vectors(self.embedding.embed([chunks[key][3] for key in batch]), len(batch))
+                            break
+                        except EmbeddingError:
+                            if attempt == 0:
+                                time.sleep(0.2)
+                    if vectors is None:
+                        consecutive_failures += 1
+                        if consecutive_failures >= 5:
+                            break
+                        continue
+                    consecutive_failures = 0
                     with db:
                         new_mem = {}
                         for key, vector in zip(batch, vectors):
