@@ -654,6 +654,28 @@ class WikiTools:
             raise _ToolError("invalid_embedding_identity")
         return hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
 
+    @staticmethod
+    def _card_fragment(doc: _Doc, features: dict) -> str:
+        feature = features.get(doc.rel) or {}
+        card = feature.get("card") or {}
+        if not isinstance(card, dict):
+            return ""
+        lines = []
+        for field in ("一句话", "简介", "关键词"):
+            value = str(card.get(field) or "").strip()
+            if value and "信息不足" not in value:
+                lines.append(f"{field}：{value}")
+        points = [str(item).strip() for item in (card.get("测试关注点") or [])
+                  if str(item).strip() and "信息不足" not in str(item)]
+        if points:
+            lines.append("测试关注点：" + "；".join(points))
+        modules = [str(item).strip() for item in (feature.get("modules") or []) if str(item).strip()]
+        if modules:
+            lines.append("模块：" + "、".join(modules[:20]))
+        if not lines:
+            return ""
+        return _mask("[功能卡摘要]\n" + "\n".join(lines))[:CHUNK_SIZE]
+
     def _collect_chunks(self, group: str = "") -> tuple[dict, dict, bool]:
         docs = sorted(self._catalog(), key=lambda doc: (-doc.updated, doc.rel))
         features = self._features()
@@ -678,6 +700,10 @@ class WikiTools:
             if group and source["group"].casefold() != group.casefold():
                 continue
             sources[doc.doc_id] = source
+            card_fragment = self._card_fragment(doc, features)
+            if card_fragment:
+                content = source["title"] + "\n" + card_fragment
+                chunks[(doc.doc_id, -1)] = (doc, 1, card_fragment, content, _digest(content))
             line = 1
             for number in range(CHUNKS_PER_DOC):
                 fragment = text[number * CHUNK_SIZE:(number + 1) * CHUNK_SIZE]

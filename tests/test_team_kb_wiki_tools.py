@@ -278,3 +278,35 @@ def test_group_filtered_search_preindex_and_timeout_fallback(kb, tmp_path):
     embedder.fail_batch = True
     fallback = wiki.call("semantic_search_wiki", {"query": "战斗"})
     assert fallback["ok"] and fallback["partial"] is True and fallback["sources"]
+
+
+def test_semantic_indexes_feature_card_summary_even_when_case_table_is_huge(kb, tmp_path):
+    long_body = ("# 巨型武将表\n" + ("| 模块 | 占位 | 预期 |\n" * 500))
+    publish(tmp_path, "战斗组/大表.md", long_body)
+    feature = {
+        "title": "武将",
+        "path": "战斗组/大表.md",
+        "group": "战斗组",
+        "owner": "祝霆锋",
+        "modules": ["武将战法", "举荐韬略"],
+        "card": {
+            "一句话": "S1武将战法预期与状态限制，含定军扬威。",
+            "简介": "涵盖黄忠、张飞等武将触发校验。password: secretValue",
+            "测试关注点": ["缴械限制", "混乱敌我不分"],
+            "关键词": "黄忠、定军扬威、举荐",
+        },
+    }
+
+    class Embedder:
+        identity = "card-summary-test"
+
+        def embed(self, texts):
+            assert all("secretValue" not in t for t in texts)
+            return [[1.0, 0.1] if "定军扬威" in t or "黄忠" in t else [0.0, 1.0] for t in texts]
+
+    wiki = kb.WikiTools(tmp_path, index(kb, feature), Embedder())
+    stats = wiki.preindex_vectors(batch_size=4)
+    assert stats["indexed"] == stats["total"] == 1 + kb.CHUNKS_PER_DOC
+    got = wiki.call("semantic_search_wiki", {"query": "黄忠 定军扬威"})
+    assert got["ok"] and got["sources"][0]["path"] == "战斗组/大表.md"
+    assert "[功能卡摘要]" in got["results"][0]["snippet"] and "secretValue" not in got["results"][0]["snippet"]
