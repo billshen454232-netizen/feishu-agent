@@ -739,7 +739,7 @@ class WikiTools:
                     self._vector_cache.update(loaded)
         return cached
 
-    def preindex_vectors(self, batch_size: int = 4) -> dict:
+    def preindex_vectors(self, batch_size: int = 8) -> dict:
         """Warm the SQLite and in-memory vector cache in the background."""
         if self.embedding is None:
             return {"indexed": 0, "total": 0, "added": 0}
@@ -763,13 +763,13 @@ class WikiTools:
                 for offset in range(0, len(missing), step):
                     batch = missing[offset:offset + step]
                     vectors = None
-                    for attempt in range(2):
+                    for attempt in range(3):
                         try:
                             vectors = _vectors(self.embedding.embed([chunks[key][3] for key in batch]), len(batch))
                             break
                         except EmbeddingError:
-                            if attempt == 0:
-                                time.sleep(0.2)
+                            if attempt < 2:
+                                time.sleep(1.5 * (attempt + 1))
                     if vectors is None:
                         consecutive_failures += 1
                         if consecutive_failures >= 5:
