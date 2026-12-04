@@ -1235,10 +1235,12 @@ class MessageJobProcessor:
             await self._feishu_client.reply_text(message_id, reply)
         if answer is not None and answer.get("ok"):
             asked, answered = int(question.get("asked_at") or 0), int(question.get("answered_at") or 0)
+            qa_status = QA_REUSED if answer.get("model") == "qa-archive" else QA_PENDING
             self._record_team_kb_qa(
                 message_id, question["text"], answer["text"],
                 sources={"team_kb": answer["sources"], "archives": [r["id"] for r in question.get("references") or []]},
                 model=answer.get("model", ""), elapsed_ms=max(0, answered - asked) * 1000 if asked else 0,
+                status=qa_status,
             )
         job = self._store.get(message_id)
         if job is None:
@@ -1265,7 +1267,11 @@ class MessageJobProcessor:
         if store is None:
             return False
         try:
-            return store.set_feedback(message_id, vote, user_id=user_id, user_name=self._member_names.get(user_id, ""))
+            user_name = self._member_names.get(user_id, "")
+            ok = store.set_feedback(message_id, vote, user_id=user_id, user_name=user_name)
+            if ok and vote in ("up", "down"):
+                store.promote_team_kb_feedback(message_id, vote, operator=user_name or user_id)
+            return ok
         except Exception:  # noqa: BLE001
             logger.warning("qa feedback not stored message_id=%s", message_id, exc_info=True)
             return False

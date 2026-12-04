@@ -73,6 +73,12 @@ CATEGORY_HINTS = {
 ARCHIVE_REFERENCE_LIMIT = 3
 ARCHIVE_MIN_COVERAGE = 0.34
 _MAX_TEXT = 8000
+_FOLLOWUP_PREFIX = re.compile(r"^(?:它|他|她|那它|那他|那她|这个|那个|这些|那些|上面|上述|刚才|继续|再问|补充|前面)")
+
+
+def is_standalone_question(question: str) -> bool:
+    clean = (question or "").strip()
+    return len(clean) >= 3 and not _FOLLOWUP_PREFIX.match(clean)
 
 
 # ---------------------------------------------------------------- store
@@ -335,7 +341,25 @@ class QaStore:
         now: int | None = None,
     ) -> int:
         timestamp = _now(now)
+        target_domain = domain if domain in DOMAINS else DOMAIN_SCRIPT
+        norm_q = text_match.normalize(canonical_question)
         with self._connect() as conn:
+            if norm_q or source_message_id:
+                existing = conn.execute(
+                    "SELECT archive_id, canonical_question, source_message_id FROM qa_archive WHERE status = ? AND domain = ?",
+                    (ARCHIVE_ACTIVE, target_domain),
+                ).fetchall()
+                retire_ids = [
+                    int(row["archive_id"]) for row in existing
+                    if (norm_q and text_match.normalize(row["canonical_question"]) == norm_q)
+                    or (source_message_id and row["source_message_id"] == source_message_id)
+                ]
+                if retire_ids:
+                    placeholders = ",".join("?" for _ in retire_ids)
+                    conn.execute(
+                        f"UPDATE qa_archive SET status = ?, updated_at = ? WHERE archive_id IN ({placeholders})",
+                        (ARCHIVE_RETIRED, timestamp, *retire_ids),
+                    )
             cursor = conn.execute(
                 """
                 INSERT INTO qa_archive (source_message_id, canonical_question, answer, category, keywords, scripts,
@@ -354,11 +378,74 @@ class QaStore:
                     operator,
                     timestamp,
                     timestamp,
-                    domain if domain in DOMAINS else DOMAIN_SCRIPT,
+                    target_domain,
                 ),
             )
             conn.commit()
         return int(cursor.lastrowid)
+
+    def promote_team_kb_feedback(self, message_id: str, vote: str, *, operator: str = "",
+                                 now: int | None = None) -> int | None:
+        """Auto-promote 👍 standalone team-kb answers to reviewed archive; retire on 👎."""
+        record = self.get_record(message_id)
+        if record is None or record.get("domain") != DOMAIN_TEAM_KB:
+            return None
+        timestamp = _now(now)
+        if vote == "up":
+            if record.get("status") in {QA_ARCHIVED, QA_REUSED}:
+                return None
+            if not is_standalone_question(record.get("question", "")):
+                return None
+            answer_text = (record["revisions"][-1]["answer"] if record.get("revisions") else record.get("answer") or "").strip()
+            if not answer_text:
+                return None
+            features = ", ".join(s.get("title", "") for s in (record.get("sources") or {}).get("team_kb", [])
+                                 if isinstance(s, dict) and s.get("title"))
+            archive_id = self.add_archive(
+                source_message_id=message_id,
+                canonical_question=record["question"][:300],
+                answer=answer_text,
+                category=TEAM_KB_CATEGORY,
+                keywords="",
+                scripts=features[:300],
+                catalog_digest="",
+                operator=operator[:100] or "feishu-up",
+                domain=DOMAIN_TEAM_KB,
+                now=timestamp,
+            )
+            self.set_record_status(message_id, QA_ARCHIVED, now=timestamp)
+            return archive_id
+        if vote == "down" and record.get("status") == QA_ARCHIVED:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    "UPDATE qa_archive SET status = ?, updated_at = ? WHERE source_message_id = ? AND domain = ? AND status = ?",
+                    (ARCHIVE_RETIRED, timestamp, message_id, DOMAIN_TEAM_KB, ARCHIVE_ACTIVE),
+                )
+                conn.commit()
+            if cursor.rowcount > 0:
+                self.set_record_status(message_id, QA_PENDING, now=timestamp)
+        return None
+
+    def team_kb_sync_items(self) -> list[dict[str, Any]]:
+        """Active team-kb archives annotated with staleness and source paths for JKS vector sync."""
+        archives = self.active_archive(DOMAIN_TEAM_KB)
+        self.annotate_team_kb_stale(archives)
+        items = []
+        for item in archives:
+            record = self.get_record(item["source_message_id"]) if item.get("source_message_id") else None
+            raw_sources = [s for s in ((record or {}).get("sources") or {}).get("team_kb", []) if isinstance(s, dict)]
+            items.append({
+                "archive_id": int(item["archive_id"]),
+                "canonical_question": str(item.get("canonical_question") or ""),
+                "source_question": str(item.get("source_question") or ""),
+                "answer": str(item.get("answer") or ""),
+                "scripts": str(item.get("scripts") or ""),
+                "sources": raw_sources[:5],
+                "source_paths": [str(s.get("path") or "") for s in raw_sources if s.get("path")],
+                "stale": bool(item.get("stale")),
+                "updated_at": int(item.get("updated_at") or 0),
+            })
+        return items
 
     def get_archive(self, archive_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:

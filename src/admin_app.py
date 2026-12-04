@@ -555,6 +555,8 @@ def _add_qa_routes(app: FastAPI, qa: QaService) -> None:
             raise HTTPException(status_code=400, detail="vote 只能是 down 或空")
         record_or_404(message_id)
         qa_store.set_feedback(message_id, vote, user_id="admin", user_name=request.state.operator)
+        if vote == "down":
+            qa_store.promote_team_kb_feedback(message_id, "down", operator=request.state.operator)
         return {"feedback": vote}
 
     @app.post("/api/qa/{message_id}/dismiss")

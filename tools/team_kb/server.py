@@ -37,6 +37,7 @@ import normalize  # noqa: E402
 import pi_context  # noqa: E402
 import pi_qa  # noqa: E402
 import qa  # noqa: E402
+import qa_vector_store  # noqa: E402
 import split_upload  # noqa: E402
 import table_qa  # noqa: E402
 
@@ -156,6 +157,7 @@ class KnowledgeBase:
         self._wiki_tools = None
         self._wiki_index = None
         self._wiki_embedding = None
+        self.qa_vectors: Optional[qa_vector_store.QaVectorStore] = None
 
     def wiki_tools(self, embedding=None):
         from wiki_tools import WikiTools
@@ -562,6 +564,7 @@ class GatewaySync(threading.Thread):
         self._last_error = ""
         self._features_digest = ""
         self._features_warned = False
+        self._qa_sync_warned = False
 
     def run(self) -> None:
         while True:
@@ -597,6 +600,15 @@ class GatewaySync(threading.Thread):
         for decision in self._call("GET", "/internal/team-kb/decisions").get("items", []):
             ok, message = self.kb.apply_decision(decision)
             self._call("POST", "/internal/team-kb/reviews/{}/applied".format(decision.get("id")), {"ok": ok, "message": message})
+        if self.kb.qa_vectors is not None:
+            try:
+                items = self._call("GET", "/internal/team-kb/qa-sync").get("items", [])
+                self.kb.qa_vectors.sync_reviewed(items, qa_index=self.kb.index.qa)
+                self._qa_sync_warned = False
+            except RuntimeError as exc:
+                if not self._qa_sync_warned:
+                    logger.warning("qa-sync failed (retrying each sync): %s", exc)
+                self._qa_sync_warned = True
 
     def _call(self, method: str, path: str, payload: Optional[Dict] = None) -> Dict:
         return gateway_request(self.base_url, self.token, method, path, payload)
@@ -671,6 +683,34 @@ class QuestionPoller(threading.Thread):
                 store = pi_context.SessionStore(self.kb.root / "registry" / "pi-sessions.sqlite3", scope, tools.embedding)
             session = _LockedSession(store, lock)
         clean_question = normalize.mask_text(question.strip()[:500])
+        feature_times = {
+            str(f.get("path") or ""): int(f.get("_updated_at") or 0)
+            for f in self.kb.index.features
+            if f.get("path")
+        }
+        kb_version = f"{len(self.kb.index.features)}:{max(feature_times.values(), default=0)}"
+        standalone = (not references) and qa_vector_store.is_standalone_question(clean_question)
+        if standalone and session is not None:
+            hist = session.history() or {}
+            standalone = not (hist.get("turns") or hist.get("summary"))
+        if standalone and self.kb.qa_vectors is not None:
+            hit = self.kb.qa_vectors.lookup(
+                clean_question,
+                kb_version=kb_version,
+                feature_times=feature_times,
+                qa_index=index,
+            )
+            if hit is not None:
+                result = {
+                    "ok": True,
+                    "text": hit["answer"],
+                    "sources": hit["sources"],
+                    "model": "qa-archive" if hit["tier"] == "reviewed" else "qa-cache",
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                }
+                if session is not None:
+                    session.append(question_id, clean_question, result["text"])
+                return result
         if not references:
             retrieval = index.retrieve(clean_question)
             if retrieval["kind"] == "owner":
@@ -679,8 +719,12 @@ class QuestionPoller(threading.Thread):
                     session.append(question_id, clean_question, result["text"])
                 return result
         if session is None:
-            return qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
-        return qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
+            result = qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
+        else:
+            result = qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
+        if standalone and self.kb.qa_vectors is not None and result.get("ok"):
+            self.kb.qa_vectors.record_fast(clean_question, result, kb_version, qa_index=index)
+        return result
 
     def run(self) -> None:
         while True:
@@ -963,7 +1007,13 @@ def main() -> None:
     kb.ai = ai
     agent_pool = None
     if gateway and ai is not None and ai.wiki_engine == "pi":
+        from wiki_tools import Embeddings
+
         pi_context.SessionStore.initialize(kb.root / "registry" / "pi-sessions.sqlite3")
+        kb.qa_vectors = qa_vector_store.QaVectorStore(
+            kb.root / "registry" / "qa-vectors.sqlite3",
+            Embeddings.from_config(ai.pi_embedding) if ai.pi_embedding else None,
+        )
         agent_pool = pi_qa.AgentPool(QuestionPoller.WORKERS)
         try:
             agent_pool.warm()

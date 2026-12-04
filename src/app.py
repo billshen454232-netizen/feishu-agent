@@ -244,7 +244,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         _add_gateway_worker_routes(
             app, config, job_store, job_processor, route_store, executable_contracts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
-            team_kb_questions=team_kb_questions,
+            team_kb_questions=team_kb_questions, qa_store=qa_store,
         )
         if duty_queries is not None:
             _add_duty_routes(app, duty_queries)
@@ -325,6 +325,7 @@ def _add_gateway_worker_routes(
     judge_ai_client: Any = None,
     team_kb_reviews: Optional[TeamKbReviewStore] = None,
     team_kb_questions: Optional[TeamKbQuestionStore] = None,
+    qa_store: Optional[QaStore] = None,
 ) -> None:
     """Expose a minimal authenticated pull protocol for the intranet worker."""
     delivered_followups: set[str] = set()
@@ -598,6 +599,15 @@ def _add_gateway_worker_routes(
         stored = store.replace_features([item for item in items if isinstance(item, dict)])
         logger.warning("team kb features reported count=%s", stored)
         return {"stored": stored}
+
+    @app.get("/internal/team-kb/qa-sync", include_in_schema=False)
+    async def sync_team_kb_qa_archives(
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Active reviewed team-kb archives so the intranet team-kb service can vector-sync and purge conflicts."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        return {"items": qa_store.team_kb_sync_items() if qa_store is not None else []}
 
     @app.post("/internal/team-kb/questions/{question_id}/answer", include_in_schema=False)
     async def answer_team_kb_question(
