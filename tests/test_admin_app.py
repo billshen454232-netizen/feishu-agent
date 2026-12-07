@@ -501,3 +501,13 @@ def test_team_kb_archive_is_flagged_after_its_feature_is_uploaded_again(tmp_path
     assert client.get("/api/qa-archive?status=active").json()["items"][0]["stale"] is True
     client.put("/api/qa-archive/{}".format(archive_id), headers=HEADERS, json={"answer": "金阳（已复核）"})
     assert client.get("/api/qa-archive?status=active").json()["items"][0]["stale"] is False  # saving = reviewed
+
+
+def test_qa_record_can_be_deleted_from_review_queue(tmp_path):
+    client, qa_store, _ = _qa_client(tmp_path)
+    assert client.delete("/api/qa/om_q").status_code == 403  # admin header required
+    assert client.delete("/api/qa/om_missing", headers=HEADERS).status_code == 404
+    assert 'data-qa="delete-record"' in client.get("/").text
+    assert client.delete("/api/qa/om_q", headers=HEADERS).json() == {"status": "deleted"}
+    assert qa_store.get_record("om_q") is None
+    assert client.get("/api/qa?status=pending").json()["total"] == 0

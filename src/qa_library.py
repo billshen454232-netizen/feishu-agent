@@ -259,6 +259,15 @@ class QaStore:
             conn.commit()
         return cursor.rowcount > 0
 
+    def delete_record(self, message_id: str) -> bool:
+        """Delete one QA review record and its revisions without touching active archived answers."""
+        with self._connect() as conn:
+            conn.execute("UPDATE qa_archive SET source_message_id = '' WHERE source_message_id = ?", (message_id,))
+            conn.execute("DELETE FROM qa_revisions WHERE message_id = ?", (message_id,))
+            cursor = conn.execute("DELETE FROM qa_records WHERE message_id = ?", (message_id,))
+            conn.commit()
+        return cursor.rowcount > 0
+
     def add_revision(
         self,
         message_id: str,

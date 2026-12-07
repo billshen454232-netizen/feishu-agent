@@ -694,6 +694,13 @@ def _add_qa_routes(app: FastAPI, qa: QaService) -> None:
         qa_store.set_record_status(message_id, QA_PENDING)
         return {"status": QA_PENDING}
 
+    @app.delete("/api/qa/{message_id}")
+    async def delete_qa_record(message_id: str, request: Request) -> dict[str, str]:
+        if not qa_store.delete_record(message_id):
+            raise HTTPException(status_code=404, detail="not found")
+        logger.info("qa record deleted message_id=%s operator=%s", message_id, request.state.operator)
+        return {"status": "deleted"}
+
     @app.get("/api/qa-archive")
     async def list_archive(status: str = ARCHIVE_ACTIVE, page: int = 1, page_size: int = 20) -> dict[str, Any]:
         if status not in ARCHIVE_STATUSES:
@@ -1382,6 +1389,9 @@ function renderQa(items) {
         ? `<button class="btn" data-qa="unmark-bad">取消不满意</button>`
         : `<button class="btn" data-qa="mark-bad">标记不满意</button>`;
     }
+    if (r.status !== "archived") {
+      actions += `<button class="btn danger" data-qa="delete-record">删除</button>`;
+    }
     return `
     <article class="tpl qa" data-mid="${esc(r.message_id)}">
       <div class="tpl-head">
@@ -1671,6 +1681,10 @@ async function qaAction(button) {
     }
     if (act === "dismiss") { await api("POST", `/api/qa/${encodeURIComponent(mid)}/dismiss`); toast("已标记为不归档"); invalidateQa(); return load(); }
     if (act === "restore") { await api("POST", `/api/qa/${encodeURIComponent(mid)}/restore`); toast("已恢复为待评审"); invalidateQa(); return load(); }
+    if (act === "delete-record") {
+      if (!confirm("删除这条问答记录？仅从问答评审列表中永久移除。")) return;
+      await api("DELETE", `/api/qa/${encodeURIComponent(mid)}`); toast("已删除"); invalidateQa(); return load();
+    }
     if (act === "save-archive") {
       await api("PUT", `/api/qa-archive/${aid}`, {
         canonical_question: card.querySelector(".a-question").value,
