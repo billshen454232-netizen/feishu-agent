@@ -4,14 +4,86 @@ from __future__ import annotations
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Optional
 
+from .operation_message import _lark_md_safe, mask_sensitive_operation_data
 from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
 
 AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous"})
 AUDIT_ITEM_STATUSES = frozenset({"open", "resolved", "dismissed"})
+CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
+CHAT_SPLIT_RE = re.compile(r"[\s,，;；]+")
+
+
+def parse_chat_ids(raw: Any) -> list[str]:
+    """Validate and deduplicate Feishu ``oc_...`` chat IDs from a string or iterable."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in CHAT_SPLIT_RE.split(raw) if t.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = [str(t or "").strip() for t in raw if str(t or "").strip()]
+    else:
+        raise AuditError("notify chat_ids must be a list or comma-separated string")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if not CHAT_ID_RE.fullmatch(token):
+            raise AuditError(f"无效飞书群 ID：{token}（必须以 oc_ 开头）")
+        if token not in seen:
+            seen.add(token)
+            deduped.append(token)
+    return deduped
+
+
+def build_nightly_report_card(saved: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, object]:
+    """Build a concise Feishu interactive card summarizing a nightly Team KB gap audit."""
+    summary = saved.get("summary") or {}
+    gap_count = int(summary.get("gap") or 0)
+    retrieved_count = int(summary.get("retrieved") or 0)
+    ambiguous_count = int(summary.get("ambiguous") or 0)
+    total_hits = int(summary.get("total_hits") or 0)
+    report_id = str(saved.get("report_id") or "")
+    template = "orange" if gap_count > 0 else "turquoise"
+
+    actionable = [it for it in items if it.get("category") in ("gap", "retrieved")]
+    actionable.sort(key=lambda it: (-int(it.get("hit_count") or 1), 0 if it.get("category") == "gap" else 1))
+
+    lines: list[str] = []
+    for it in actionable[:6]:
+        cat = it.get("category")
+        label = "缺失资料" if cat == "gap" else ("已补卡提权" if it.get("card_updated") else "已找到")
+        hits = int(it.get("hit_count") or 1)
+        question = str(it.get("question") or "").replace("\n", " ")[:70]
+        extra = ""
+        if cat == "gap" and (it.get("suggested_group") or it.get("suggested_owner")):
+            owner = f" · {it['suggested_owner']}" if it.get("suggested_owner") else ""
+            extra = f"（建议：{it.get('suggested_group') or '待定'}{owner}）"
+        elif it.get("matched_paths"):
+            extra = f"（命中：{it['matched_paths'][0]}）"
+        lines.append(f"- **[{label}]** {question}（触发 {hits} 次）{extra}")
+    if len(actionable) > 6:
+        lines.append(f"- ……其余 {len(actionable) - 6} 项请到管理后台查看")
+
+    detail = "\n".join(lines) if lines else "暂无待处理项。"
+    summary_line = (
+        f"巡检报告 {report_id}：缺失 {gap_count} 项 · 已找到/补卡 {retrieved_count} 项"
+        f" · 残缺问法 {ambiguous_count} 项（累计触发 {total_hits} 次）"
+    )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": "🌙 知识库夜间巡检日报"}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "plain_text", "content": mask_sensitive_operation_data(summary_line)}},
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "lark_md", "content": _lark_md_safe(mask_sensitive_operation_data(detail))}},
+            {"tag": "hr"},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "请前往 Gateway 管理后台「夜间巡检」标签页审核采纳候选回答或补充缺失文档。"}]},
+        ],
+    }
 
 
 class AuditError(ValueError):
@@ -86,6 +158,41 @@ class TeamKbAuditStore:
                 (str(ts),),
             )
         return ts
+
+    def get_notify_chats(self) -> list[str]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM team_kb_audit_control WHERE key = 'notify_chat_ids'"
+            ).fetchone()
+        if not row or not row["value"]:
+            return []
+        try:
+            parsed = json.loads(row["value"])
+        except (ValueError, TypeError):
+            parsed = row["value"]
+        try:
+            return parse_chat_ids(parsed)
+        except AuditError:
+            return []
+
+    def set_notify_chats(self, chat_ids: Any) -> list[str]:
+        cleaned = parse_chat_ids(chat_ids)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('notify_chat_ids', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(cleaned, ensure_ascii=False),),
+            )
+        return cleaned
+
+    def report_items(self, report_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM team_kb_audit_items WHERE report_id = ? "
+                "ORDER BY hit_count DESC, item_id ASC LIMIT ?",
+                (report_id, limit),
+            ).fetchall()
+        return [self._row_to_item(row) for row in rows]
 
     def is_run_requested(self) -> bool:
         with closing(self._connect()) as conn:
@@ -276,8 +383,9 @@ class TeamKbAuditStore:
                 "SELECT value FROM team_kb_audit_control WHERE key = 'run_requested_at'"
             ).fetchone()
             run_requested = bool(req_row and int(req_row["value"] or 0) > 0)
+            notify_chats = self.get_notify_chats()
             if rep is None:
-                return {"report": None, "items": [], "total": 0, "open_count": 0, "run_requested": run_requested}
+                return {"report": None, "items": [], "total": 0, "open_count": 0, "run_requested": run_requested, "notify_chats": notify_chats}
 
             report = {
                 "report_id": rep["report_id"],
@@ -312,6 +420,7 @@ class TeamKbAuditStore:
             "total": total,
             "open_count": open_count,
             "run_requested": run_requested,
+            "notify_chats": notify_chats,
         }
 
     def decide_item(

@@ -448,8 +448,10 @@ class WikiTools:
                 if text is None:
                     partial = True
                     continue
-                title = self._source(doc, features, text)["title"]
-                db.execute("INSERT INTO case_fts VALUES (?, ?, ?)", (doc.doc_id, _tokens(title), _tokens(text)))
+                source_info = self._source(doc, features, text)
+                aliases = (features.get(doc.rel) or {}).get("aliases") or []
+                fts_title = " ".join([source_info["title"], *(str(a) for a in aliases if str(a).strip())])
+                db.execute("INSERT INTO case_fts VALUES (?, ?, ?)", (doc.doc_id, _tokens(fts_title), _tokens(text)))
                 db.execute("INSERT INTO fts_stamps VALUES (?, ?, ?)", (doc.doc_id, doc.stamp, title_key))
         if not partial:
             with self._cache_lock:
@@ -672,6 +674,9 @@ class WikiTools:
         modules = [str(item).strip() for item in (feature.get("modules") or []) if str(item).strip()]
         if modules:
             lines.append("模块：" + "、".join(modules[:20]))
+        aliases = [str(item).strip() for item in (feature.get("aliases") or []) if str(item).strip()]
+        if aliases:
+            lines.append("别名：" + "、".join(aliases[:20]))
         if not lines:
             return ""
         return _mask("[功能卡摘要]\n" + "\n".join(lines))[:CHUNK_SIZE]

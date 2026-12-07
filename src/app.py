@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -22,7 +23,7 @@ from .plan_board import PlanStore
 from .hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
 from .execution_routes import ExecutionRouteStore
 from .team_kb_reviews import ReviewError, TeamKbReviewStore, parse_review_item
-from .team_kb_audit import AuditError, TeamKbAuditStore
+from .team_kb_audit import AuditError, TeamKbAuditStore, build_nightly_report_card, parse_chat_ids
 from .team_kb_questions import (
     ANSWER_TIMEOUT_SECONDS, CLAIM_TIMEOUT_SECONDS, MAX_ANSWER_CHARS, TABLE_QUESTION_SOURCE, TABLE_UNAVAILABLE, UNAVAILABLE_REPLY,
     QuestionError, TeamKbQuestionStore, format_reply, parse_answer,
@@ -642,6 +643,29 @@ def _add_gateway_worker_routes(
         except AuditError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         logger.warning("team kb nightly report saved id=%s summary=%s", saved["report_id"], saved["summary"])
+        summary = saved.get("summary") or {}
+        send_card = getattr(feishu_client, "send_card", None)
+        if send_card is not None and (int(summary.get("gap") or 0) > 0 or int(summary.get("retrieved") or 0) > 0):
+            chat_ids = list(team_kb_audit.get_notify_chats())
+            env_raw = os.getenv("FEISHU_TEAM_KB_AUDIT_CHAT_IDS", "").strip()
+            if env_raw:
+                try:
+                    for cid in parse_chat_ids(env_raw):
+                        if cid not in chat_ids:
+                            chat_ids.append(cid)
+                except AuditError as exc:
+                    logger.warning("invalid FEISHU_TEAM_KB_AUDIT_CHAT_IDS: %s", exc)
+            if chat_ids:
+                report_items = team_kb_audit.report_items(saved["report_id"], limit=20)
+                card = build_nightly_report_card(saved, report_items)
+                notified: list[str] = []
+                for cid in chat_ids:
+                    try:
+                        await send_card(cid, card)
+                        notified.append(cid)
+                    except Exception as exc:
+                        logger.warning("failed to push nightly audit card to chat=%s: %s", cid, exc)
+                saved["notified_chats"] = notified
         return saved
 
     @app.post("/internal/team-kb/questions/{question_id}/answer", include_in_schema=False)

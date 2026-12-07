@@ -44,8 +44,12 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         value = value.strip()
         if key == "levels":
             meta[key] = {k.strip(): int(v) for k, v in re.findall(r"([^{},:]+):\s*(\d+)", value)}
-        elif key == "modules":
-            meta[key] = re.findall(r'"([^"]*)"', value)
+        elif key in ("modules", "aliases"):
+            quoted = re.findall(r'"([^"]*)"', value)
+            if quoted:
+                meta[key] = [q for q in quoted if q.strip()]
+            else:
+                meta[key] = [item.strip() for item in re.split(r"[,，、;；]+", value.strip("[]")) if item.strip()]
         else:
             meta[key.strip()] = value.strip('"')
     return meta, text[end + 5:]
@@ -76,9 +80,12 @@ def missing(value: str) -> bool:
 def page_for(rel: Path, meta: dict, card: dict, body: str, stems: dict[str, str]) -> str:
     title = meta.get("title") or rel.stem
     levels = meta.get("levels") or {}
+    aliases = [str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip()]
     level_text = "、".join(f"{k} {v}" for k, v in sorted(levels.items())) or "—"
     lines = [f"# {title}", "", f"**组别**：{meta.get('group', '')}　**测试**：{meta.get('owner') or '—'}　"
              f"**用例数**：{meta.get('case_count', '0')}　**分级**：{level_text}", ""]
+    if aliases:
+        lines += [f"**别名**：{'、'.join(aliases)}", ""]
     if card:
         if not missing(card.get("一句话", "")):
             lines += [f"> {card['一句话']}", ""]
@@ -148,7 +155,46 @@ def build(root: Path) -> dict:
     for group in groups:
         sidebar.append(f"- {group}")
         render_node(tree[group], "  ")
+        if (site / group / "README.md").is_file() or f"{group}/README.md" not in {r.as_posix() for r, *_ in entries}:
+            sidebar.append(f"  - [{group} · 检索总览]({group}/README.md)")
     write(site / "_sidebar.md", "\n".join(sidebar) + "\n")
+
+    existing_rel_posix = {rel.as_posix() for rel, *_ in entries}
+    for group in groups:
+        overview_rel = f"{group}/README.md"
+        if overview_rel in existing_rel_posix:
+            continue
+        rows = sorted(group_entries[group], key=lambda e: e[0].stem)
+        group_cases = sum(int(m.get("case_count") or 0) for _, m, _ in rows)
+        owners: Counter = Counter()
+        for rel, meta, _ in rows:
+            owner_name = str(meta.get("owner") or "") or (rel.parts[1] if len(rel.parts) > 2 else "")
+            if owner_name:
+                owners[owner_name] += 1
+        overview = [
+            f"# {group} · 检索总入口",
+            "",
+            f"共 **{len(rows)}** 份资料、**{group_cases}** 条用例。点击条目可查看完整用例或说明，或在左上角搜索框按别名/关键词检索。",
+            "",
+            "| 功能 | 别名 / 关键词 | 测试 | 用例数 | 一句话 |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for rel, meta, card in rows:
+            aliases = [str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip()]
+            kw = "" if missing(card.get("关键词", "")) else card["关键词"]
+            terms = " / ".join(p for p in ("、".join(aliases), kw) if p)
+            one = "" if missing(card.get("一句话", "")) else card["一句话"]
+            overview.append(
+                f"| [{meta.get('title') or rel.stem}]({rel.as_posix()}) | {terms} | "
+                f"{meta.get('owner') or '—'} | {meta.get('case_count', '0')} | {one} |"
+            )
+        if owners:
+            overview += ["", "## 维护人员", "", "| 测试 | 资料数 |", "| --- | --- |"] + [
+                f"| {o} | {c} |" for o, c in owners.most_common()
+            ]
+        overview_path = site / overview_rel
+        overview_path.parent.mkdir(parents=True, exist_ok=True)
+        write(overview_path, "\n".join(overview) + "\n")
 
     total_cases = sum(int(m.get("case_count") or 0) for _, m, _, _ in entries)
     per_owner = Counter()
@@ -169,7 +215,9 @@ def build(root: Path) -> dict:
         "| --- | --- |",
     ] + [f"| {o} | {n} |" for o, n in per_owner.most_common()] + ["", "## 功能一览", ""]
     for group in groups:
-        home += [f"### {group}", "", "| 功能 | 测试 | 用例数 | 一句话 |", "| --- | --- | --- | --- |"]
+        has_overview = f"{group}/README.md" not in existing_rel_posix
+        heading = f"### [{group}]({group}/README.md)" if has_overview else f"### {group}"
+        home += [heading, "", "| 功能 | 测试 | 用例数 | 一句话 |", "| --- | --- | --- | --- |"]
         rows = group_entries[group]
         for rel, meta, card in sorted(rows, key=lambda e: e[0].stem):
             one = card.get("一句话", "")
@@ -178,12 +226,13 @@ def build(root: Path) -> dict:
         home.append("")
     write(site / "README.md", "\n".join(home))
 
-    index = ["# 组内知识库索引（自动生成，勿手改）", "", "| 路径 | 功能 | 组别 | 测试 | 用例数 | 一句话 | 关键词 |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    index = ["# 组内知识库索引（自动生成，勿手改）", "", "| 路径 | 功能 | 组别 | 测试 | 用例数 | 一句话 | 关键词 | 别名 |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for rel, meta, card, _ in entries:
-        index.append("| {} | {} | {} | {} | {} | {} | {} |".format(
+        aliases = "、".join(str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip())
+        index.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
             rel.as_posix(), meta.get("title") or rel.stem, rel.parts[0], meta.get("owner") or "",
             meta.get("case_count", "0"), "" if missing(card.get("一句话", "")) else card["一句话"],
-            "" if missing(card.get("关键词", "")) else card["关键词"]))
+            "" if missing(card.get("关键词", "")) else card["关键词"], aliases))
     write(root / "index.md", "\n".join(index) + "\n")
     return {"pages": len(entries), "cards": sum(1 for e in entries if e[2]), "cases": total_cases}
 

@@ -46,6 +46,10 @@ class FeishuClient:
         """Reply with an interactive CardKit card owned by this application."""
         return await self._reply_message(message_id, "interactive", card)
 
+    async def send_card(self, chat_id: str, card: dict[str, object]) -> str:
+        """Send an interactive CardKit card to a group/p2p chat by ``chat_id``."""
+        return await self._send_message(chat_id, "interactive", card, receive_id_type="chat_id")
+
     async def update_card(self, message_id: str, card: dict[str, object]) -> None:
         """Replace a card sent by this bot with a non-actionable status card."""
         token = await self.get_tenant_access_token()
@@ -102,6 +106,27 @@ class FeishuClient:
             if not body.get("has_more") or not page_token:
                 break
         return names
+
+    async def _send_message(
+        self,
+        receive_id: str,
+        msg_type: str,
+        content: dict[str, object],
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> str:
+        token = await self.get_tenant_access_token()
+        response = await self._client.post(
+            f"{self._config.base_url}/open-apis/im/v1/messages",
+            params={"receive_id_type": receive_id_type},
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"receive_id": receive_id, "msg_type": msg_type, "content": json.dumps(content, ensure_ascii=False)},
+        )
+        response.raise_for_status()
+        data = response.json()
+        if data.get("code") != 0:
+            raise FeishuAPIError(f"Failed to send message: {data}")
+        return str(data.get("data", {}).get("message_id", ""))
 
     async def _reply_message(self, message_id: str, msg_type: str, content: dict[str, object]) -> str:
         token = await self.get_tenant_access_token()

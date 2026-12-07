@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 QUESTION_WORDS = re.compile(
     r"是谁|谁测|谁负责|测的|测过|写的|什么|怎么|如何|哪些|哪个|有没有|是否|需要|注意|之前|一下|可以|能否|会不会|"
     r"分别|用例集|用例|相关|功能|情况|时候|是不是|吗|呢|吧|请问|帮我|查一下|知识库")
-FIELD_WEIGHTS = {"title": 4.0, "keywords": 2.0, "body": 1.0}
+FIELD_WEIGHTS = {"title": 4.0, "aliases": 3.5, "keywords": 2.0, "body": 1.0}
 MAX_FEATURES = 3
 RELATIVE_CUTOFF = 0.4
 MIN_SCORE_RATIO = 0.9  # of the rarest bigram's IDF: about one distinctive word in the card text
@@ -109,8 +109,11 @@ class QAIndex:
         df: Counter = Counter()
         for feature in features:
             card = feature.get("card") or {}
+            alias_text = " ".join(str(a) for a in (feature.get("aliases") or []) if str(a).strip())
+            card_alias = str(card.get("同义说法") or card.get("别名") or "")
             fields = {
                 "title": feature["title"].replace("用例集", ""),
+                "aliases": " ".join(p for p in (alias_text, card_alias) if p),
                 "keywords": card.get("关键词", ""),
                 "body": " ".join([card.get("一句话", ""), card.get("简介", ""), " ".join(card.get("测试关注点") or []),
                                   " ".join(feature.get("modules") or [])]),
@@ -227,6 +230,8 @@ def build_context(retrieval: Dict) -> str:
         card = feature.get("card") or {}
         lines = ["【功能 {}】{}（{} · 测试 {} · {} 条用例）".format(
             number, feature["title"], feature.get("group", ""), feature.get("owner") or "—", feature.get("cases", 0))]
+        if feature.get("aliases"):
+            lines.append("别名：" + "、".join(str(a) for a in feature["aliases"] if str(a).strip()))
         for name in ("一句话", "简介", "关键词"):
             if card.get(name) and "信息不足" not in card[name]:
                 lines.append("{}：{}".format(name, card[name]))

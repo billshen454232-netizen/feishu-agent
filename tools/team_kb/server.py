@@ -84,12 +84,14 @@ class SearchIndex:
             one = "" if build_site.missing(one) else one
             keywords = card.get("关键词", "")
             keywords = "" if build_site.missing(keywords) else keywords
+            aliases = [str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip()]
             features.append({
                 "path": rel, "title": title, "owner": meta.get("owner", ""), "group": rel.split("/")[0],
-                "cases": int(meta.get("case_count") or 0), "summary": one,
+                "cases": int(meta.get("case_count") or 0), "summary": one, "aliases": aliases,
                 "_updated_at": _stamp_epoch(meta.get("uploaded_at", "")),
-                "_text": " ".join([title, keywords, one, " ".join(meta.get("modules") or []), meta.get("owner", "")]).lower(),
+                "_text": " ".join([title, " ".join(aliases), keywords, one, " ".join(meta.get("modules") or []), meta.get("owner", "")]).lower(),
                 "_title": title.lower(),
+                "_aliases": " ".join(aliases).lower(),
             })
             qa_features.append(dict(features[-1], card=card, modules=meta.get("modules") or [],
                                     _case_mtime_ns=info.st_mtime_ns, _case_size=info.st_size))
@@ -120,16 +122,17 @@ class SearchIndex:
         for term in terms:
             grams.extend([term] if len(term) <= 2 else [term[i:i + 2] for i in range(len(term) - 1)])
 
-        def score(text: str, title: str = "") -> float:
+        def score(text: str, title: str = "", aliases: str = "") -> float:
             if all(t in text for t in terms):
-                return 100.0 + (50 if query in text else 0) + (30 if any(t in title for t in terms) else 0)
+                title_hit = 30 if any(t in title for t in terms) else (20 if aliases and any(t in aliases for t in terms) else 0)
+                return 100.0 + (50 if query in text else 0) + title_hit
             hit = sum(1 for g in grams if g in text)
             coverage = hit / len(grams)
             return coverage * 60 if coverage >= 0.6 else 0.0
 
         features = []
         for feature in self.features:
-            value = score(feature["_text"], feature["_title"])
+            value = score(feature["_text"], feature["_title"], feature.get("_aliases", ""))
             if value:
                 features.append((value, feature))
         rows = []

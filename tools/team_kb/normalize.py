@@ -180,15 +180,67 @@ def _normalize_table(header: List[str], rows: List[str], stats: Counter) -> Tupl
     return lines, records
 
 
-def normalize(text: str, *, title_fallback: str, group: str, owner: str, extra_meta: Dict[str, str]) -> Tuple[str, Dict]:
+ALIAS_SPLIT = re.compile(r"[,，、;；]+")
+
+
+def extract_aliases(prop_lines: List[str], extra: object = None) -> List[str]:
+    """Parse ``aliases`` from source YAML frontmatter lines or extra metadata into a deduplicated list."""
+    found: List[str] = []
+    collecting = False
+    for raw in prop_lines:
+        stripped = raw.strip()
+        if not stripped:
+            collecting = False
+            continue
+        if stripped.startswith("- ") and collecting:
+            found.append(stripped[2:].strip().strip('"\''))
+            continue
+        collecting = False
+        if ":" not in stripped:
+            continue
+        key, _, val = stripped.partition(":")
+        if key.strip().lower() not in ("aliases", "alias", "别名"):
+            continue
+        val = val.strip()
+        if not val:
+            collecting = True
+            continue
+        for part in ALIAS_SPLIT.split(val.strip("[]")):
+            item = part.strip().strip('"\'')
+            if item:
+                found.append(item)
+    if isinstance(extra, str):
+        for part in ALIAS_SPLIT.split(extra.strip("[]")):
+            item = part.strip().strip('"\'')
+            if item:
+                found.append(item)
+    elif isinstance(extra, (list, tuple)):
+        for item in extra:
+            s = str(item).strip().strip('"\'')
+            if s:
+                found.append(s)
+    deduped: "OrderedDict[str, None]" = OrderedDict()
+    for item in found:
+        if item and item != "-":
+            deduped[item] = None
+        if len(deduped) >= 20:
+            break
+    return list(deduped.keys())
+
+
+def normalize(text: str, *, title_fallback: str, group: str, owner: str, extra_meta: Dict[str, object]) -> Tuple[str, Dict]:
     """Return (stored file text with frontmatter, summary) for one uploaded Markdown file."""
     lines = text.lstrip(chr(0xFEFF)).splitlines()
+    raw_properties = []
     properties = []
     if lines and lines[0].strip() == "---":  # Obsidian properties: ours replace the block, values stay readable
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
-            properties = [l.strip() for l in lines[1:end] if l.strip()]
+            raw_properties = lines[1:end]
+            properties = [l.strip() for l in raw_properties if l.strip()]
             lines = lines[end + 1:]
+    meta_rest = dict(extra_meta)
+    aliases = extract_aliases(raw_properties, meta_rest.pop("aliases", None))
     title = next((l[2:].strip() for l in lines if l.startswith("# ")), title_fallback)
     stats: Counter = Counter()
     body, cases = [], []
@@ -216,12 +268,14 @@ def normalize(text: str, *, title_fallback: str, group: str, owner: str, extra_m
     modules: "OrderedDict[str, None]" = OrderedDict()
     for r in cases:
         modules[r.get("模块") or title] = None
-    quote = lambda value: '"' + value.replace('"', "'") + '"'  # noqa: E731
+    quote = lambda value: '"' + str(value).replace('"', "'") + '"'  # noqa: E731
     front = ["---", "title: {}".format(quote(title)), "group: {}".format(group), "owner: {}".format(quote(owner)),
              "case_count: {}".format(len(cases)),
              "levels: {" + ", ".join("{}: {}".format(k, v) for k, v in sorted(levels.items())) + "}",
              "modules: [" + ", ".join(quote(m) for m in list(modules)[:40]) + "]"]
-    front += ["{}: {}".format(k, quote(v)) for k, v in extra_meta.items()]
+    if aliases:
+        front.append("aliases: [" + ", ".join(quote(a) for a in aliases) + "]")
+    front += ["{}: {}".format(k, quote(v)) for k, v in meta_rest.items()]
     front += ["---", ""]
     warnings = []
     if not cases:
@@ -231,4 +285,6 @@ def normalize(text: str, *, title_fallback: str, group: str, owner: str, extra_m
     if stats["odd_level"]:
         warnings.append("{} 行的分级列不是 P0–P3（已原样保留）".format(stats["odd_level"]))
     summary = {"title": title, "cases": len(cases), "unrated": stats["unrated"], "warnings": warnings}
+    if aliases:
+        summary["aliases"] = aliases
     return "\n".join(front + body).rstrip() + "\n", summary

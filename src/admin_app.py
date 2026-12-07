@@ -333,6 +333,17 @@ def create_admin_app(
         logger.info("team kb audit requested operator=%s", request.state.operator)
         return {"requested_at": requested_at}
 
+    @app.put("/api/team-kb/audit/notify-chats")
+    async def set_team_kb_audit_notify_chats(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        try:
+            chats = team_kb_audit.set_notify_chats(payload.get("chat_ids"))
+        except AuditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("team kb audit notify_chats updated count=%s operator=%s", len(chats), request.state.operator)
+        return {"notify_chats": chats}
+
     @app.post("/api/team-kb/audit/items/{item_id}/decision")
     async def decide_team_kb_audit_item(item_id: int, payload: dict[str, Any], request: Request) -> dict[str, Any]:
         if team_kb_audit is None:
@@ -1520,11 +1531,17 @@ const AUDIT_CAT = { gap: "缺失资料", retrieved: "已找到 · 已补卡提�
 function renderAudit(data) {
   const rep = data.report;
   const s = rep?.summary || {};
-  const banner = `<div class="row-actions qa-tools" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+  const chats = (data.notify_chats || []).join(", ");
+  const banner = `<div class="row-actions qa-tools" style="justify-content:space-between;align-items:center;margin-bottom:8px">
     <span class="hint">${rep
       ? `最近巡检：${fmt(rep.run_at)} · 模型 ${esc(rep.model || "–")} · 缺失 ${s.gap || 0} / 补卡 ${s.retrieved || 0} / 残缺 ${s.ambiguous || 0}`
       : "尚未产生巡检报告。"}${data.run_requested ? "（已排队等待内网执行…）" : ""}</span>
     <button class="btn primary" data-audit-run="1" ${data.run_requested ? "disabled" : ""}>${data.run_requested ? "已请求巡检…" : "立即执行一次巡检"}</button>
+  </div>
+  <div class="row-actions" style="align-items:center;gap:8px;margin-bottom:12px">
+    <span class="hint">日报飞书推送群 ID：</span>
+    <input id="audit-notify-chats" type="text" style="flex:1;min-width:220px" placeholder="逗号分隔 oc_...（存在缺失或补卡候选时自动推送）" value="${esc(chats)}">
+    <button class="btn" data-audit-save-chats="1">保存推送群</button>
   </div>`;
   const items = data.items || [];
   if (!items.length) { $("#content").innerHTML = banner + emptyFor(`audit:${state.filter}`); return; }
@@ -1557,6 +1574,15 @@ function renderAudit(data) {
 }
 
 async function auditAction(button) {
+  if (button.dataset.auditSaveChats) {
+    button.disabled = true;
+    const raw = $("#audit-notify-chats")?.value || "";
+    try {
+      const res = await api("PUT", "/api/team-kb/audit/notify-chats", { chat_ids: raw });
+      toast(`已保存 ${res.notify_chats.length} 个夜间巡检推送群`);
+      invalidateAll(); return load();
+    } catch (err) { toast(`保存失败：${err.message}`, true); button.disabled = false; return; }
+  }
   if (button.dataset.auditRun) {
     button.disabled = true;
     try { await api("POST", "/api/team-kb/audit/run-now"); toast("已通知内网知识库立即巡检"); invalidateAll(); return load(); }
@@ -1694,7 +1720,7 @@ $("#content").addEventListener("click", (e) => {
   if (button) qaAction(button);
   const kb = e.target.closest("button[data-kb]");
   if (kb) teamKbAction(kb);
-  const auditBtn = e.target.closest("button[data-audit], button[data-audit-run]");
+  const auditBtn = e.target.closest("button[data-audit], button[data-audit-run], button[data-audit-save-chats]");
   if (auditBtn) auditAction(auditBtn);
 });
 $("#filters").addEventListener("click", (e) => {
