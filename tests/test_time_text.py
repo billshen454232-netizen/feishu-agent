@@ -78,6 +78,18 @@ def test_planner_converts_only_timestamp_slots_and_annotates_description():
     _contracts().validate(converted)
 
 
+def test_planner_converts_formal_open_time_without_changing_season_or_scenario():
+    contracts = _contracts()
+    step = MuliuStep("/home/serverGeneralScript/modify_game_config.sh",
+                     ["2014", "--formal-open-time", "2026-11-07T10:00"], "设置正式开服时间")
+    converted = convert_time_arguments(MuliuPlan(summary="设置正式开服时间", steps=[step]), contracts)
+
+    contracts.validate(converted)
+    assert converted.steps[0].args == ["2014", "--formal-open-time", str(NOV_7_10AM)]
+    assert not contracts.is_read_only(converted)
+    assert contracts.extract_server_ids(converted) == ("2014",)
+
+
 def test_planner_keeps_numeric_timestamp_and_is_idempotent():
     plan = MuliuPlan(
         summary="s",

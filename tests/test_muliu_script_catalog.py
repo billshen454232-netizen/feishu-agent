@@ -280,6 +280,7 @@ def test_production_catalog_accepts_ordered_registered_steps():
         ("/home/serverGeneralScript/clear", ["5000"]),
         ("/home/serverGeneralScript/clear", ["5000", "by"]),
         ("/home/serverGeneralScript/modify_game_config.sh", ["5000", "3", "2003"]),
+        ("/home/serverGeneralScript/modify_game_config.sh", ["2014", "--formal-open-time", "1794016800"]),
         ("/home/serverGeneralScript/starttime", ["5000"]),
         ("/home/serverGeneralScript/starttime", ["5000", "ctime", "--backup", "yes"]),
         ("/home/serverGeneralScript/starttime", ["5000", "1790820000", "--backup", "yes"]),
