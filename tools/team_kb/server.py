@@ -49,6 +49,9 @@ DEFAULT_GROUPS = ("系统组", "赛季组", "国服", "其他")
 GROUP_NAME = re.compile(r"[0-9A-Za-z_·一-龥][0-9A-Za-z_·一-龥 -]{0,19}")
 NAME = re.compile(r"^[0-9A-Za-z_·一-龥]{1,20}$")
 FILE_NAME = re.compile(r'^[^/\\:*?"<>|]{1,80}\.md$')
+DIR_SEGMENT = re.compile(r'^[^/\\:*?"<>|.\x00-\x1f][^/\\:*?"<>|\x00-\x1f]{0,79}$')
+MAX_PATH_DEPTH = 5
+MAX_REL_PATH_CHARS = 220
 MAX_FILE_BYTES = 3 * 1024 * 1024
 MAX_FILES = 20
 MAX_BODY_BYTES = 45 * 1024 * 1024
@@ -230,11 +233,14 @@ class KnowledgeBase:
         return {"ok": True, "errors": [], "files": results}
 
     def _one_file(self, item: Dict, uploader: str, group: str, owner: str, stamp: str, inbox: Path, written: List[str]) -> Dict:
-        name = str((item or {}).get("name") or "")
-        result = {"name": name, "status": "rejected", "reasons": [], "warnings": []}
-        if not FILE_NAME.match(name) or Path(name).name != name:
-            result["reasons"].append("文件名不合法（只接受 .md，不能包含 / \\ : * ? \" < > |，80 字以内）")
+        display_name = str((item or {}).get("rel_path") or (item or {}).get("name") or "")
+        result = {"name": display_name, "status": "rejected", "reasons": [], "warnings": []}
+        subpath = _safe_upload_subpath(item)
+        if subpath is None:
+            result["reasons"].append("文件名或相对路径不合法（只接受 .md，不能包含 ..、隐藏目录或 / \\ : * ? \" < > | 以外的非法字符，最多 4 级子目录）")
             return result
+        name = subpath.as_posix()
+        result["name"] = name
         try:
             raw = base64.b64decode(str(item.get("content") or ""), validate=True)
         except ValueError:
@@ -243,7 +249,9 @@ class KnowledgeBase:
         if not raw or len(raw) > MAX_FILE_BYTES:
             result["reasons"].append("文件为空或超过 {} MB".format(MAX_FILE_BYTES // 1024 // 1024))
             return result
-        (inbox / name).write_bytes(raw)
+        inbox_file = inbox / subpath
+        inbox_file.parent.mkdir(parents=True, exist_ok=True)
+        inbox_file.write_bytes(raw)
         try:
             text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -267,9 +275,9 @@ class KnowledgeBase:
         except ValueError as exc:
             result["reasons"].append(str(exc))
             return result
-        rel = Path(group, owner, name) if group in ("系统组", "赛季组") or owner != uploader else Path(group, name)
+        rel = Path(group, owner, subpath) if group in ("系统组", "赛季组") or owner != uploader else Path(group, subpath)
         stored, summary = normalize.normalize(
-            text, title_fallback=Path(name).stem, group=group, owner=owner,
+            text, title_fallback=subpath.stem, group=group, owner=owner,
             extra_meta={"uploaded_by": uploader, "uploaded_at": stamp},
         )
         target = self.root / "cases" / rel
@@ -425,6 +433,23 @@ class KnowledgeBase:
                             "--author", author, "-m", message, *commit_paths], cwd=self.root, check=True, capture_output=True)
         except (OSError, subprocess.CalledProcessError) as exc:
             logger.error("git commit failed: %s", getattr(exc, "stderr", exc))
+
+
+def _safe_upload_subpath(item: Dict) -> Optional[Path]:
+    raw = str((item or {}).get("rel_path") or (item or {}).get("name") or "").strip()
+    if not raw or len(raw) > MAX_REL_PATH_CHARS or raw.startswith(("/", "\\")) or raw.endswith(("/", "\\")):
+        return None
+    normalized = raw.replace("\\", "/")
+    parts = normalized.split("/")
+    if not 1 <= len(parts) <= MAX_PATH_DEPTH:
+        return None
+    if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        return None
+    if any(not DIR_SEGMENT.fullmatch(part) for part in parts[:-1]):
+        return None
+    if not FILE_NAME.fullmatch(parts[-1]):
+        return None
+    return Path(*parts)
 
 
 def _stamp_epoch(stamp: str) -> int:

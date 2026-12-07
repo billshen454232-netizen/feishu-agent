@@ -125,30 +125,37 @@ def build(root: Path) -> dict:
         target.parent.mkdir(parents=True, exist_ok=True)
         write(target, page_for(rel, meta, card, body, stems))
 
-    tree: dict = defaultdict(lambda: defaultdict(list))
+    tree: dict = {}
+    group_entries: dict = defaultdict(list)
     for rel, meta, card, _ in entries:
         group = rel.parts[0]
-        owner = rel.parts[1] if len(rel.parts) > 2 else ""
-        tree[group][owner].append((rel, meta, card))
+        group_entries[group].append((rel, meta, card))
+        node = tree.setdefault(group, {})
+        for folder in rel.parts[1:-1]:
+            node = node.setdefault(folder, {})
+        node.setdefault("_files", []).append((rel, meta, card))
     groups = sorted(tree, key=lambda g: (GROUP_ORDER.index(g) if g in GROUP_ORDER else 99, g))
 
     sidebar = ["- [首页](README.md)"]
+
+    def render_node(node: dict, indent: str) -> None:
+        for rel, meta, _ in sorted(node.get("_files", ()), key=lambda e: e[0].stem):
+            sidebar.append(f"{indent}- [{meta.get('title') or rel.stem}]({rel.as_posix()})")
+        for folder in sorted(k for k in node if k != "_files"):
+            sidebar.append(f"{indent}- {folder}")
+            render_node(node[folder], indent + "  ")
+
     for group in groups:
         sidebar.append(f"- {group}")
-        for owner in sorted(tree[group]):
-            indent = "  "
-            if owner:
-                sidebar.append(f"  - {owner}")
-                indent = "    "
-            for rel, meta, _ in sorted(tree[group][owner], key=lambda e: e[0].stem):
-                sidebar.append(f"{indent}- [{meta.get('title') or rel.stem}]({rel.as_posix()})")
+        render_node(tree[group], "  ")
     write(site / "_sidebar.md", "\n".join(sidebar) + "\n")
 
     total_cases = sum(int(m.get("case_count") or 0) for _, m, _, _ in entries)
     per_owner = Counter()
     for rel, meta, _, _ in entries:
-        if len(rel.parts) > 2:
-            per_owner[rel.parts[1]] += int(meta.get("case_count") or 0)
+        owner_name = str(meta.get("owner") or "") or (rel.parts[1] if len(rel.parts) > 2 else "")
+        if owner_name:
+            per_owner[owner_name] += int(meta.get("case_count") or 0)
     home = [
         "# 组内项目知识库",
         "",
@@ -163,7 +170,7 @@ def build(root: Path) -> dict:
     ] + [f"| {o} | {n} |" for o, n in per_owner.most_common()] + ["", "## 功能一览", ""]
     for group in groups:
         home += [f"### {group}", "", "| 功能 | 测试 | 用例数 | 一句话 |", "| --- | --- | --- | --- |"]
-        rows = [e for owner in tree[group].values() for e in owner]
+        rows = group_entries[group]
         for rel, meta, card in sorted(rows, key=lambda e: e[0].stem):
             one = card.get("一句话", "")
             home.append(f"| [{meta.get('title') or rel.stem}]({rel.as_posix()}) | {meta.get('owner') or '—'} | "

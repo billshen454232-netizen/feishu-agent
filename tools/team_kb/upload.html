@@ -11,7 +11,14 @@
     input[type=text], select { width: 260px; padding: 6px 8px; border: 1px solid #ccc; border-radius: 4px; font-size: 14px; }
     .hint { color: #7f8c8d; font-size: 12px; font-weight: normal; }
     button { margin-top: 18px; padding: 8px 22px; background: #42b983; color: #fff; border: 0; border-radius: 4px; font-size: 14px; cursor: pointer; }
+    button.secondary { margin-top: 0; padding: 6px 14px; background: #fff; color: #34495e; border: 1px solid #ccc; }
+    button.secondary:hover { border-color: #42b983; color: #42b983; }
     button:disabled { background: #9ccfb6; cursor: wait; }
+    .pickers { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 6px; }
+    .dropzone { border: 1.5px dashed #cfd8dc; border-radius: 6px; padding: 14px; margin-top: 8px; background: #fafbfc; transition: border-color .15s, background .15s; }
+    .dropzone.dragover { border-color: #42b983; background: #f0faf5; }
+    .inline-check { display: inline-flex; align-items: center; gap: 6px; margin: 10px 0 0; font-weight: normal; font-size: 13px; cursor: pointer; }
+    .preview { margin-top: 8px; font-size: 12px; color: #556; max-height: 120px; overflow-y: auto; line-height: 1.6; }
     table { border-collapse: collapse; width: 100%; margin-top: 18px; font-size: 13px; }
     th, td { border: 1px solid #e1e4e8; padding: 6px 8px; text-align: left; vertical-align: top; }
     .added, .updated { color: #2e8b57; } .unchanged { color: #7f8c8d; } .rejected { color: #c0392b; } .held { color: #d68910; }
@@ -22,8 +29,9 @@
   <p><a href="./">← 返回知识库</a></p>
   <h1>上传 / 更新资料</h1>
   <div class="rules">
-    只接受 <b>.md</b>（Obsidian 整理的文档即可），一次最多 20 个、每个 3 MB 以内。<br>
-    同一组别、同一测试、同名文件 = 更新旧版本（历史版本保留，可回滚）；不同测试写同一功能会并存。<br>
+    只接受 <b>.md</b>（Obsidian 整理的文档即可），每个 3 MB 以内；支持多选文件、直接选择文件夹或拖拽导入，超过 20 个文件会自动分批提交。<br>
+    上传文件夹时保留相对子目录（最多 4 级），并自动跳过 <code>.obsidian</code>、<code>.git</code> 等隐藏目录与非 <code>.md</code> 文件。<br>
+    同一组别、同一测试、相同路径文件 = 更新旧版本（历史版本保留，可回滚）；不同测试写同一功能会并存。<br>
     命中 IP、密码、token、手机号、数据库地址等规则的文件不会直接入库，会交给管理员审核，通过后自动入库。<br>
     用例表格会自动统一表头；Excel 合并单元格会向下填充，空分级记为「未分级」。
   </div>
@@ -34,15 +42,30 @@
     <select id="group" required disabled><option value="">正在加载组别…</option></select>
     <label>测试（作者） <span class="hint">（默认同上传人；替别人上传时填原作者）</span></label>
     <input type="text" id="owner" maxlength="20">
-    <label>文件</label>
-    <input type="file" id="files" accept=".md" multiple required>
+    <label>文件或文件夹</label>
+    <div id="dropzone" class="dropzone">
+      <div class="pickers">
+        <button type="button" class="secondary" id="pick-files">选择 .md 文件（可多选）</button>
+        <button type="button" class="secondary" id="pick-folder">选择文件夹（含子目录）</button>
+        <span class="hint">或直接把文件 / 文件夹拖到这里</span>
+      </div>
+      <input type="file" id="files" accept=".md" multiple hidden>
+      <input type="file" id="folder" webkitdirectory multiple hidden>
+      <label class="inline-check"><input type="checkbox" id="strip-root" checked> 上传文件夹时去掉最外层文件夹名（如选中 SDK 文件夹后直接归入所选组别）</label>
+      <div id="selection-summary" class="preview"></div>
+    </div>
     <br><button type="submit" id="go" disabled>上传</button>
   </form>
   <div id="out"></div>
   <script>
     var $ = function (id) { return document.getElementById(id); };
+    var MAX_BATCH_FILES = 15;
+    var MAX_BATCH_BYTES = 15 * 1024 * 1024;
     $('uploader').value = localStorage.getItem('kb-uploader') || '';
     var groupSelect = $('group');
+    var selectedQueue = []; // [{ file, rawRel, fromFolder }]
+    var skippedCount = 0;
+
     fetch('api/groups', {cache: 'no-store'}).then(function (response) {
       if (!response.ok) throw new Error('groups unavailable');
       return response.json();
@@ -54,19 +77,163 @@
     }).catch(function () {
       groupSelect.options[0] = new Option('组别加载失败，请刷新重试', '');
     });
+
     function esc(s) { return String(s || '').replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
-    function read(file) {
+
+    function isHiddenOrInvalid(relPath) {
+      var parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+      if (!parts.length) return true;
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].charAt(0) === '.') return true;
+      }
+      return !/\.md$/i.test(parts[parts.length - 1]);
+    }
+
+    function resolvedRelPath(entry) {
+      var p = entry.rawRel.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (entry.fromFolder && $('strip-root').checked) {
+        var idx = p.indexOf('/');
+        if (idx >= 0) p = p.slice(idx + 1);
+      }
+      return p;
+    }
+
+    function renderSelection() {
+      var box = $('selection-summary');
+      if (!selectedQueue.length && !skippedCount) { box.innerHTML = ''; return; }
+      var msg = '已选 <b>' + selectedQueue.length + '</b> 个 <code>.md</code> 文件';
+      if (skippedCount) msg += '（已忽略 ' + skippedCount + ' 个隐藏或非 .md 文件）';
+      var list = selectedQueue.slice(0, 30).map(function (it) {
+        return esc(resolvedRelPath(it));
+      }).join('<br>');
+      if (selectedQueue.length > 30) list += '<br>…另有 ' + (selectedQueue.length - 30) + ' 个文件';
+      box.innerHTML = msg + (list ? '<div style="margin-top:4px">' + list + '</div>' : '');
+    }
+
+    function setSelected(items, skipped) {
+      selectedQueue = items;
+      skippedCount = skipped;
+      renderSelection();
+    }
+
+    $('pick-files').addEventListener('click', function () { $('files').click(); });
+    $('pick-folder').addEventListener('click', function () { $('folder').click(); });
+    $('strip-root').addEventListener('change', renderSelection);
+
+    $('files').addEventListener('change', function () {
+      var kept = [], skipped = 0;
+      Array.prototype.forEach.call($('files').files, function (f) {
+        if (isHiddenOrInvalid(f.name)) { skipped++; return; }
+        kept.push({ file: f, rawRel: f.name, fromFolder: false });
+      });
+      setSelected(kept, skipped);
+    });
+
+    $('folder').addEventListener('change', function () {
+      var kept = [], skipped = 0;
+      Array.prototype.forEach.call($('folder').files, function (f) {
+        var rawRel = f.webkitRelativePath || f.name;
+        if (isHiddenOrInvalid(rawRel)) { skipped++; return; }
+        kept.push({ file: f, rawRel: rawRel, fromFolder: true });
+      });
+      setSelected(kept, skipped);
+    });
+
+    function readEntryFiles(entry, prefix) {
+      return new Promise(function (resolve) {
+        if (entry.isFile) {
+          entry.file(function (file) {
+            resolve([{ file: file, rawRel: prefix ? prefix + '/' + file.name : file.name, fromFolder: prefix.indexOf('/') >= 0 || !!prefix }]);
+          }, function () { resolve([]); });
+        } else if (entry.isDirectory) {
+          if (entry.name.charAt(0) === '.') { resolve([]); return; }
+          var reader = entry.createReader();
+          var all = [];
+          function readBatch() {
+            reader.readEntries(function (entries) {
+              if (!entries.length) {
+                Promise.all(all.map(function (child) {
+                  return readEntryFiles(child, prefix ? prefix + '/' + entry.name : entry.name);
+                })).then(function (groups) {
+                  resolve([].concat.apply([], groups));
+                });
+              } else {
+                all = all.concat(Array.prototype.slice.call(entries));
+                readBatch();
+              }
+            }, function () { resolve([]); });
+          }
+          readBatch();
+        } else {
+          resolve([]);
+        }
+      });
+    }
+
+    var dz = $('dropzone');
+    ['dragenter', 'dragover'].forEach(function (ev) {
+      dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('dragover'); });
+    });
+    ['dragleave', 'drop'].forEach(function (ev) {
+      dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('dragover'); });
+    });
+    dz.addEventListener('drop', function (e) {
+      var items = e.dataTransfer && e.dataTransfer.items;
+      if (items && items.length && items[0].webkitGetAsEntry) {
+        var hasDir = false;
+        var tasks = Array.prototype.map.call(items, function (item) {
+          var entry = item.webkitGetAsEntry();
+          if (!entry) return Promise.resolve([]);
+          if (entry.isDirectory) hasDir = true;
+          return readEntryFiles(entry, '');
+        });
+        Promise.all(tasks).then(function (lists) {
+          var flat = [].concat.apply([], lists);
+          var kept = [], skipped = 0;
+          flat.forEach(function (it) {
+            if (isHiddenOrInvalid(it.rawRel)) { skipped++; return; }
+            it.fromFolder = hasDir || it.rawRel.indexOf('/') >= 0;
+            kept.push(it);
+          });
+          setSelected(kept, skipped);
+        });
+      } else if (e.dataTransfer && e.dataTransfer.files) {
+        var kept = [], skipped = 0;
+        Array.prototype.forEach.call(e.dataTransfer.files, function (f) {
+          if (isHiddenOrInvalid(f.name)) { skipped++; return; }
+          kept.push({ file: f, rawRel: f.name, fromFolder: false });
+        });
+        setSelected(kept, skipped);
+      }
+    });
+
+    function read(entry) {
       return new Promise(function (resolve, reject) {
         var r = new FileReader();
+        var relPath = resolvedRelPath(entry);
         r.onload = function () {
           var bytes = new Uint8Array(r.result), bin = '';
           for (var i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-          resolve({name: file.name, content: btoa(bin)});
+          resolve({name: relPath.split('/').pop(), rel_path: relPath, content: btoa(bin)});
         };
         r.onerror = reject;
-        r.readAsArrayBuffer(file);   // raw bytes: the server detects UTF-8 / GBK
+        r.readAsArrayBuffer(entry.file);   // raw bytes: the server detects UTF-8 / GBK
       });
     }
+
+    function makeBatches(entries) {
+      var batches = [], cur = [], curBytes = 0;
+      entries.forEach(function (entry) {
+        var sz = entry.file.size || 0;
+        if (cur.length && (cur.length >= MAX_BATCH_FILES || curBytes + sz > MAX_BATCH_BYTES)) {
+          batches.push(cur); cur = []; curBytes = 0;
+        }
+        cur.push(entry); curBytes += sz;
+      });
+      if (cur.length) batches.push(cur);
+      return batches;
+    }
+
     var LABEL = {added: '新增', updated: '已更新', unchanged: '无变化', rejected: '已拒绝', held: '待审核', queued: '正在导入'};
     function showImportProgress(id, element) {
       fetch('api/imports/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (response) {
@@ -86,19 +253,39 @@
         element.textContent = '暂时无法获取导入进度';
       });
     }
+
     $('f').addEventListener('submit', function (e) {
       e.preventDefault();
+      if (!selectedQueue.length) {
+        $('out').innerHTML = '<p class="rejected">请先选择至少一个 .md 文件或包含 .md 的文件夹。</p>';
+        return;
+      }
       var uploader = $('uploader').value.trim();
+      var group = $('group').value;
+      var owner = $('owner').value.trim();
       localStorage.setItem('kb-uploader', uploader);
-      $('go').disabled = true; $('go').textContent = '处理中…'; $('out').innerHTML = '';
-      Promise.all(Array.prototype.map.call($('files').files, read)).then(function (files) {
-        return fetch('api/upload', {method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({uploader: uploader, group: $('group').value, owner: $('owner').value.trim(), files: files})});
-      }).then(function (r) { return r.json(); }).then(function (d) {
-        if (!d.ok) { $('out').innerHTML = '<p class="rejected">' + d.errors.map(esc).join('<br>') + '</p>'; return; }
+      $('go').disabled = true; $('out').innerHTML = '';
+
+      var batches = makeBatches(selectedQueue);
+      var allResults = [];
+      var chain = Promise.resolve();
+      batches.forEach(function (batch, idx) {
+        chain = chain.then(function () {
+          $('go').textContent = batches.length > 1 ? ('处理中（第 ' + (idx + 1) + ' / ' + batches.length + ' 批）…') : '处理中…';
+          return Promise.all(batch.map(read)).then(function (files) {
+            return fetch('api/upload', {method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({uploader: uploader, group: group, owner: owner, files: files})});
+          }).then(function (r) { return r.json(); }).then(function (d) {
+            if (!d.ok) throw new Error((d.errors || ['请求失败']).join('；'));
+            allResults = allResults.concat(d.files || []);
+          });
+        });
+      });
+
+      chain.then(function () {
         var html = '<table><tr><th>文件</th><th>结果</th><th>用例数</th><th>说明</th></tr>';
         var imports = [];
-        d.files.forEach(function (f) {
+        allResults.forEach(function (f) {
           var progress = '';
           if (f.import_id) {
             progress = '<span id="import-progress-' + imports.length + '">等待生成卡片…</span>';
@@ -111,8 +298,8 @@
         });
         $('out').innerHTML = html + '</table>';
         imports.forEach(function (id, i) { showImportProgress(id, $('import-progress-' + i)); });
-      }).catch(function () {
-        $('out').innerHTML = '<p class="rejected">上传失败：服务暂不可用，请稍后重试或联系管理员。</p>';
+      }).catch(function (err) {
+        $('out').innerHTML = '<p class="rejected">上传失败：' + esc(err && err.message ? err.message : '服务暂不可用，请稍后重试或联系管理员。') + '</p>';
       }).then(function () { $('go').disabled = false; $('go').textContent = '上传'; });
     });
   </script>

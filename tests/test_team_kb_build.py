@@ -71,3 +71,24 @@ def test_rebuild_keeps_assets_and_entry_but_drops_stale_pages(tmp_path):
     assert (kb / "site/index.html").read_text(encoding="utf-8") == "keep"
     assert (kb / "site/_assets").is_dir()
     assert not (kb / "site/stale.md").exists()
+
+
+def test_build_renders_nested_subdirectories_and_credits_real_owner(tmp_path):
+    kb = tmp_path
+    (kb / "cases/SDK组/push/ios").mkdir(parents=True)
+    for rel, title, count in (
+        ("SDK组/三谋支付测试.md", "三谋支付测试", 1),
+        ("SDK组/push/app push.md", "App Push 测试", 3),
+        ("SDK组/push/ios/apns.md", "APNs 推送", 2),
+    ):
+        (kb / "cases" / rel).write_text(
+            f"---\ntitle: \"{title}\"\ngroup: SDK组\nowner: \"shentao\"\ncase_count: {count}\n---\n# {title}\n正文\n",
+            encoding="utf-8",
+        )
+    res = build_site.build(kb)
+    assert res == {"pages": 3, "cards": 0, "cases": 6}
+    sidebar = (kb / "site/_sidebar.md").read_text(encoding="utf-8")
+    assert "- SDK组\n  - [三谋支付测试](SDK组/三谋支付测试.md)\n  - push\n    - [App Push 测试](SDK组/push/app push.md)\n    - ios\n      - [APNs 推送](SDK组/push/ios/apns.md)" in sidebar
+    readme = (kb / "site/README.md").read_text(encoding="utf-8")
+    assert "| shentao | 6 |" in readme
+    assert "| push |" not in readme
