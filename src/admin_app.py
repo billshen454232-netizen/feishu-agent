@@ -148,6 +148,7 @@ def create_admin_app(
             result["team_kb_pending"] = team_kb_reviews.count_pending()
         if team_kb_audit is not None:
             result["team_kb_audit_open"] = team_kb_audit.count_open()
+            result["team_kb_audit_notify_chats"] = team_kb_audit.get_notify_chats()
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
@@ -1028,6 +1029,16 @@ _INDEX_HTML = r"""<!doctype html>
           </form>
         </details>
       </div>
+      <div id="audit-notify-control" hidden style="margin-top:8px">
+        <details>
+          <summary>夜间巡检推送群</summary>
+          <p class="mode-hint">每行一个飞书群 ID。每晚 20:00 巡检发现知识库缺失或自动补卡时，向以下群发送日报卡片。</p>
+          <form id="audit-notify-form">
+            <p><label>日报推送群<br><textarea name="chat_ids" rows="2" cols="43" spellcheck="false"></textarea></label></p>
+            <button type="submit" class="btn">保存推送群</button>
+          </form>
+        </details>
+      </div>
     </div>
     <fieldset class="mode" id="mode" disabled>
       <legend>查询类操作成功后</legend>
@@ -1213,6 +1224,10 @@ function loadSummary() {
     if (summaryRequest === request && !routingSaving) {
       setRoutingMode(summary.message_routing_mode);
       if (!routingGroupsLoaded && summary.message_routing_groups) setRoutingGroups(summary.message_routing_groups);
+    }
+    if (summaryRequest === request && !auditNotifySaving && Array.isArray(summary.team_kb_audit_notify_chats)) {
+      $("#audit-notify-control").hidden = false;
+      if (!auditNotifyLoaded) setAuditNotifyChats(summary.team_kb_audit_notify_chats);
     }
   }).catch(() => { if (summaryRequest === request) summaryRequest = null; });
 }
@@ -1579,6 +1594,7 @@ async function auditAction(button) {
     const raw = $("#audit-notify-chats")?.value || "";
     try {
       const res = await api("PUT", "/api/team-kb/audit/notify-chats", { chat_ids: raw });
+      setAuditNotifyChats(res.notify_chats);
       toast(`已保存 ${res.notify_chats.length} 个夜间巡检推送群`);
       invalidateAll(); return load();
     } catch (err) { toast(`保存失败：${err.message}`, true); button.disabled = false; return; }
@@ -1729,6 +1745,15 @@ $("#filters").addEventListener("click", (e) => {
   state.filter = chip.dataset.filter; state.page = 1; load();
 });
 
+let auditNotifyLoaded = false;
+let auditNotifySaving = false;
+function setAuditNotifyChats(chats) {
+  const list = Array.isArray(chats) ? chats : [];
+  $("#audit-notify-form").elements.chat_ids.value = list.join("\n");
+  const auditInput = $("#audit-notify-chats");
+  if (auditInput) auditInput.value = list.join(", ");
+  auditNotifyLoaded = true;
+}
 let routingMode = null;
 let routingSaving = false;
 let routingGroupsLoaded = false;
@@ -2024,6 +2049,28 @@ $("#routing-groups").onsubmit = async (event) => {
     routingSaving = false;
     button.disabled = false;
     setRoutingMode(routingMode);
+    summaryRequest = null;
+    loadSummary();
+  }
+};
+$("#audit-notify-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (auditNotifySaving) return;
+  const form = event.currentTarget;
+  const button = form.querySelector("button[type=submit]");
+  const chatIds = form.elements.chat_ids.value.split(/\s+/).filter(Boolean);
+  auditNotifySaving = true;
+  button.disabled = true;
+  try {
+    const res = await api("PUT", "/api/team-kb/audit/notify-chats", { chat_ids: chatIds });
+    setAuditNotifyChats(res.notify_chats);
+    toast(`已保存 ${res.notify_chats.length} 个夜间巡检推送群。`);
+    invalidateAll();
+  } catch (err) {
+    toast(`保存失败：${err.message}`, true);
+  } finally {
+    auditNotifySaving = false;
+    button.disabled = false;
     summaryRequest = null;
     loadSummary();
   }

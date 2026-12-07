@@ -140,12 +140,14 @@ def test_nightly_report_pushes_feishu_card_and_admin_configures_notify_chats(mon
     # Admin configures notify chats cleanly.
     rep_store = ExecutionReportStore(db_path)
     rep_store.initialize()
+    qa_store = QaStore(db_path)
+    qa_store.initialize()
     audit_store = TeamKbAuditStore(db_path)
     audit_store.initialize()
     admin = TestClient(
         create_admin_app(
             rep_store,
-            qa_service=QaService(answer_client=object(), store=QaStore(db_path)),
+            qa_service=QaService(answer_client=object(), store=qa_store),
             team_kb_audit=audit_store,
         ),
         base_url="http://127.0.0.1:8901",
@@ -156,6 +158,9 @@ def test_nightly_report_pushes_feishu_card_and_admin_configures_notify_chats(mon
     saved_chats = admin.put("/api/team-kb/audit/notify-chats", headers=adm_hdr, json={"chat_ids": "oc_admin_1, oc_admin_1\noc_admin_2"})
     assert saved_chats.status_code == 200 and saved_chats.json()["notify_chats"] == ["oc_admin_1", "oc_admin_2"]
     assert admin.get("/api/team-kb/audit/latest").json()["notify_chats"] == ["oc_admin_1", "oc_admin_2"]
+    assert admin.get("/api/summary").json()["team_kb_audit_notify_chats"] == ["oc_admin_1", "oc_admin_2"]
+    page_html = admin.get("/").text
+    assert 'id="audit-notify-form"' in page_html and "夜间巡检推送群" in page_html
 
     with TestClient(create_app(config_path)) as client:
         # Ambiguous-only report should NOT spam Feishu.
