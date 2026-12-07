@@ -1,6 +1,7 @@
 """Focused tests for the Phase 2 Team KB retrieval interface."""
 import io
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -306,7 +307,28 @@ def test_semantic_indexes_feature_card_summary_even_when_case_table_is_huge(kb, 
 
     wiki = kb.WikiTools(tmp_path, index(kb, feature), Embedder())
     stats = wiki.preindex_vectors(batch_size=4)
-    assert stats["indexed"] == stats["total"] == 1 + kb.CHUNKS_PER_DOC
+    expected_chunks = math.ceil(len(long_body) / kb.CHUNK_SIZE)
+    assert stats["indexed"] == stats["total"] == 1 + expected_chunks
     got = wiki.call("semantic_search_wiki", {"query": "黄忠 定军扬威"})
     assert got["ok"] and got["sources"][0]["path"] == "战斗组/大表.md"
     assert "[功能卡摘要]" in got["results"][0]["snippet"] and "secretValue" not in got["results"][0]["snippet"]
+
+
+def test_semantic_indexes_deep_tail_beyond_7200_chars(kb, tmp_path):
+    tail_rule = "跨服远征胜利后额外获得霸业玉玺奖励。"
+    long_doc = "# 超长机制\n" + ("通用占位描述。\n" * 3000) + "\n## 尾部细则\n" + tail_rule + "\n"
+    assert len(long_doc) > 20000
+    publish(tmp_path, "战斗组/超长机制.md", long_doc)
+
+    class TailEmbedder:
+        identity = "tail-chunk-test"
+
+        def embed(self, texts):
+            return [[1.0, 0.0] if "霸业玉玺" in t else [0.0, 1.0] for t in texts]
+
+    wiki = kb.WikiTools(tmp_path, index(kb, dict(title="超长机制", path="战斗组/超长机制.md", group="战斗组", owner="甲")), TailEmbedder())
+    stats = wiki.preindex_vectors(batch_size=8)
+    assert stats["indexed"] == stats["total"] == math.ceil(len(long_doc) / kb.CHUNK_SIZE)
+    got = wiki.call("semantic_search_wiki", {"query": "霸业玉玺"})
+    assert got["ok"] and got["partial"] is False
+    assert "霸业玉玺" in got["results"][0]["snippet"]

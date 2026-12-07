@@ -38,9 +38,9 @@ MAX_SNIPPET = 420
 MAX_RECENT_DOCS = 64
 MAX_RECENT_BYTES = 4 * 1024 * 1024
 RG_TIMEOUT = 5
-MAX_SEMANTIC_DOCS = 512
+MAX_SEMANTIC_DOCS = 2000
 CHUNK_SIZE = 1200
-CHUNKS_PER_DOC = 6
+CHUNKS_PER_DOC = 400
 NEW_CHUNKS_PER_QUERY = 12
 MAX_DIMENSIONS = 4096
 MAX_EMBED_RESPONSE = 4 * 1024 * 1024
@@ -705,7 +705,8 @@ class WikiTools:
                 content = source["title"] + "\n" + card_fragment
                 chunks[(doc.doc_id, -1)] = (doc, 1, card_fragment, content, _digest(content))
             line = 1
-            for number in range(CHUNKS_PER_DOC):
+            doc_chunks = min(CHUNKS_PER_DOC, max(1, (len(text) + CHUNK_SIZE - 1) // CHUNK_SIZE))
+            for number in range(doc_chunks):
                 fragment = text[number * CHUNK_SIZE:(number + 1) * CHUNK_SIZE]
                 if fragment.strip():
                     content = source["title"] + "\n" + fragment

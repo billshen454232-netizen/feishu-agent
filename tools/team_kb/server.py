@@ -333,7 +333,7 @@ class KnowledgeBase:
         target.parent.mkdir(parents=True, exist_ok=True)
         build_site.write(target, stored)
         warnings = list(summary.get("warnings") or [])
-        if self.cards is not None and cards.card_input(stored) is not None:
+        if self.cards is not None and cards.any_card_input(stored) is not None:
             self.cards.enqueue(rel.as_posix())
             warnings.append("摘要卡片由 AI 在后台生成，约 1 分钟后刷新页面可见")
         elif (self.root / "cards" / rel).is_file():
@@ -999,10 +999,15 @@ class CardWorker(threading.Thread):
         if not case_path.is_file():
             return "skipped: case file gone"
         stored = case_path.read_text(encoding="utf-8")
+        is_prose = False
         source = cards.card_input(stored)
         if source is None:
-            return "skipped: no case table"
-        card, model = self.ai.generate(*source)  # slow; outside the lock
+            source = cards.prose_card_input(stored)
+            is_prose = True
+        if source is None:
+            return "skipped: empty or index document"
+        gen = getattr(self.ai, "generate_prose", None) if is_prose else None
+        card, model = (gen or self.ai.generate)(*source)  # slow; outside the lock
         with self.kb.lock:
             if not case_path.is_file() or case_path.read_text(encoding="utf-8") != stored:
                 return "skipped: case changed meanwhile (the newer upload queued its own card)"

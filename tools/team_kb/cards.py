@@ -60,6 +60,29 @@ PROMPT = """你是游戏测试组的资料整理员。我会给你一个「功�
 - <3 条测试人员可能会问机器人、且能用这份用例回答的问题，例如「XX 开启条件是什么」「XX 有哪些 P0 用例」>
 """
 
+PROSE_PROMPT = """你是游戏测试组的资料整理员。我会给你一份「需求 / SOP / 机制说明文档摘要」，包含文档标题、组别、作者、章节目录和正文摘录（不含用例表格）。
+请输出一张「功能卡片」，供组内知识库检索使用。
+
+严格规则：
+1. 只根据给定内容写，不要补充你自己知道的游戏知识，不要编造数值、配置、ID、时间或人员。
+2. 信息不足的字段写「（信息不足）」，不要猜。
+3. 使用简体中文；术语和英文缩写保持原文写法（如「SDK」「App Push」「HTTP」）。
+4. 只输出卡片本身，不要任何解释、前言或总结，不要用代码块包裹。
+5. 摘要里的 *** 是打码，不要还原或猜测被打码的内容。
+6. 测试关注点写该文档中明确涉及的操作步骤、校验重点、限制条件或边界情况。
+
+卡片格式（字段名和顺序不能改）：
+
+功能名：<与输入一致>
+一句话：<这份文档/功能讲什么，30 字以内>
+简介：<2–3 句：功能背景、核心规则/流程以及文档主要覆盖哪些方面>
+测试关注点：
+- <3–6 条，每条一句，严格依据正文内容总结>
+关键词：<8–15 个，用顿号分隔；包含文档标题、核心模块词、常见口语同义词或英文缩写>
+典型问题：
+- <3 条组员可能会问机器人、且能用这份文档回答的问题>
+"""
+
 
 class CardError(RuntimeError):
     pass
@@ -108,6 +131,42 @@ def card_input(stored: str) -> Optional[Tuple[str, str]]:
         if len(seen) >= MAX_SAMPLES:
             break
     return title, normalize.mask_text("\n".join(lines))
+
+
+def prose_card_input(stored: str) -> Optional[Tuple[str, str]]:
+    """``(title, masked summary)`` for a prose/SOP/requirement doc without a case table, or None."""
+    meta, body = build_site.parse_frontmatter(stored)
+    title = str(meta.get("title") or "").strip()
+    if not title or SKIP.search(title) or card_input(stored) is not None:
+        return None
+    stripped = re.sub(r"\A\s*# [^\n]*\n", "", body).strip()
+    if len(re.sub(r"\s+", "", stripped)) < 20:
+        return None
+    headings: List[str] = []
+    for line in stripped.splitlines():
+        s = line.strip()
+        if s.startswith(("## ", "### ")):
+            headings.append(s.lstrip("# ").strip()[:60])
+        if len(headings) >= 25:
+            break
+    if len(stripped) <= 2400:
+        excerpt = stripped
+    else:
+        excerpt = stripped[:1600].rstrip() + "\n…（中略）…\n" + stripped[-700:].lstrip()
+    lines = [
+        "# 文档：" + title,
+        "- 组别：{}；作者：{}".format(meta.get("group", ""), meta.get("owner") or "—"),
+        "",
+    ]
+    if headings:
+        lines += ["## 章节结构", *[f"- {h}" for h in headings], ""]
+    lines += ["## 正文摘录", excerpt]
+    return title, normalize.mask_text("\n".join(lines))
+
+
+def any_card_input(stored: str) -> Optional[Tuple[str, str]]:
+    """Card summary input for either a case-table doc or a non-table prose/SOP doc."""
+    return card_input(stored) or prose_card_input(stored)
 
 
 def clean_card(content: str, title: str) -> Optional[str]:
@@ -243,12 +302,12 @@ class CardAI:
             problems.append("{}: 空回复".format(model["model"]))
         raise CardError("；".join(problems))
 
-    def generate(self, title: str, summary: str) -> Tuple[str, str]:
+    def _generate_with_system(self, title: str, summary: str, system: str) -> Tuple[str, str]:
         """``(card text, model name)``; raises CardError when every model fails."""
         problems = []
         for model in self.models:
             try:
-                card = clean_card(self._chat(model, summary), title)
+                card = clean_card(self._chat(model, summary, system=system), title)
             except CardError as exc:
                 problems.append("{}: {}".format(model["model"], exc))
                 continue
@@ -256,6 +315,14 @@ class CardAI:
                 return card, model["model"]
             problems.append("{}: 输出格式不符".format(model["model"]))
         raise CardError("；".join(problems))
+
+    def generate(self, title: str, summary: str) -> Tuple[str, str]:
+        """``(card text, model name)`` for a case-table feature; raises CardError when every model fails."""
+        return self._generate_with_system(title, summary, PROMPT)
+
+    def generate_prose(self, title: str, summary: str) -> Tuple[str, str]:
+        """``(card text, model name)`` for a non-table SOP/requirement doc; raises CardError when every model fails."""
+        return self._generate_with_system(title, summary, PROSE_PROMPT)
 
     def _chat(self, model: Dict, user: str, system: str = PROMPT, max_tokens: int = 1500) -> str:
         payload = {"model": model["model"], "temperature": 0.2, "max_tokens": max_tokens,
@@ -306,12 +373,17 @@ def main() -> None:
     rels = rels[:args.limit] if args.limit else rels
     written = []
     for rel in rels:
-        source = card_input((root / "cases" / rel).read_text(encoding="utf-8"))
+        stored = (root / "cases" / rel).read_text(encoding="utf-8")
+        is_prose = False
+        source = card_input(stored)
         if source is None:
-            print("SKIP (no case table / index page):", rel)
+            source = prose_card_input(stored)
+            is_prose = True
+        if source is None:
+            print("SKIP (empty or index page):", rel)
             continue
         try:
-            card, model = ai.generate(*source)
+            card, model = ai.generate_prose(*source) if is_prose else ai.generate(*source)
         except CardError as exc:
             print("FAIL", rel, exc)
             continue
