@@ -184,6 +184,23 @@
       "risk": "write"
     },
     {
+      "name": "set-formal-open-time",
+      "path": "/home/serverGeneralScript/modify_game_config.sh",
+      "args": [
+        "{server_id}",
+        "--formal-open-time",
+        "{timestamp}"
+      ],
+      "variables": {
+        "server_id": "[0-9]{3,8}",
+        "timestamp": "[0-9]{9,12}"
+      },
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
       "name": "enable-gm-panel",
       "path": "/home/serverGeneralScript/control_is_pub.sh",
       "args": [

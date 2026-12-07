@@ -406,6 +406,12 @@ class MuliuPlanner:
 
 当用户请求精确匹配已登记模式时，必须使用该模式模板。例如“查询 / 查看 / 检查 <server_id> 服 Patch 列表或 Patch 状态”匹配单服 Patch 查询模式，必须生成 `path` 为 `/home/serverGeneralScript/cc_patch.py` 且 `args` 为 `["-s","<server_id>","-ck"]`，不能误判为“资料没有查询能力”。
 
+开服时间歧义规则（不可混用）：
+- 明确要修改“正式开服时间”“正式对外开放时间”或 `NSLG_OPEN_SERVER_TIME` 时，使用 `modify_game_config.sh ["<server_id>","--formal-open-time","<timestamp>"]`。只查询正式开服时间时使用 `basic_info.sh ["<server_id>"]`，读取 `NSLG_OPEN_SERVER_TIME`。
+- “开服时间”“开服时候的时间”“模拟开服时间”且没有“正式/对外”限定时，使用 `starttime` 的 Debug 模拟开服时间合同；不得用正式开服参数代替。
+- “服务器当前时间”或“现在几点”查时钟，应使用 `basic_info.sh ["<server_id>","ctime"]`，不修改任一开服时间。
+- 用户没有明确时钟类型且上下文不能消歧时先 clarify，不能把这两项合并处理，也不能擅自添加第三种时间写入。
+
 合服规则：
 - 合服的来源服、每个目标服、赛季、剧本都必须从用户原话中取得；不能猜测或省略。
 - 用户明确说一个来源服合到两个目标服时，且给出赛季和剧本，必须匹配注册表的“双目标服”模板：`["<source>","<target1>","<target2>","<season>","<scenario>"]`。这是一条合服步骤，不是两次合服；目标服保持用户给出的顺序。
@@ -483,6 +489,7 @@ class MuliuPlanner:
 
 你的任务：
 - 如果候选决策能直接满足原始请求，返回语义等价的决策；
+- 修改正式开服时间匹配 `modify_game_config.sh --formal-open-time`，只查正式开服时间匹配 `basic_info.sh <id>`，未限定类型的“开服时间/开服时候的时间/模拟开服时间”匹配 Debug `starttime`，“服务器当前时间”匹配 `basic_info.sh <id> ctime`。保留用户要求的操作类型，语义仍不明确时 clarify；
 - 用户已给出明确服号，并直接说“<服号>服信息 / 服务器信息 / 基础信息 / 状态”，且候选是对应的 `basic_info.sh ["<服号>"]` 只读查询时，**必须保留 operation**，不得改成 clarify，也不需要额外确认；
 - 如果注册表有更合适的已登记调用模式，改为那个模式；
 - 用户明确给出一个来源服、两个不同目标服、赛季、剧本并请求合服时，候选必须使用双目标服合服模板 `["<source>","<target1>","<target2>","<season>","<scenario>"]`；不得将第二个目标服当作未登记能力而 reject，也不得只保留第一个目标服；

@@ -153,6 +153,39 @@ async def test_catalog_supports_registered_basic_info_shape():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("user_text", "path", "model_args", "expected_args"), [
+    ("改 5000 服正式开服时间为 2030年12月1日10点", "/home/serverGeneralScript/modify_game_config.sh",
+     ["5000", "--formal-open-time", "2030-12-01T10:00"], ["5000", "--formal-open-time", "1922320800"]),
+    ("改 5000 服开服时间为 2026年12月7日10点", "/home/serverGeneralScript/starttime",
+     ["5000", "2026-12-07T10:00", "--backup", "yes"], ["5000", "1796608800", "--backup", "yes"]),
+    ("查询 5000 服正式开服时间", "/home/serverGeneralScript/basic_info.sh", ["5000"], ["5000"]),
+])
+async def test_open_time_wording_selects_distinct_registered_operation(user_text, path, model_args, expected_args):
+    from pathlib import Path
+
+    catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+
+    class ProductionCatalog:
+        def read(self):
+            return catalog_path.read_text(encoding="utf-8")
+
+        def read_call_contracts(self):
+            return parse_call_contracts(self.read())
+
+    response = json.dumps({"kind": "operation", "summary": user_text,
+                           "steps": [{"path": path, "args": model_args, "description": user_text}]},
+                          ensure_ascii=False)
+    ai = FakeAIClient([response, response])
+    plan = await MuliuPlanner(ai, ProductionCatalog(), max_steps=1).create_plan(user_text)
+
+    assert len(plan.steps) == 1
+    assert plan.steps[0].path == path
+    assert plan.steps[0].args == expected_args
+    prompt = ai.prompts[0][1]
+    assert "不可混用" in prompt and "NSLG_OPEN_SERVER_TIME" in prompt and "开服时候的时间" in prompt
+
+
+@pytest.mark.asyncio
 async def test_scoped_scenario_lookup_keeps_the_scope_through_semantic_review():
     from pathlib import Path
 
