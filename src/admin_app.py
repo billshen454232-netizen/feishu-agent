@@ -28,6 +28,7 @@ from .routes_page import ROUTES_HTML
 from .execution_routes import ExecutionRouteStore, RouteError
 from . import qa_excel
 from .team_kb_reviews import REVIEW_PENDING, REVIEW_STATUSES, ReviewError, TeamKbReviewStore
+from .team_kb_audit import AUDIT_ITEM_STATUSES, AuditError, TeamKbAuditStore
 from .qa_library import (
     ARCHIVE_ACTIVE,
     ARCHIVE_STATUSES,
@@ -85,6 +86,7 @@ def create_admin_app(
     route_store: ExecutionRouteStore | None = None,
     route_contracts: Any | None = None,
     team_kb_reviews: TeamKbReviewStore | None = None,
+    team_kb_audit: TeamKbAuditStore | None = None,
     wiki_chat_routing_available: bool = False,
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
@@ -144,6 +146,8 @@ def create_admin_app(
             result["doc_fixes"] = qa_service.store.count_doc_fixes()
         if team_kb_reviews is not None:
             result["team_kb_pending"] = team_kb_reviews.count_pending()
+        if team_kb_audit is not None:
+            result["team_kb_audit_open"] = team_kb_audit.count_open()
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
@@ -310,6 +314,42 @@ def create_admin_app(
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         logger.info("team kb review decided id=%s status=%s operator=%s", review_id, result["status"], request.state.operator)
+        return result
+
+    @app.get("/api/team-kb/audit/latest")
+    async def get_team_kb_audit_latest(status: str = "open", page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        if status not in AUDIT_ITEM_STATUSES:
+            raise HTTPException(status_code=400, detail="unknown audit status")
+        page, page_size = _paging(page, page_size)
+        return team_kb_audit.latest_report(status=status, limit=page_size, offset=(page - 1) * page_size)
+
+    @app.post("/api/team-kb/audit/run-now")
+    async def request_team_kb_audit_run(request: Request) -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        requested_at = team_kb_audit.request_run()
+        logger.info("team kb audit requested operator=%s", request.state.operator)
+        return {"requested_at": requested_at}
+
+    @app.post("/api/team-kb/audit/items/{item_id}/decision")
+    async def decide_team_kb_audit_item(item_id: int, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        store_for_accept = qa_service.store if qa_service is not None else None
+        try:
+            result = team_kb_audit.decide_item(
+                item_id,
+                str(payload.get("action") or ""),
+                qa_store=store_for_accept,
+                answer_override=payload.get("answer"),
+                operator=request.state.operator,
+            )
+        except AuditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("team kb audit item decided id=%s action=%s status=%s operator=%s",
+                    item_id, payload.get("action"), result["status"], request.state.operator)
         return result
 
     if plan_store is not None:
@@ -993,6 +1033,7 @@ _INDEX_HTML = r"""<!doctype html>
       <a href="#tab=qa" data-tab="qa">问答 <span class="count" id="n-qa">–</span></a>
       <a href="#tab=docfix" data-tab="docfix">文档修正 <span class="count" id="n-docfix">–</span></a>
       <a href="#tab=teamkb" data-tab="teamkb">知识库审核 <span class="count" id="n-teamkb">–</span></a>
+      <a href="#tab=audit" data-tab="audit">夜间巡检 <span class="count" id="n-audit">–</span></a>
     </nav>
   </div>
 </header>
@@ -1049,14 +1090,18 @@ const EMPTY = {
   "teamkb:pending": ["没有待审核的上传。", "组内知识库上传的文件命中 IP、密码等规则时会在这里等你审核；全文只在内网可看。"],
   "teamkb:approved": ["还没有通过的上传。", ""],
   "teamkb:rejected": ["还没有拒绝的上传。", ""],
+  "audit:open": ["没有待处理的夜间巡检缺口。", "每天 20:00 会自动扫描当日超时失败和 👎 问答；也可点上方「立即巡检」触发。"],
+  "audit:resolved": ["还没有已处理的巡检项。", ""],
+  "audit:dismissed": ["没有已忽略的巡检项。", ""],
 };
 const QA_FILTERS = [["pending", "待评审"], ["unsatisfied", "不满意"], ["imported", "待确认"], ["correcting", "纠正中"], ["archive", "归档库"], ["retired", "已下线"], ["dismissed", "不归档"], ["reused", "直接复用"]];
 const FIX_FILTERS = [["pending", "待处理"], ["accepted", "已采纳"], ["applied", "已回写"], ["ignored", "已忽略"]];
 const KB_FILTERS = [["pending", "待审核"], ["approved", "已通过"], ["rejected", "已拒绝"]];
+const AUDIT_FILTERS = [["open", "待处理"], ["resolved", "已处理"], ["dismissed", "已忽略"]];
 const CATEGORIES = ["开服", "关服", "清档", "合服", "热更", "配置", "查询", "通用", "知识库"];
-const TABS = ["candidate", "verified", "executions", "qa", "docfix", "teamkb"];
-const DEFAULT_FILTER = { qa: "pending", docfix: "pending", teamkb: "pending" };
-const filtersFor = (tab) => tab === "qa" ? QA_FILTERS : tab === "docfix" ? FIX_FILTERS : tab === "teamkb" ? KB_FILTERS : null;
+const TABS = ["candidate", "verified", "executions", "qa", "docfix", "teamkb", "audit"];
+const DEFAULT_FILTER = { qa: "pending", docfix: "pending", teamkb: "pending", audit: "open" };
+const filtersFor = (tab) => tab === "qa" ? QA_FILTERS : tab === "docfix" ? FIX_FILTERS : tab === "teamkb" ? KB_FILTERS : tab === "audit" ? AUDIT_FILTERS : null;
 
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1151,6 +1196,7 @@ function loadSummary() {
     $("#n-qa").textContent = summary.qa ? summary.qa.pending : "–";
     $("#n-docfix").textContent = summary.doc_fixes ? summary.doc_fixes.pending : "–";
     $("#n-teamkb").textContent = summary.team_kb_pending ?? "–";
+    $("#n-audit").textContent = summary.team_kb_audit_open ?? "–";
     setMode(summary.read_success_mode);
     $("#mode").disabled = false;
     if (summaryRequest === request && !routingSaving) {
@@ -1204,6 +1250,9 @@ async function load({ force = false } = {}) {
     } else if (state.tab === "teamkb") {
       renderTeamKb(entry.data.items);
       $("#summary").textContent = `知识库审核：${KB_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
+    } else if (state.tab === "audit") {
+      renderAudit(entry.data);
+      $("#summary").textContent = `夜间巡检：${AUDIT_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
     } else {
       renderDocFixes(entry.data.items);
       $("#summary").textContent = `文档修正：${FIX_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
@@ -1237,6 +1286,7 @@ function listUrl() {
     return `/api/qa?status=${state.filter}&${paging}`;
   }
   if (state.tab === "teamkb") return `/api/team-kb/reviews?status=${state.filter}&${paging}`;
+  if (state.tab === "audit") return `/api/team-kb/audit/latest?status=${state.filter}&${paging}`;
   return `/api/doc-fixes?status=${state.filter}&${paging}`;
 }
 
@@ -1466,6 +1516,65 @@ async function teamKbAction(button) {
   } catch (err) { toast(`操作失败：${err.message}`, true); button.disabled = false; }
 }
 
+const AUDIT_CAT = { gap: "缺失资料", retrieved: "已找到 · 已补卡提权", ambiguous: "问法残缺" };
+function renderAudit(data) {
+  const rep = data.report;
+  const s = rep?.summary || {};
+  const banner = `<div class="row-actions qa-tools" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+    <span class="hint">${rep
+      ? `最近巡检：${fmt(rep.run_at)} · 模型 ${esc(rep.model || "–")} · 缺失 ${s.gap || 0} / 补卡 ${s.retrieved || 0} / 残缺 ${s.ambiguous || 0}`
+      : "尚未产生巡检报告。"}${data.run_requested ? "（已排队等待内网执行…）" : ""}</span>
+    <button class="btn primary" data-audit-run="1" ${data.run_requested ? "disabled" : ""}>${data.run_requested ? "已请求巡检…" : "立即执行一次巡检"}</button>
+  </div>`;
+  const items = data.items || [];
+  if (!items.length) { $("#content").innerHTML = banner + emptyFor(`audit:${state.filter}`); return; }
+  $("#content").innerHTML = banner + items.map((it) => {
+    const paths = (it.matched_paths || []).map((p) => `<code>${esc(p)}</code>`).join("、");
+    const draft = it.draft_answer
+      ? `<div class="label">AI 整理的候选回答（可编辑后直接入已审核 QA）</div><textarea class="audit-draft">${esc(it.draft_answer)}</textarea>`
+      : "";
+    const acts = it.status === "open"
+      ? `${it.draft_answer ? '<button class="btn primary" data-audit="accept">采纳并入已审核 QA</button>' : ""}
+         <button class="btn" data-audit="resolve">标为已补录</button>
+         <button class="btn" data-audit="dismiss">忽略</button>`
+      : '<button class="btn" data-audit="reopen">恢复待处理</button>';
+    return `<article class="tpl" data-audit-id="${it.item_id}">
+      <div class="tpl-head">
+        <span class="script">${esc(it.question)}</span>
+        <span class="tag">${esc(AUDIT_CAT[it.category] || it.category)}${it.card_updated ? " · 卡片已增权" : ""}</span>
+        <dl class="facts">
+          <div><dt>累计触发</dt><dd>${it.hit_count} 次</dd></div>
+          <div><dt>类型</dt><dd>${esc(it.failure_types || "–")}</dd></div>
+          ${it.suggested_group ? `<div><dt>建议归属</dt><dd>${esc(it.suggested_group)}${it.suggested_owner ? " · " + esc(it.suggested_owner) : ""}</dd></div>` : ""}
+        </dl>
+      </div>
+      ${it.diagnosis ? `<p class="reason">${esc(it.diagnosis)}</p>` : ""}
+      ${paths ? `<p class="hint">命中文档：${paths}</p>` : ""}
+      ${draft}
+      <div class="row-actions">${acts}</div>
+    </article>`;
+  }).join("");
+}
+
+async function auditAction(button) {
+  if (button.dataset.auditRun) {
+    button.disabled = true;
+    try { await api("POST", "/api/team-kb/audit/run-now"); toast("已通知内网知识库立即巡检"); invalidateAll(); return load(); }
+    catch (err) { toast(`触发失败：${err.message}`, true); button.disabled = false; }
+  }
+  const card = button.closest("article");
+  const id = card.dataset.auditId;
+  const action = button.dataset.audit;
+  const area = card.querySelector(".audit-draft");
+  const body = area && action === "accept" ? { action, answer: area.value } : { action };
+  button.disabled = true;
+  try {
+    await api("POST", `/api/team-kb/audit/items/${id}/decision`, body);
+    toast(action === "accept" ? "已入已审核 QA（约 15 秒同步到内网）" : "状态已更新");
+    invalidateAll(); return load();
+  } catch (err) { toast(`操作失败：${err.message}`, true); button.disabled = false; }
+}
+
 async function qaAction(button) {
   const act = button.dataset.qa;
   const card = button.closest("article");
@@ -1585,6 +1694,8 @@ $("#content").addEventListener("click", (e) => {
   if (button) qaAction(button);
   const kb = e.target.closest("button[data-kb]");
   if (kb) teamKbAction(kb);
+  const auditBtn = e.target.closest("button[data-audit], button[data-audit-run]");
+  if (auditBtn) auditAction(auditBtn);
 });
 $("#filters").addEventListener("click", (e) => {
   const chip = e.target.closest("button[data-filter]");

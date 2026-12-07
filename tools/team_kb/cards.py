@@ -144,6 +144,7 @@ class CardAI:
         self.pi_subagents = None
         self.pi_import_batch_size = 0
         self.pi_import_background: tuple[dict, ...] = ()
+        self.pi_nightly_audit: Dict = {}
         self.wecom_tables_configured = any('wecom_tables' in model for model in models)
         self._open = None if allow_redirects else build_opener(_NoRedirects()).open
 
@@ -193,6 +194,37 @@ class CardAI:
         from pi_research import ResearchPool
 
         ai.pi_subagents = ResearchPool.from_config(pi.get("subagents"))
+        nightly = pi.get("nightly_audit")
+        if nightly is not None:
+            if not isinstance(nightly, dict):
+                raise ValueError("ai.json 的 pi.nightly_audit 必须是对象")
+            enabled = nightly.get("enabled", True)
+            hour = nightly.get("hour", 20)
+            minute = nightly.get("minute", 0)
+            lookback = nightly.get("lookback_hours", 24)
+            max_clusters = nightly.get("max_clusters", 30)
+            if type(enabled) is not bool:
+                raise ValueError("ai.json 的 pi.nightly_audit.enabled 必须是布尔值")
+            if type(hour) is not int or not 0 <= hour <= 23:
+                raise ValueError("ai.json 的 pi.nightly_audit.hour 须为 0–23 的整数")
+            if type(minute) is not int or not 0 <= minute <= 59:
+                raise ValueError("ai.json 的 pi.nightly_audit.minute 须为 0–59 的整数")
+            if type(lookback) is not int or not 1 <= lookback <= 168:
+                raise ValueError("ai.json 的 pi.nightly_audit.lookback_hours 须为 1–168 的整数")
+            if type(max_clusters) is not int or not 1 <= max_clusters <= 100:
+                raise ValueError("ai.json 的 pi.nightly_audit.max_clusters 须为 1–100 的整数")
+            extra_models = nightly.get("models") or []
+            if not isinstance(extra_models, list):
+                raise ValueError("ai.json 的 pi.nightly_audit.models 必须是数组")
+            valid_models = [
+                m for m in extra_models
+                if isinstance(m, dict) and m.get("api_key") and m.get("model")
+                and str(m.get("base_url") or "").startswith(("http://", "https://"))
+            ]
+            ai.pi_nightly_audit = {
+                "enabled": enabled, "hour": hour, "minute": minute,
+                "lookback_hours": lookback, "max_clusters": max_clusters, "models": valid_models,
+            }
         # A marked entry with missing fields must not trigger the legacy fallback.
         ai.wecom_tables_configured = any('wecom_tables' in model for model in entries)
         return ai

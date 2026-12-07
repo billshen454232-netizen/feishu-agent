@@ -33,6 +33,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_site  # noqa: E402
 import cards  # noqa: E402
+import nightly_audit  # noqa: E402
 import normalize  # noqa: E402
 import pi_context  # noqa: E402
 import pi_qa  # noqa: E402
@@ -701,6 +702,16 @@ class QuestionPoller(threading.Thread):
                 qa_index=index,
             )
             if hit is not None:
+                if hit.get("is_failure"):
+                    return {
+                        "ok": False,
+                        "partial": bool(hit["sources"] and hit["answer"]),
+                        "text": hit["answer"],
+                        "sources": hit["sources"],
+                        "model": "qa-failure-cache",
+                        "error": "cached_timeout",
+                        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    }
                 result = {
                     "ok": True,
                     "text": hit["answer"],
@@ -722,7 +733,7 @@ class QuestionPoller(threading.Thread):
             result = qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
         else:
             result = qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
-        if standalone and self.kb.qa_vectors is not None and result.get("ok"):
+        if standalone and self.kb.qa_vectors is not None:
             self.kb.qa_vectors.record_fast(clean_question, result, kb_version, qa_index=index)
         return result
 
@@ -997,6 +1008,7 @@ def main() -> None:
     parser.add_argument("--public-url", default="", help="intranet base URL of the site, for the admin's full-text links")
     parser.add_argument("--agent-config", default="", help="feishu-agent Worker config.json (gateway_base_url, worker_token)")
     parser.add_argument("--ai-config", default="", help="ai.json with the card models (see cards.py); absent = no cards")
+    parser.add_argument("--audit-now", action="store_true", help="run one nightly gap audit against Gateway immediately and exit")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     kb = KnowledgeBase(Path(args.root), public_url=args.public_url)
@@ -1033,10 +1045,23 @@ def main() -> None:
                 threading.Thread(target=run_preindex, name="team-kb-vector-preindex", daemon=True).start()
 
             kb._on_index_loaded = schedule_preindex
-            schedule_preindex()
+            if not args.audit_now:
+                schedule_preindex()
+    if args.audit_now:
+        if not gateway:
+            raise SystemExit("--audit-now requires --agent-config with runtime.gateway_base_url / worker_token")
+        result = nightly_audit.run_once(
+            kb, lambda method, path, payload=None: gateway_request(*gateway, method, path, payload), force=True,
+        )
+        print(json.dumps(result or {}, ensure_ascii=False))
+        return
     if gateway:
         GatewaySync(kb, *gateway).start()
         QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()
+        if ai is not None and ai.wiki_engine == "pi":
+            nightly_audit.NightlyAuditWorker(
+                kb, lambda method, path, payload=None: gateway_request(*gateway, method, path, payload),
+            ).start()
         legacy_origins = os.getenv("WECOM_TABLE_AI_ORIGINS", "").strip()
         if legacy_origins or (ai is not None and ai.wecom_tables_configured):
             table_ai = table_qa.select_company_ai(ai, legacy_origins)

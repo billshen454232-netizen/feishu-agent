@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 SEMANTIC_THRESHOLD = 0.88
 CONFLICT_THRESHOLD = 0.85
 MAX_DIMENSIONS = 4096
+DEFAULT_FAILURE_TTL_SECONDS = 8 * 3600
 
 _NON_WORD = re.compile(r"[^\w\u4e00-\u9fff]+")
 _FOLLOWUP_PREFIX = re.compile(r"^(?:它|他|她|那它|那他|那她|这个|那个|这些|那些|上面|上述|刚才|继续|再问|补充|前面)")
@@ -36,6 +37,24 @@ _GENERIC_TERMS = frozenset({
 })
 _GENERIC_PATTERN = re.compile("|".join(sorted(_GENERIC_TERMS, key=len, reverse=True)))
 _NOT_FOUND_MARKERS = ("知识库里没有相关记录", "没有找到和这个问题相关", "知识库中没有匹配资料", "未检索到", "没有相关记录")
+_TRANSIENT_FAILURE_MARKERS = (
+    "HTTP 429", "HTTP 50", "HTTP 52", "HTTP 53", "HTTP 54",
+    "繁忙", "启动失败", "未返回就绪", "已关闭", "连接", "unavailable",
+)
+_STRUCTURAL_FAILURE_MARKERS = ("timeout", "超时", "context_budget", "no_valid_answer", "length", "toolUse")
+DEFAULT_FAILURE_NOTICE = "该问题在线检索耗时较长（已超在线时限），已自动记入今晚 20:00 后台深度巡检队列；请稍后查阅归档结果或补充相关文档。"
+
+
+def is_structural_failure(answer: dict[str, Any]) -> bool:
+    """True when an unsuccessful answer reflects overload/timeout rather than a transient API hiccup."""
+    if answer.get("ok") is not False:
+        return False
+    if str(answer.get("model") or "").startswith("qa-"):
+        return False
+    err = str(answer.get("error") or "")
+    if any(marker.lower() in err.lower() for marker in _TRANSIENT_FAILURE_MARKERS):
+        return False
+    return bool(answer.get("partial") is True or any(m in err for m in _STRUCTURAL_FAILURE_MARKERS))
 
 
 def normalize_question(text: str) -> str:
@@ -168,6 +187,8 @@ class QaVectorStore:
                     sources_json TEXT NOT NULL DEFAULT '[]',
                     source_paths_json TEXT NOT NULL DEFAULT '[]',
                     is_not_found INTEGER NOT NULL DEFAULT 0,
+                    is_failure INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL DEFAULT 0,
                     kb_version TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL DEFAULT 0,
                     hit_count INTEGER NOT NULL DEFAULT 0,
@@ -177,6 +198,11 @@ class QaVectorStore:
                 );
                 """
             )
+            cols = {row[1] for row in db.execute("PRAGMA table_info(fast_qa)")}
+            if "is_failure" not in cols:
+                db.execute("ALTER TABLE fast_qa ADD COLUMN is_failure INTEGER NOT NULL DEFAULT 0")
+            if "expires_at" not in cols:
+                db.execute("ALTER TABLE fast_qa ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=4)
@@ -318,12 +344,21 @@ class QaVectorStore:
         return len(delete_ids)
 
     def record_fast(self, question: str, answer: dict[str, Any], kb_version: str, *,
-                    qa_index: Optional[qa.QAIndex] = None, now: Optional[int] = None) -> bool:
-        """Store a standalone Pi answer into fast_qa, deleting any older conflicting fast_qa rows."""
-        if answer.get("ok") is not True or str(answer.get("model") or "").startswith("qa-"):
+                    qa_index: Optional[qa.QAIndex] = None, now: Optional[int] = None,
+                    failure_ttl_seconds: int = DEFAULT_FAILURE_TTL_SECONDS) -> bool:
+        """Store a standalone Pi answer (or structural timeout fallback) into fast_qa, purging older conflicts."""
+        model_name = str(answer.get("model") or "")
+        if model_name.startswith("qa-"):
+            return False
+        is_ok = answer.get("ok") is True
+        is_fail = not is_ok and is_structural_failure(answer)
+        if not is_ok and not is_fail:
             return False
         q = normalize.mask_text((question or "").strip())[:500]
-        text = normalize.mask_text(str(answer.get("text") or "").strip())[:3000]
+        raw_text = str(answer.get("text") or "").strip()
+        if is_fail and not raw_text:
+            raw_text = DEFAULT_FAILURE_NOTICE
+        text = normalize.mask_text(raw_text)[:3000]
         if not q or not text or not is_standalone_question(q):
             return False
         norm_q = normalize_question(q)
@@ -332,8 +367,9 @@ class QaVectorStore:
 
         sources = [s for s in (answer.get("sources") or []) if isinstance(s, dict)][:5]
         source_paths = [str(s.get("path") or "") for s in sources if s.get("path")]
-        is_nf = 1 if _is_not_found_answer(answer) else 0
+        is_nf = 1 if (is_ok and _is_not_found_answer(answer)) else 0
         timestamp = int(time.time()) if now is None else int(now)
+        expires_at = timestamp + max(60, int(failure_ttl_seconds)) if is_fail else 0
         emb_id = self._embed_id()
         vec = self._embed_one(q)
         blob = _pack(vec) if vec is not None else None
@@ -351,17 +387,19 @@ class QaVectorStore:
                         if _entities_compatible(q, rev["question"], f"{rev['scripts']} {rev['answer']}", qa_index=qa_index):
                             return False
 
-            # Deduplicate / overwrite older conflicting rows inside fast_qa.
+            # Deduplicate / overwrite older conflicting rows inside fast_qa (never let a failure clobber a valid answer).
             conflicts: list[int] = []
             for row in db.execute("SELECT * FROM fast_qa"):
-                if row["norm_question"] == norm_q:
-                    conflicts.append(int(row["qa_id"]))
-                    continue
-                if vec is not None and row["embedding_id"] == emb_id:
+                same = row["norm_question"] == norm_q
+                if not same and vec is not None and row["embedding_id"] == emb_id:
                     r_vec = _unpack(row["vector"])
                     if r_vec is not None and _cosine(vec, r_vec) >= SEMANTIC_THRESHOLD:
-                        if _entities_compatible(q, row["question"], row["answer"], qa_index=qa_index):
-                            conflicts.append(int(row["qa_id"]))
+                        same = _entities_compatible(q, row["question"], row["answer"], qa_index=qa_index)
+                if same:
+                    row_valid = (not row["is_failure"]) and (not row["expires_at"] or int(row["expires_at"]) > timestamp)
+                    if is_fail and row_valid:
+                        return False
+                    conflicts.append(int(row["qa_id"]))
             with db:
                 if conflicts:
                     placeholders = ",".join("?" for _ in conflicts)
@@ -370,20 +408,39 @@ class QaVectorStore:
                     """
                     INSERT INTO fast_qa (
                         norm_question, question, answer, sources_json, source_paths_json,
-                        is_not_found, kb_version, created_at, hit_count, embedding_id, digest, vector
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                        is_not_found, is_failure, expires_at, kb_version, created_at, hit_count,
+                        embedding_id, digest, vector
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         norm_q, q, text, json.dumps(sources, ensure_ascii=False),
-                        json.dumps(source_paths, ensure_ascii=False), is_nf, kb_version,
-                        timestamp, emb_id, dig, blob,
+                        json.dumps(source_paths, ensure_ascii=False), is_nf, 1 if is_fail else 0,
+                        expires_at, kb_version, timestamp, emb_id, dig, blob,
                     ),
                 )
         return True
 
+    def clear_failure_cache(self, *, created_before: Optional[int] = None) -> int:
+        """Remove cached timeout/overload entries (e.g. after nightly audit refreshes cards/reports)."""
+        with self._lock, closing(self._connect()) as db, db:
+            if created_before is None:
+                cursor = db.execute("DELETE FROM fast_qa WHERE is_failure = 1")
+            else:
+                cursor = db.execute("DELETE FROM fast_qa WHERE is_failure = 1 AND created_at <= ?", (int(created_before),))
+            return int(cursor.rowcount)
+
+    def failure_hit_counts(self) -> dict[str, int]:
+        """Return total daytime triggers (1 initial + cached hits) per normalized failure question."""
+        with self._lock, closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT norm_question, SUM(hit_count + 1) FROM fast_qa WHERE is_failure = 1 GROUP BY norm_question"
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows if row[0]}
+
     def lookup(self, question: str, *, kb_version: str, feature_times: dict[str, int],
-               qa_index: Optional[qa.QAIndex] = None) -> Optional[dict[str, Any]]:
+               qa_index: Optional[qa.QAIndex] = None, now: Optional[int] = None) -> Optional[dict[str, Any]]:
         """Look up reviewed_qa first, then valid fast_qa; returns None on miss."""
+        current_ts = int(time.time()) if now is None else int(now)
         q = normalize.mask_text((question or "").strip())[:500]
         if not is_standalone_question(q):
             return None
@@ -428,11 +485,14 @@ class QaVectorStore:
             best_fast_score = 0.0
             for row in db.execute("SELECT * FROM fast_qa ORDER BY created_at DESC, qa_id DESC"):
                 paths = json.loads(row["source_paths_json"] or "[]")
-                if row["is_not_found"]:
+                if row["expires_at"] and current_ts >= int(row["expires_at"]):
+                    expired_ids.append(int(row["qa_id"]))
+                    continue
+                if row["is_not_found"] or row["is_failure"]:
                     if row["kb_version"] != kb_version:
                         expired_ids.append(int(row["qa_id"]))
                         continue
-                elif any(feature_times.get(path, 0) > int(row["created_at"]) for path in paths):
+                if paths and any(feature_times.get(path, 0) > int(row["created_at"]) for path in paths):
                     expired_ids.append(int(row["qa_id"]))
                     continue
 
@@ -462,5 +522,7 @@ class QaVectorStore:
                     "answer": best_fast["answer"],
                     "sources": json.loads(best_fast["sources_json"] or "[]"),
                     "score": round(min(best_fast_score, 1.0), 4),
+                    "is_failure": bool(best_fast["is_failure"]),
+                    "hit_count": int(best_fast["hit_count"]) + 1,
                 }
         return None

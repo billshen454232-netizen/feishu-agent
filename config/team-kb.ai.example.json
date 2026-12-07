@@ -18,6 +18,14 @@
       "max_parallel": null,
       "max_tool_calls": 4,
       "timeout_seconds": null
+    },
+    "nightly_audit": {
+      "enabled": true,
+      "hour": 20,
+      "minute": 0,
+      "lookback_hours": 24,
+      "max_clusters": 30,
+      "models": []
     }
   },
   "models": [

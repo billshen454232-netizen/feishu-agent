@@ -22,6 +22,7 @@ from .plan_board import PlanStore
 from .hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
 from .execution_routes import ExecutionRouteStore
 from .team_kb_reviews import ReviewError, TeamKbReviewStore, parse_review_item
+from .team_kb_audit import AuditError, TeamKbAuditStore
 from .team_kb_questions import (
     ANSWER_TIMEOUT_SECONDS, CLAIM_TIMEOUT_SECONDS, MAX_ANSWER_CHARS, TABLE_QUESTION_SOURCE, TABLE_UNAVAILABLE, UNAVAILABLE_REPLY,
     QuestionError, TeamKbQuestionStore, format_reply, parse_answer,
@@ -91,6 +92,8 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     team_kb_reviews.initialize()
     team_kb_questions = TeamKbQuestionStore(config.job_queue.database_path)
     team_kb_questions.initialize()
+    team_kb_audit = TeamKbAuditStore(config.job_queue.database_path)
+    team_kb_audit.initialize()
     operation_planner = MuliuPlanner(
         ai_client=planning_ai_client,
         script_catalog=script_catalog,
@@ -214,6 +217,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     route_store=route_store,
                     route_contracts=executable_contracts,
                     team_kb_reviews=team_kb_reviews,
+                    team_kb_audit=team_kb_audit,
                     wiki_chat_routing_available=config.runtime.role == "gateway",
                 ),
                 port=config.admin.port,
@@ -244,7 +248,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         _add_gateway_worker_routes(
             app, config, job_store, job_processor, route_store, executable_contracts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
-            team_kb_questions=team_kb_questions, qa_store=qa_store,
+            team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
         )
         if duty_queries is not None:
             _add_duty_routes(app, duty_queries)
@@ -326,6 +330,7 @@ def _add_gateway_worker_routes(
     team_kb_reviews: Optional[TeamKbReviewStore] = None,
     team_kb_questions: Optional[TeamKbQuestionStore] = None,
     qa_store: Optional[QaStore] = None,
+    team_kb_audit: Optional[TeamKbAuditStore] = None,
 ) -> None:
     """Expose a minimal authenticated pull protocol for the intranet worker."""
     delivered_followups: set[str] = set()
@@ -608,6 +613,36 @@ def _add_gateway_worker_routes(
         """Active reviewed team-kb archives so the intranet team-kb service can vector-sync and purge conflicts."""
         require_team_kb_questions(authorization, x_feishu_worker_id)
         return {"items": qa_store.team_kb_sync_items() if qa_store is not None else []}
+
+    @app.get("/internal/team-kb/nightly-queue", include_in_schema=False)
+    async def get_team_kb_nightly_queue(
+        since: Optional[int] = None,
+        lookback: int = 86400,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Failed / thumbs-down team-kb questions for nightly full-scan triage on the intranet worker."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"window_start": 0, "window_end": int(time.time()), "run_requested": False, "items": []}
+        return team_kb_audit.collect_nightly_queue(since_ts=since, lookback_seconds=max(60, min(lookback, 7 * 86400)))
+
+    @app.post("/internal/team-kb/nightly-report", include_in_schema=False)
+    async def post_team_kb_nightly_report(
+        payload: dict[str, Any],
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Store the nightly triage report and drafted answers produced by the intranet worker."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        try:
+            saved = team_kb_audit.save_report(payload)
+        except AuditError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        logger.warning("team kb nightly report saved id=%s summary=%s", saved["report_id"], saved["summary"])
+        return saved
 
     @app.post("/internal/team-kb/questions/{question_id}/answer", include_in_schema=False)
     async def answer_team_kb_question(

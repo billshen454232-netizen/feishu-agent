@@ -77,6 +77,8 @@ def format_reply(answer: dict[str, Any]) -> str:
         header = REPLY_HEADER
     elif answer.get("partial"):
         header = f"{REPLY_HEADER}（本次未完成，以下为阶段结果）"
+    elif answer.get("model") == "qa-failure-cache" and answer.get("text"):
+        return "{}\n\n{}".format(REPLY_HEADER, answer["text"])
     else:
         return FAILED_REPLY
     reply = "{}\n\n{}".format(header, answer["text"])
