@@ -279,8 +279,19 @@ JUDGE_PROMPT = """你是游戏测试组知识库问答的最终输出把关与�
 1. 如果「初稿」存在遗漏条目、逻辑偏差、夹带内部工具调用标签（如 DSML / XML / JSON）或“我先查一下”等过程性半截话，必须依据「已查证资料」直接纠正并重写完整答案。
 2. 只依据「已查证资料」和「已审核问答」回答，不得编造资料里没有的数值、版本、剧本或结论；资料未覆盖的范围必须明确说明缺口。
 3. 首句直接给出明确结论，再用「- 」列表分条列出完整要点（涉及多个剧本/条件时列出已查到的全部清单），控制在 600 字以内；不要用 Markdown 标题或表格。
-4. 引用具体资料时保留 `[wiki:文档ID]` 标记（只使用资料里给出的 32 位文档ID），严禁原样输出 XML 标签、JSON 或内部字段名。
+4. 引用具体资料时直接在句末写出 [wiki:文档ID] 标记（不要加反引号或空格包裹，只使用资料里给出的 32 位文档ID），严禁原样输出 XML 标签、JSON 或内部字段名。
 5. 若所有已查证资料都与问题无关或未覆盖该问题，直接回复：「知识库里没有找到和这个问题相关的明确记录，已核实范围：……」并列出核实过的文档范围。"""
+
+
+def _strip_citations(text: str) -> str:
+    cleaned = WIKI_CITATION.sub("", text)
+    return re.sub(r"`\s*`", "", cleaned).strip()
+    raw = str(text or "").strip()
+    if not raw:
+        return "", False
+    had = bool(RAW_TOOL_MARKUP.search(raw))
+    cleaned = RAW_TOOL_MARKUP.sub("", raw).strip()
+    return cleaned, had
 
 
 def strip_tool_markup(text: str) -> tuple[str, bool]:
@@ -623,19 +634,21 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
         except (OSError, ValueError):
             pass
 
-    judge_enabled = bool(getattr(ai, "pi_settings", None) and ai.pi_settings.get("output_judge"))
+    raw_judge = (getattr(ai, "pi_settings", None) or {}).get("output_judge", "off")
+    judge_mode = "always" if raw_judge is True else ("off" if raw_judge is False else str(raw_judge or "off"))
     has_judge_ai = callable(getattr(ai, "complete", None)) and bool(getattr(ai, "models", None))
     should_judge = has_judge_ai and bool(stored_evidence) and (
-        judge_enabled
+        judge_mode == "always"
+        or (judge_mode == "on_error" and stage1_error is not None)
         or had_markup
         or (stage1_error is not None and "malformed_tool_markup" in str(stage1_error))
-        or (stage1_error is None and _looks_incomplete_draft(WIKI_CITATION.sub("", cleaned_draft)))
+        or (stage1_error is None and _looks_incomplete_draft(_strip_citations(cleaned_draft)))
     )
 
     if should_judge:
         draft_for_judge = ""
         if stage1_error is None:
-            draft_for_judge = WIKI_CITATION.sub("", cleaned_draft).strip()
+            draft_for_judge = _strip_citations(cleaned_draft)
         elif checkpoint is not None:
             draft_for_judge = checkpoint[0]
         try:
@@ -645,7 +658,7 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             if judge_clean and not (judge_had_markup and not judge_clean):
                 cited_ids = dict.fromkeys(WIKI_CITATION.findall(judge_clean))
                 cited = [sources[doc_id] for doc_id in cited_ids if doc_id in sources]
-                final_text = normalize.mask_text(WIKI_CITATION.sub("", judge_clean)).strip()[:3000]
+                final_text = normalize.mask_text(_strip_citations(judge_clean)).strip()[:3000]
                 if not cited and not final_text.startswith("知识库里没有找到"):
                     cited = [sources[item["doc_id"]] for item in stored_evidence if item.get("doc_id") in sources]
                     dedup_cited = {s["path"]: s for s in cited}

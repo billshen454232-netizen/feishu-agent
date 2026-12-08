@@ -252,8 +252,13 @@ async function run(config) {
     const taskTiming = () => {
       const remaining = Math.max(0, deadline - Date.now());
       const retrieval = calls >= maxCalls ? 0 : Math.max(0, remaining - answerTime);
+      const remSec = Math.ceil(remaining / 1000);
+      const retSec = Math.ceil(retrieval / 1000);
+      const notice = retSec > 0
+        ? `倒计时：距总超时(${Math.round(config.timeout_ms / 1000)}s)还剩约 ${remSec}s，检索阶段还剩约 ${retSec}s；证据足够请立即总结作答。`
+        : `检索倒计时已结束（距总超时仅剩约 ${remSec}s），请停止继续调用工具，直接依据已查证资料总结最终答案。`;
       return { total_ms: config.timeout_ms, remaining_ms: remaining, retrieval_remaining_ms: retrieval,
-        answer_reserve_ms: answerTime, phase: retrieval > 0 ? 'retrieval' : 'answer' };
+        answer_reserve_ms: answerTime, phase: retrieval > 0 ? 'retrieval' : 'answer', notice };
     };
     const staticTiming = taskTiming();
     const attempts = [];
@@ -274,6 +279,8 @@ async function run(config) {
       let requestCount = 0;
       let requestTokens = 0;
       let finalTurn = false;
+      let callsExhausted = false;
+      let blockedCount = 0;
       let modelStarted;
       let importComplete = false;
       const carriedEvidence = priorEvidence.slice();
@@ -294,7 +301,8 @@ async function run(config) {
               reason: decisionReasons.includes(reason) ? reason : 'unreported' });
           }
           if (blocked) {
-            return toolResult({ notice: '已进入作答时间，请依据已有资料回答。' }, timing);
+            blockedCount++;
+            return toolResult({ notice: '检索倒计时已结束，请立即停止调用工具，直接依据已查证资料总结最终答案。' }, timing);
           }
           if (name === 'get_context_usage') {
             return toolResult({ estimated_tokens: requestTokens, limit: window, reserve_tokens: reserve,
@@ -356,7 +364,8 @@ async function run(config) {
           return { context: { ...context, messages } };
         },
         streamFn(model, transcript, opts) {
-          finalTurn = calls >= maxCalls || Date.now() >= deadline - answerTime;
+          callsExhausted = calls >= maxCalls;
+          finalTurn = callsExhausted || Date.now() >= deadline - answerTime;
           requestCount++;
           modelStarted = Date.now();
           event('model_start', { round: requestCount, final: finalTurn });
@@ -367,7 +376,7 @@ async function run(config) {
             : remaining;
           return streamForModel(model, transcript, {
             ...opts, maxTokens: reserve, maxRetries: 0,
-            ...(finalTurn ? { toolChoice: 'none' } : {}),
+            ...(callsExhausted ? { toolChoice: 'none' } : {}),
             timeoutMs: turnTimeoutMs,
             onPayload(payload) {
               if (!trace) return;
@@ -394,7 +403,7 @@ async function run(config) {
             );
           }
           event('model_end', details);
-          if (importComplete || (finalTurn && message.stopReason === 'toolUse')) return { action: 'end' };
+          if (importComplete || ((callsExhausted || blockedCount >= 2) && message.stopReason === 'toolUse')) return { action: 'end' };
         },
       });
       const timer = setTimeout(() => agent.abort(), Math.max(1, deadline - Date.now()));

@@ -13,7 +13,7 @@ import normalize
 
 DEFAULTS = {"context_window": 32000, "reserve_tokens": 2048, "compact_ratio": 0.9,
             "keep_recent_turns": 4, "max_tool_calls": None, "import_reserve_tokens": 4096,
-            "trace_retrieval_decisions": False, "output_judge": False}
+            "trace_retrieval_decisions": False, "output_judge": "on_error"}
 
 
 def settings_from_config(config):
@@ -26,8 +26,9 @@ def settings_from_config(config):
             raise ValueError(f"ai.json 的 pi.{key} 须为 {minimum}–{maximum} 的整数")
     if type(settings["trace_retrieval_decisions"]) is not bool:
         raise ValueError("ai.json 的 pi.trace_retrieval_decisions 须为布尔值")
-    if type(settings["output_judge"]) is not bool:
-        raise ValueError("ai.json 的 pi.output_judge 须为布尔值")
+    judge_val = settings["output_judge"]
+    if type(judge_val) is not bool and judge_val not in ("off", "on_error", "always"):
+        raise ValueError("ai.json 的 pi.output_judge 须为布尔值或 off / on_error / always")
     limit = settings["max_tool_calls"]
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("ai.json 的 pi.max_tool_calls 须为正整数或 null")

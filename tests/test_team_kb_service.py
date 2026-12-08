@@ -1376,12 +1376,25 @@ def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(t
         pi_embedding = None
         pi_system_prompt = None
         pi_subagents = None
-        pi_settings = {"output_judge": True}
+        pi_settings = {"output_judge": "on_error"}
 
         def complete(self, system, user, max_tokens=2048):
             judge_calls.append((system, user))
-            return f"武卫营在以下剧本开启：[wiki:{doc_a['doc_id']}][wiki:{doc_b['doc_id']}]\n- S12《弈定江淮》\n- S15《赤壁惊涛》", "judge-model"
+            return f"武卫营在以下剧本开启：`[wiki:{doc_a['doc_id']}]` [wiki:{doc_b['doc_id']}]\n- S12《弈定江淮》\n- S15《赤壁惊涛》", "judge-model"
 
+    # Case A: Clean normal Stage 1 answer under output_judge="on_error" skips external Judge (no extra LLM call)
+    def stage1_clean(models, timeout, system, question, tool, **options):
+        tool("search_wiki", {"query": "武卫营"})
+        return f"武卫营在 S12 剧本开启。[wiki:{doc_a['doc_id']}]", "draft-model"
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", stage1_clean)
+    res_clean = qa.answer_with_agent(
+        "武卫营在哪些剧本开启", JudgeAI(), [], Wiki(),
+        question_id="om_q0", evidence_store=evidence_store,
+    )
+    assert res_clean["ok"] is True and res_clean["model"] == "draft-model" and judge_calls == []
+
+    # Case B: Incomplete placeholder draft ("我先查一下 S12。") triggers Judge and cleans empty backticks
     def stage1_sloppy(models, timeout, system, question, tool, **options):
         r1 = tool("search_wiki", {"query": "武卫营"})
         assert r1["_evidence_index"][0]["doc_id"] == doc_a["doc_id"]
@@ -1395,13 +1408,25 @@ def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(t
         question_id="om_q1", evidence_store=evidence_store,
     )
     assert res1["ok"] is True and res1["model"] == "judge-model"
-    assert "S12" in res1["text"] and "S15" in res1["text"] and "[wiki:" not in res1["text"]
+    assert "S12" in res1["text"] and "S15" in res1["text"] and "[wiki:" not in res1["text"] and "``" not in res1["text"]
     assert {s["title"] for s in res1["sources"]} == {"S12 弈定江淮", "S15 赤壁惊涛"}
     persisted = evidence_store.list_for("om_q1")
     assert len(persisted) == 2 and "武卫营" in persisted[0]["content"]
     assert "S12 剧本开启武卫营玩法" in judge_calls[0][1] and "S15 剧本同样开启武卫营" in judge_calls[0][1]
 
-    # Case B: Stage 1 throws malformed_tool_markup after gathering evidence -> Stage 2 rescues cleanly
+    # Case C: Stage 1 times out (90s) after gathering evidence under on_error -> Stage 2 rescues cleanly
+    def stage1_timeout(models, timeout, system, question, tool, **options):
+        tool("search_wiki", {"query": "武卫营"})
+        raise server.cards.CardError("Pi 问答超时（外层终止子进程）")
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", stage1_timeout)
+    res2 = qa.answer_with_agent(
+        "武卫营在哪些剧本开启", JudgeAI(), [], Wiki(),
+        question_id="om_q2", evidence_store=evidence_store,
+    )
+    assert res2["ok"] is True and res2["model"] == "judge-model" and "S12" in res2["text"]
+
+    # Case D: Stage 1 throws malformed_tool_markup even with default settings -> Stage 2 rescues cleanly
     def stage1_dsml_crash(models, timeout, system, question, tool, **options):
         tool("search_wiki", {"query": "武卫营"})
         raise server.cards.CardError("Pi 问答失败（no_valid_answer；模型终态 malformed_tool_markup）")
@@ -1412,11 +1437,11 @@ def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(t
         pi_system_prompt=None, pi_subagents=None, pi_settings={},
         complete=JudgeAI().complete,
     )
-    res2 = qa.answer_with_agent(
+    res3 = qa.answer_with_agent(
         "武卫营在哪些剧本开启", ai_no_flag, [], Wiki(),
-        question_id="om_q2", evidence_store=evidence_store,
+        question_id="om_q3", evidence_store=evidence_store,
     )
-    assert res2["ok"] is True and res2["model"] == "judge-model" and "S12" in res2["text"]
+    assert res3["ok"] is True and res3["model"] == "judge-model" and "S12" in res3["text"]
 
 
 
