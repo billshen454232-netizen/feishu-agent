@@ -196,6 +196,7 @@ class CardAI:
 
     def __init__(self, models: List[Dict], timeout: float = 120.0, *, allow_redirects: bool = True) -> None:
         self.models, self.timeout = models, timeout
+        self.all_models: List[Dict] = list(models)
         self.wiki_engine = "direct"
         self.pi_system_prompt: Optional[str] = None
         self.pi_settings: Dict = {}
@@ -224,8 +225,14 @@ class CardAI:
                 raise ValueError("ai.json 的 models[].priority 必须是整数")
             return value
 
+        for m in models:
+            if "enabled" in m and type(m["enabled"]) is not bool:
+                raise ValueError("ai.json 的 models[].enabled 必须是布尔值")
+
         models.sort(key=priority, reverse=True)
-        ai = cls(models, float(data.get("timeout_seconds") or 120))
+        enabled_models = [m for m in models if m.get("enabled", True) is not False] or list(models)
+        ai = cls(enabled_models, float(data.get("timeout_seconds") or 120))
+        ai.all_models = list(models)
         ai.wiki_engine = data.get("wiki_engine", "direct")
         if ai.wiki_engine not in ("direct", "pi"):
             raise ValueError("ai.json 的 wiki_engine 必须是 direct 或 pi")

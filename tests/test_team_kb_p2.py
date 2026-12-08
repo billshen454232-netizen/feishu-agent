@@ -240,3 +240,102 @@ def test_feishu_client_send_card_hits_im_messages_endpoint():
     assert dict(send_req.url.params) == {"receive_id_type": "chat_id"}
     body = json.loads(send_req.content.decode("utf-8"))
     assert body["receive_id"] == "oc_group_1" and body["msg_type"] == "interactive"
+
+
+def test_wiki_model_roster_sync_and_hot_reload(monkeypatch, tmp_path):
+    ai_path = tmp_path / "team-kb.ai.json"
+    ai_path.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "models": [
+            {"model": "gpt-6.2-sol", "base_url": "http://127.0.0.1:8317/v1", "api_key": "secret-1", "priority": 110},
+            {"model": "deepseek-v4.1-flash", "base_url": "https://api.example.com/v1", "api_key": "secret-2", "priority": 100},
+        ],
+    }), encoding="utf-8")
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root)
+    kb.index.load()
+    kb.ai_config_path = ai_path
+    import cards  # noqa: E402
+    kb.ai = cards.CardAI.from_file(str(ai_path))
+
+    assert kb.sanitized_models() == [
+        {"model": "gpt-6.2-sol", "priority": 110, "enabled": True},
+        {"model": "deepseek-v4.1-flash", "priority": 100, "enabled": True},
+    ]
+
+    config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: _SpyFeishuClient())
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    qa_store = QaStore(db_path)
+    qa_store.initialize()
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+    admin = TestClient(
+        create_admin_app(
+            rep_store,
+            qa_service=QaService(answer_client=object(), store=qa_store),
+            team_kb_audit=audit_store,
+        ),
+        base_url="http://127.0.0.1:8901",
+    )
+    adm_hdr = {"X-Admin-Request": "1"}
+
+    with TestClient(create_app(config_path)) as gw:
+        # 1. Worker syncs sanitized models to Gateway.
+        sync = server.GatewaySync(kb, "http://gw.test", "secret-token")
+        monkeypatch.setattr(
+            sync,
+            "_call",
+            lambda method, path, payload=None: (
+                gw.post(path, headers=gw_headers, json=payload).json()
+                if method == "POST"
+                else gw.get(path, headers=gw_headers).json()
+            ),
+        )
+        sync.sync_once()
+        summary = admin.get("/api/summary").json()
+        assert [m["model"] for m in summary["team_kb_models"]["models"]] == ["gpt-6.2-sol", "deepseek-v4.1-flash"]
+        assert 'id="wiki-models-form"' in admin.get("/").text
+
+        # 2. Admin rejects disabling every model, then switches priority + disables stalling primary.
+        bad = admin.put("/api/team-kb/models", headers=adm_hdr, json={
+            "models": [
+                {"model": "gpt-6.2-sol", "priority": 100, "enabled": False},
+                {"model": "deepseek-v4.1-flash", "priority": 115, "enabled": False},
+            ],
+        })
+        assert bad.status_code == 400
+        saved = admin.put("/api/team-kb/models", headers=adm_hdr, json={
+            "models": [
+                {"model": "gpt-6.2-sol", "priority": 90, "enabled": False},
+                {"model": "deepseek-v4.1-flash", "priority": 120, "enabled": True},
+            ],
+        })
+        assert saved.status_code == 200 and saved.json()["desired_version"] == 1
+
+        # 3. Next Worker sync pulls overrides, updates ai.json preserving secrets, and hot-reloads kb.ai.
+        sync.sync_once()
+        assert [m["model"] for m in kb.ai.models] == ["deepseek-v4.1-flash"]
+        assert kb.sanitized_models() == [
+            {"model": "deepseek-v4.1-flash", "priority": 120, "enabled": True},
+            {"model": "gpt-6.2-sol", "priority": 90, "enabled": False},
+        ]
+        reloaded_raw = json.loads(ai_path.read_text(encoding="utf-8"))
+        by_name = {m["model"]: m for m in reloaded_raw["models"]}
+        assert by_name["gpt-6.2-sol"]["api_key"] == "secret-1"
+        assert by_name["deepseek-v4.1-flash"]["api_key"] == "secret-2"
+        after = admin.get("/api/team-kb/models").json()
+        assert after["applied_version"] == 1 and after["desired_version"] == 1

@@ -149,6 +149,7 @@ def create_admin_app(
         if team_kb_audit is not None:
             result["team_kb_audit_open"] = team_kb_audit.count_open()
             result["team_kb_audit_notify_chats"] = team_kb_audit.get_notify_chats()
+            result["team_kb_models"] = team_kb_audit.get_model_config()
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
@@ -344,6 +345,24 @@ def create_admin_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         logger.info("team kb audit notify_chats updated count=%s operator=%s", len(chats), request.state.operator)
         return {"notify_chats": chats}
+
+    @app.get("/api/team-kb/models")
+    async def get_team_kb_models() -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        return team_kb_audit.get_model_config()
+
+    @app.put("/api/team-kb/models")
+    async def set_team_kb_models(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        try:
+            config = team_kb_audit.set_model_overrides(payload.get("models"))
+        except AuditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("team kb models updated count=%s desired_version=%s operator=%s",
+                    len(config["models"]), config["desired_version"], request.state.operator)
+        return config
 
     @app.post("/api/team-kb/audit/items/{item_id}/decision")
     async def decide_team_kb_audit_item(item_id: int, payload: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -1046,6 +1065,16 @@ _INDEX_HTML = r"""<!doctype html>
           </form>
         </details>
       </div>
+      <div id="wiki-models-control" hidden style="margin-top:8px">
+        <details>
+          <summary>Wiki 模型配置 <span class="hint" id="wiki-models-badge"></span></summary>
+          <p class="mode-hint">按优先级从高到低调用，主模型卡顿 25 秒自动顺延。密钥保留在内网，修改后约 15 秒热生效。</p>
+          <form id="wiki-models-form">
+            <div id="wiki-models-list" style="display:grid;gap:6px;margin:8px 0"></div>
+            <button type="submit" class="btn primary">保存模型配置</button>
+          </form>
+        </details>
+      </div>
     </div>
     <fieldset class="mode" id="mode" disabled>
       <legend>查询类操作成功后</legend>
@@ -1235,6 +1264,9 @@ function loadSummary() {
     if (summaryRequest === request && !auditNotifySaving && Array.isArray(summary.team_kb_audit_notify_chats)) {
       $("#audit-notify-control").hidden = false;
       if (!auditNotifyLoaded) setAuditNotifyChats(summary.team_kb_audit_notify_chats);
+    }
+    if (summaryRequest === request && !wikiModelsSaving && summary.team_kb_models) {
+      renderWikiModels(summary.team_kb_models);
     }
   }).catch(() => { if (summaryRequest === request) summaryRequest = null; });
 }
@@ -1768,6 +1800,32 @@ function setAuditNotifyChats(chats) {
   if (auditInput) auditInput.value = list.join(", ");
   auditNotifyLoaded = true;
 }
+let wikiModelsLoaded = false;
+let wikiModelsSaving = false;
+function renderWikiModels(cfg, { force = false } = {}) {
+  const box = $("#wiki-models-control");
+  const models = Array.isArray(cfg?.models) ? cfg.models : [];
+  if (!models.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const active = models.find((m) => m.enabled !== false);
+  const pending = Number(cfg.desired_version || 0) > Number(cfg.applied_version || 0);
+  $("#wiki-models-badge").textContent = active
+    ? `（首选：${active.model}${pending ? " · 同步中…" : ""}）`
+    : "（无启用模型）";
+  if (wikiModelsLoaded && !force) return;
+  $("#wiki-models-list").innerHTML = models.map((m) => `
+    <div class="wiki-model-row" data-model="${esc(m.model)}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label style="display:flex;align-items:center;gap:6px;min-width:190px;font-family:var(--mono);font-size:12px">
+        <input type="checkbox" class="wm-enabled" ${m.enabled !== false ? "checked" : ""}>
+        <span>${esc(m.model)}</span>
+      </label>
+      <label style="font-size:12px;color:var(--muted)">优先级
+        <input type="number" class="wm-prio" value="${Number(m.priority ?? 0)}" min="-1000" max="10000" style="width:74px">
+      </label>
+      <button type="button" class="btn wm-top" style="padding:2px 8px;font-size:12px">置顶</button>
+    </div>`).join("");
+  wikiModelsLoaded = true;
+}
 let routingMode = null;
 let routingSaving = false;
 let routingGroupsLoaded = false;
@@ -2084,6 +2142,40 @@ $("#audit-notify-form").onsubmit = async (event) => {
     toast(`保存失败：${err.message}`, true);
   } finally {
     auditNotifySaving = false;
+    button.disabled = false;
+    summaryRequest = null;
+    loadSummary();
+  }
+};
+$("#wiki-models-list").addEventListener("click", (event) => {
+  const btn = event.target.closest(".wm-top");
+  if (!btn) return;
+  const rows = [...document.querySelectorAll("#wiki-models-list .wiki-model-row")];
+  const maxPrio = Math.max(0, ...rows.map((r) => Number(r.querySelector(".wm-prio").value) || 0));
+  const row = btn.closest(".wiki-model-row");
+  row.querySelector(".wm-enabled").checked = true;
+  row.querySelector(".wm-prio").value = String(maxPrio + 5);
+});
+$("#wiki-models-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (wikiModelsSaving) return;
+  const form = event.currentTarget;
+  const button = form.querySelector("button[type=submit]");
+  const models = [...document.querySelectorAll("#wiki-models-list .wiki-model-row")].map((row) => ({
+    model: row.dataset.model,
+    enabled: row.querySelector(".wm-enabled").checked,
+    priority: Number(row.querySelector(".wm-prio").value || 0),
+  }));
+  wikiModelsSaving = true;
+  button.disabled = true;
+  try {
+    const res = await api("PUT", "/api/team-kb/models", { models });
+    renderWikiModels(res, { force: true });
+    toast("模型配置已保存，约 15 秒内同步到内网生效。");
+  } catch (err) {
+    toast(`保存失败：${err.message}`, true);
+  } finally {
+    wikiModelsSaving = false;
     button.disabled = false;
     summaryRequest = null;
     loadSummary();

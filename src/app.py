@@ -615,6 +615,22 @@ def _add_gateway_worker_routes(
         require_team_kb_questions(authorization, x_feishu_worker_id)
         return {"items": qa_store.team_kb_sync_items() if qa_store is not None else []}
 
+    @app.post("/internal/team-kb/models", include_in_schema=False)
+    async def sync_team_kb_models(
+        payload: dict[str, Any],
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Receive sanitized Wiki model roster from JKS and return pending admin overrides."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"desired_version": 0, "overrides": []}
+        try:
+            applied = int(payload.get("applied_version") or 0)
+            return team_kb_audit.save_reported_models(payload.get("items") or [], applied_version=applied)
+        except AuditError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/internal/team-kb/nightly-queue", include_in_schema=False)
     async def get_team_kb_nightly_queue(
         since: Optional[int] = None,

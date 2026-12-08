@@ -194,6 +194,132 @@ class TeamKbAuditStore:
             ).fetchall()
         return [self._row_to_item(row) for row in rows]
 
+    @staticmethod
+    def _clean_model_items(raw_items: Any, *, require_one_enabled: bool = False) -> list[dict[str, Any]]:
+        if not isinstance(raw_items, list):
+            raise AuditError("models must be a list")
+        cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in raw_items[:30]:
+            if not isinstance(entry, dict):
+                raise AuditError("each model entry must be an object")
+            name = str(entry.get("model") or "").strip()[:120]
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            try:
+                priority = int(entry.get("priority", 0))
+            except (TypeError, ValueError) as exc:
+                raise AuditError(f"模型 {name} 优先级必须是整数") from exc
+            if not -1000 <= priority <= 10000:
+                raise AuditError(f"模型 {name} 优先级须在 -1000 到 10000 之间")
+            enabled = bool(entry.get("enabled", True))
+            cleaned.append({"model": name, "priority": priority, "enabled": enabled})
+        if require_one_enabled and cleaned and not any(m["enabled"] for m in cleaned):
+            raise AuditError("至少保留一个启用的模型")
+        cleaned.sort(key=lambda m: (-int(m["priority"]), m["model"]))
+        return cleaned
+
+    def save_reported_models(
+        self,
+        items: Any,
+        *,
+        applied_version: int = 0,
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        ts = int(time.time()) if now is None else int(now)
+        cleaned = self._clean_model_items(items, require_one_enabled=False)
+        with closing(self._connect()) as conn, conn:
+            ctrl = {
+                row["key"]: row["value"]
+                for row in conn.execute(
+                    "SELECT key, value FROM team_kb_audit_control WHERE key IN "
+                    "('model_overrides', 'model_overrides_version', 'model_applied_version')"
+                )
+            }
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('reported_models', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(cleaned, ensure_ascii=False),),
+            )
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('reported_models_at', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(ts),),
+            )
+            cur_applied = max(int(ctrl.get("model_applied_version") or 0), max(0, int(applied_version)))
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_applied_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(cur_applied),),
+            )
+        desired_version = int(ctrl.get("model_overrides_version") or 0)
+        try:
+            overrides = json.loads(ctrl.get("model_overrides") or "[]")
+        except (ValueError, TypeError):
+            overrides = []
+        return {
+            "desired_version": desired_version,
+            "overrides": overrides if isinstance(overrides, list) else [],
+        }
+
+    def get_model_config(self) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            ctrl = {
+                row["key"]: row["value"]
+                for row in conn.execute(
+                    "SELECT key, value FROM team_kb_audit_control WHERE key IN "
+                    "('reported_models', 'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
+                )
+            }
+        try:
+            reported = json.loads(ctrl.get("reported_models") or "[]")
+        except (ValueError, TypeError):
+            reported = []
+        try:
+            overrides = json.loads(ctrl.get("model_overrides") or "[]")
+        except (ValueError, TypeError):
+            overrides = []
+        desired_version = int(ctrl.get("model_overrides_version") or 0)
+        applied_version = int(ctrl.get("model_applied_version") or 0)
+        reported_at = int(ctrl.get("reported_models_at") or 0)
+        models = [dict(m) for m in reported if isinstance(m, dict)]
+        if desired_version > applied_version and isinstance(overrides, list):
+            by_name = {str(o.get("model") or ""): o for o in overrides if isinstance(o, dict)}
+            for m in models:
+                ov = by_name.get(str(m.get("model") or ""))
+                if ov:
+                    m["priority"] = int(ov.get("priority", m.get("priority", 0)))
+                    m["enabled"] = bool(ov.get("enabled", True))
+            models.sort(key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")))
+        return {
+            "models": models,
+            "desired_version": desired_version,
+            "applied_version": applied_version,
+            "reported_at": reported_at,
+        }
+
+    def set_model_overrides(self, items: Any, *, now: Optional[int] = None) -> dict[str, Any]:
+        cleaned = self._clean_model_items(items, require_one_enabled=True)
+        if not cleaned:
+            raise AuditError("请至少保留一个模型配置")
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT value FROM team_kb_audit_control WHERE key = 'model_overrides_version'"
+            ).fetchone()
+            next_version = int(row["value"] or 0) + 1 if row else 1
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_overrides', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(cleaned, ensure_ascii=False),),
+            )
+            conn.execute(
+                "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_overrides_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(next_version),),
+            )
+        return self.get_model_config()
+
     def is_run_requested(self) -> bool:
         with closing(self._connect()) as conn:
             row = conn.execute(

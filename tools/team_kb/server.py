@@ -159,6 +159,8 @@ class KnowledgeBase:
         self.lock = threading.Lock()
         self.cards: Optional["CardWorker"] = None  # set when an AI is configured
         self.ai: Optional["cards.CardAI"] = None  # answers Feishu questions; None = list the best features only
+        self.ai_config_path: Optional[Path] = None
+        self._ai_lock = threading.Lock()
         self._on_index_loaded = None
         self._tools_lock = threading.Lock()
         self._wiki_tools = None
@@ -182,6 +184,71 @@ class KnowledgeBase:
         self.index.load()
         if self._on_index_loaded is not None:
             self._on_index_loaded()
+
+    def sanitized_models(self) -> List[Dict]:
+        """Return model names, priorities, and enabled flags without leaking keys or URLs."""
+        ai = self.ai
+        if ai is None:
+            return []
+        roster = getattr(ai, "all_models", None) or getattr(ai, "models", None) or []
+        return [
+            {
+                "model": str(m.get("model") or ""),
+                "priority": int(m.get("priority", 0)),
+                "enabled": m.get("enabled", True) is not False,
+            }
+            for m in roster
+            if m.get("model")
+        ]
+
+    def apply_model_overrides(self, overrides: List[Dict]) -> bool:
+        """Apply priority / enabled updates to ``ai_config_path`` and hot-reload ``kb.ai``."""
+        if not overrides or self.ai_config_path is None or not self.ai_config_path.is_file():
+            return False
+        by_name = {
+            str(o.get("model") or ""): o
+            for o in overrides
+            if isinstance(o, dict) and str(o.get("model") or "").strip()
+        }
+        if not by_name:
+            return False
+        with self._ai_lock:
+            raw = self.ai_config_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            entries = data.get("models")
+            if not isinstance(entries, list):
+                return False
+            changed = False
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                spec = by_name.get(str(entry.get("model") or ""))
+                if not spec:
+                    continue
+                new_prio = int(spec.get("priority", entry.get("priority", 0)))
+                new_enabled = bool(spec.get("enabled", True))
+                if entry.get("priority") != new_prio or (entry.get("enabled", True) is not False) != new_enabled:
+                    entry["priority"] = new_prio
+                    entry["enabled"] = new_enabled
+                    changed = True
+            if changed:
+                tmp = self.ai_config_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                tmp.replace(self.ai_config_path)
+            new_ai = cards.CardAI.from_file(str(self.ai_config_path))
+            if new_ai is not None:
+                self.ai = new_ai
+                if self.cards is not None:
+                    self.cards.ai = new_ai
+                logger.warning("team-kb AI models updated: %s", [
+                    (m.get("model"), m.get("priority"), m.get("enabled", True) is not False)
+                    for m in new_ai.all_models
+                ])
+        return changed
 
     def groups(self) -> Tuple[str, ...]:
         try:
@@ -594,6 +661,8 @@ class GatewaySync(threading.Thread):
         self._features_digest = ""
         self._features_warned = False
         self._qa_sync_warned = False
+        self._models_warned = False
+        self._applied_model_version = 0
 
     def run(self) -> None:
         while True:
@@ -638,6 +707,26 @@ class GatewaySync(threading.Thread):
                 if not self._qa_sync_warned:
                     logger.warning("qa-sync failed (retrying each sync): %s", exc)
                 self._qa_sync_warned = True
+        if self.kb.ai is not None:
+            try:
+                resp = self._call("POST", "/internal/team-kb/models", {
+                    "items": self.kb.sanitized_models(),
+                    "applied_version": self._applied_model_version,
+                })
+                self._models_warned = False
+                desired_ver = int(resp.get("desired_version") or 0)
+                overrides = resp.get("overrides") or []
+                if desired_ver > self._applied_model_version and isinstance(overrides, list) and overrides:
+                    self.kb.apply_model_overrides(overrides)
+                    self._applied_model_version = desired_ver
+                    self._call("POST", "/internal/team-kb/models", {
+                        "items": self.kb.sanitized_models(),
+                        "applied_version": self._applied_model_version,
+                    })
+            except RuntimeError as exc:
+                if not self._models_warned:
+                    logger.warning("model config sync failed (retrying each sync): %s", exc)
+                self._models_warned = True
 
     def _call(self, method: str, path: str, payload: Optional[Dict] = None) -> Dict:
         return gateway_request(self.base_url, self.token, method, path, payload)
@@ -1050,6 +1139,7 @@ def main() -> None:
     gateway = _gateway_settings(args.agent_config)
     ai = cards.CardAI.from_file(args.ai_config)
     kb.ai = ai
+    kb.ai_config_path = Path(args.ai_config) if args.ai_config else None
     agent_pool = None
     if gateway and ai is not None and ai.wiki_engine == "pi":
         from wiki_tools import Embeddings
