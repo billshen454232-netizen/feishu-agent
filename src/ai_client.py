@@ -224,6 +224,22 @@ class PoolAIClient:
         raise errors[-1]
 
 
+class SwitchableAIClient:
+    """Delegating AI client wrapper so Gateway roles can hot-swap models cleanly."""
+
+    def __init__(self, inner: AIClient) -> None:
+        self._inner = inner
+
+    def set_client(self, inner: AIClient) -> None:
+        self._inner = inner
+
+    async def generate(self, history: list[dict[str, str]], user_message: str) -> str:
+        return await self._inner.generate(history, user_message)
+
+    async def generate_with_provenance(self, history: list[dict[str, str]], user_message: str) -> AIGeneration:
+        return await generate_with_provenance(self._inner, history, user_message)
+
+
 def create_ai_client(
     config,
     http_client: httpx.AsyncClient | None = None,

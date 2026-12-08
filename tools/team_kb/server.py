@@ -185,12 +185,8 @@ class KnowledgeBase:
         if self._on_index_loaded is not None:
             self._on_index_loaded()
 
-    def sanitized_models(self) -> List[Dict]:
-        """Return model names, priorities, and enabled flags without leaking keys or URLs."""
-        ai = self.ai
-        if ai is None:
-            return []
-        roster = getattr(ai, "all_models", None) or getattr(ai, "models", None) or []
+    @staticmethod
+    def _sanitize_list(roster: List[Dict]) -> List[Dict]:
         return [
             {
                 "model": str(m.get("model") or ""),
@@ -201,24 +197,56 @@ class KnowledgeBase:
             if m.get("model")
         ]
 
-    def apply_model_overrides(self, overrides: List[Dict]) -> bool:
-        """Apply priority / enabled updates to ``ai_config_path`` and hot-reload ``kb.ai``."""
+    def sanitized_models(self) -> List[Dict]:
+        """Return main model names, priorities, and enabled flags without leaking keys or URLs."""
+        ai = self.ai
+        if ai is None:
+            return []
+        roster = getattr(ai, "all_models", None) or getattr(ai, "models", None) or []
+        return self._sanitize_list(roster)
+
+    def sanitized_model_pools(self) -> Dict:
+        """Return sanitized rosters for all Wiki AI pools (main, subagents, nightly_audit, embedding)."""
+        ai = self.ai
+        if ai is None:
+            return {"pools": {"main": [], "subagents": [], "nightly_audit": []}, "embedding_model": ""}
+        sub = getattr(ai, "pi_subagents", None)
+        sub_roster = (getattr(sub, "all_models", None) or getattr(sub, "_models", None) or []) if sub is not None else []
+        na = getattr(ai, "pi_nightly_audit", None) or {}
+        na_roster = na.get("all_models") or na.get("models") or []
+        emb = getattr(ai, "pi_embedding", None) or {}
+        return {
+            "pools": {
+                "main": self.sanitized_models(),
+                "subagents": self._sanitize_list(list(sub_roster)),
+                "nightly_audit": self._sanitize_list(list(na_roster)),
+            },
+            "embedding_model": str(emb.get("model") or ""),
+        }
+
+    def apply_model_overrides(self, overrides) -> bool:
+        """Apply priority / enabled updates to ``ai_config_path`` across pools and hot-reload ``kb.ai``."""
         if not overrides or self.ai_config_path is None or not self.ai_config_path.is_file():
             return False
-        by_name = {
-            str(o.get("model") or ""): o
-            for o in overrides
-            if isinstance(o, dict) and str(o.get("model") or "").strip()
-        }
-        if not by_name:
+        if isinstance(overrides, list):
+            pool_overrides = {"main": overrides}
+        elif isinstance(overrides, dict):
+            pool_overrides = {
+                key: val for key, val in overrides.items()
+                if key in ("main", "subagents", "nightly_audit") and isinstance(val, list)
+            }
+        else:
             return False
-        with self._ai_lock:
-            raw = self.ai_config_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-            entries = data.get("models")
-            if not isinstance(entries, list):
-                return False
-            changed = False
+        if not pool_overrides:
+            return False
+
+        def apply_entries(entries: List[Dict], spec_list: List[Dict]) -> bool:
+            by_name = {
+                str(o.get("model") or ""): o
+                for o in spec_list
+                if isinstance(o, dict) and str(o.get("model") or "").strip()
+            }
+            updated = False
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
@@ -230,7 +258,21 @@ class KnowledgeBase:
                 if entry.get("priority") != new_prio or (entry.get("enabled", True) is not False) != new_enabled:
                     entry["priority"] = new_prio
                     entry["enabled"] = new_enabled
-                    changed = True
+                    updated = True
+            return updated
+
+        with self._ai_lock:
+            old_ai = self.ai
+            raw = self.ai_config_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            changed = False
+            if "main" in pool_overrides and isinstance(data.get("models"), list):
+                changed |= apply_entries(data["models"], pool_overrides["main"])
+            pi_cfg = data.get("pi") if isinstance(data.get("pi"), dict) else {}
+            if "subagents" in pool_overrides and isinstance((pi_cfg.get("subagents") or {}).get("models"), list):
+                changed |= apply_entries(pi_cfg["subagents"]["models"], pool_overrides["subagents"])
+            if "nightly_audit" in pool_overrides and isinstance((pi_cfg.get("nightly_audit") or {}).get("models"), list):
+                changed |= apply_entries(pi_cfg["nightly_audit"]["models"], pool_overrides["nightly_audit"])
             if changed:
                 tmp = self.ai_config_path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -239,15 +281,22 @@ class KnowledgeBase:
                 except OSError:
                     pass
                 tmp.replace(self.ai_config_path)
-            new_ai = cards.CardAI.from_file(str(self.ai_config_path))
+            existing_sub = getattr(old_ai, "pi_subagents", None) if old_ai is not None else None
+            new_ai = cards.CardAI.from_file(str(self.ai_config_path), init_subagents=(existing_sub is None))
             if new_ai is not None:
+                if existing_sub is not None:
+                    sub_models = [
+                        m for m in ((pi_cfg.get("subagents") or {}).get("models") or [])
+                        if isinstance(m, dict) and m.get("api_key") and m.get("model")
+                        and str(m.get("base_url") or "").startswith(("http://", "https://"))
+                    ]
+                    if sub_models:
+                        existing_sub.update_models(sub_models)
+                    new_ai.pi_subagents = existing_sub
                 self.ai = new_ai
                 if self.cards is not None:
                     self.cards.ai = new_ai
-                logger.warning("team-kb AI models updated: %s", [
-                    (m.get("model"), m.get("priority"), m.get("enabled", True) is not False)
-                    for m in new_ai.all_models
-                ])
+                logger.warning("team-kb AI pools updated: %s", self.sanitized_model_pools())
         return changed
 
     def groups(self) -> Tuple[str, ...]:
@@ -709,18 +758,24 @@ class GatewaySync(threading.Thread):
                 self._qa_sync_warned = True
         if self.kb.ai is not None:
             try:
+                payload = self.kb.sanitized_model_pools()
                 resp = self._call("POST", "/internal/team-kb/models", {
-                    "items": self.kb.sanitized_models(),
+                    "items": payload["pools"]["main"],
+                    "pools": payload["pools"],
+                    "embedding_model": payload["embedding_model"],
                     "applied_version": self._applied_model_version,
                 })
                 self._models_warned = False
                 desired_ver = int(resp.get("desired_version") or 0)
-                overrides = resp.get("overrides") or []
-                if desired_ver > self._applied_model_version and isinstance(overrides, list) and overrides:
+                overrides = resp.get("overrides")
+                if desired_ver > self._applied_model_version and overrides:
                     self.kb.apply_model_overrides(overrides)
                     self._applied_model_version = desired_ver
+                    after = self.kb.sanitized_model_pools()
                     self._call("POST", "/internal/team-kb/models", {
-                        "items": self.kb.sanitized_models(),
+                        "items": after["pools"]["main"],
+                        "pools": after["pools"],
+                        "embedding_model": after["embedding_model"],
                         "applied_version": self._applied_model_version,
                     })
             except RuntimeError as exc:

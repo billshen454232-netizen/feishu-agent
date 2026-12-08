@@ -339,3 +339,146 @@ def test_wiki_model_roster_sync_and_hot_reload(monkeypatch, tmp_path):
         assert by_name["deepseek-v4.1-flash"]["api_key"] == "secret-2"
         after = admin.get("/api/team-kb/models").json()
         assert after["applied_version"] == 1 and after["desired_version"] == 1
+
+
+def test_wiki_multi_pool_models_and_gateway_hot_reload(monkeypatch, tmp_path):
+    ai_path = tmp_path / "team-kb.ai.json"
+    ai_path.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "models": [
+            {"model": "gpt-6.2-sol", "base_url": "http://127.0.0.1:8317/v1", "api_key": "secret-1", "priority": 110},
+            {"model": "deepseek-v4.1-flash", "base_url": "https://api.example.com/v1", "api_key": "secret-2", "priority": 100},
+        ],
+        "pi": {
+            "subagents": {
+                "max_workers": 2,
+                "models": [
+                    {"model": "MiniMax-M3.1-Flash", "base_url": "https://api.example.com/v1", "api_key": "sub-1"},
+                    {"model": "gpt-6-luna", "base_url": "http://127.0.0.1:8317/v1", "api_key": "sub-2"},
+                ],
+            },
+            "nightly_audit": {"models": []},
+            "embedding": {"model": "bge-m3"},
+        },
+    }), encoding="utf-8")
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root)
+    kb.index.load()
+    kb.ai_config_path = ai_path
+    import cards  # noqa: E402
+    kb.ai = cards.CardAI.from_file(str(ai_path))
+    sub_pool_before = kb.ai.pi_subagents
+    assert sub_pool_before is not None
+
+    gw_config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    base_model = {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "gw-secret"}
+    gw_config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {
+            "pools": {
+                "fast": {"strategy": "random", "models": [dict(base_model, model="gpt-6-luna")]},
+                "strong": {"strategy": "fallback", "models": [dict(base_model, model="gpt-5.6-terra")]},
+            },
+            "routing": {"planning": "fast", "chat": "fast", "interpretation": "strong"},
+        },
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+
+    class _FakeRoleClient:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        async def generate(self, _history, _user_message) -> str:
+            return self.tag
+
+        async def generate_with_provenance(self, _history, _user_message):
+            from src.ai_client import AIGeneration
+            return AIGeneration(self.tag, self.tag, False)
+
+    monkeypatch.setattr("src.app.create_ai_client", lambda pool: _FakeRoleClient(pool.models[0].model))
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: _SpyFeishuClient())
+
+    from src.ai_client import SwitchableAIClient
+    from src.app import _GatewayAIController
+    from src.config import load_config
+
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    qa_store = QaStore(db_path)
+    qa_store.initialize()
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+
+    init_cfg = load_config(gw_config_path)
+    planning_wrapper = SwitchableAIClient(_FakeRoleClient(init_cfg.ai_for("planning").models[0].model))
+    gw_ctrl = _GatewayAIController(gw_config_path, {"planning": [planning_wrapper], "chat": [], "interpretation": []})
+    admin = TestClient(
+        create_admin_app(
+            rep_store,
+            qa_service=QaService(answer_client=object(), store=qa_store),
+            team_kb_audit=audit_store,
+            gateway_ai=gw_ctrl,
+        ),
+        base_url="http://127.0.0.1:8901",
+    )
+    adm_hdr = {"X-Admin-Request": "1"}
+
+    with TestClient(create_app(gw_config_path)) as gw:
+        sync = server.GatewaySync(kb, "http://gw.test", "secret-token")
+        monkeypatch.setattr(
+            sync,
+            "_call",
+            lambda method, path, payload=None: (
+                gw.post(path, headers=gw_headers, json=payload).json()
+                if method == "POST"
+                else gw.get(path, headers=gw_headers).json()
+            ),
+        )
+        sync.sync_once()
+        summary = admin.get("/api/summary").json()
+        assert summary["team_kb_models"]["embedding_model"] == "bge-m3"
+        assert [m["model"] for m in summary["team_kb_models"]["pools"]["subagents"]] == [
+            "MiniMax-M3.1-Flash", "gpt-6-luna"
+        ]
+        assert summary["gateway_models"]["routing"]["planning"] == "fast"
+        assert "gw-secret" not in json.dumps(summary)
+
+        # Admin reorders subagents pool + switches Gateway planning role -> strong.
+        wiki_resp = admin.put("/api/team-kb/models", headers=adm_hdr, json={
+            "pools": {
+                "main": [
+                    {"model": "gpt-6.2-sol", "priority": 110, "enabled": True},
+                    {"model": "deepseek-v4.1-flash", "priority": 100, "enabled": True},
+                ],
+                "subagents": [
+                    {"model": "MiniMax-M3.1-Flash", "priority": 80, "enabled": False},
+                    {"model": "gpt-6-luna", "priority": 120, "enabled": True},
+                ],
+                "nightly_audit": [],
+            },
+        })
+        assert wiki_resp.status_code == 200
+        sync.sync_once()
+        # ResearchPool instance is reused in-place with updated model roster + secrets intact.
+        assert kb.ai.pi_subagents is sub_pool_before
+        assert [m["model"] for m in kb.ai.pi_subagents._models] == ["gpt-6-luna"]
+        assert [m["model"] for m in kb.ai.pi_subagents.all_models] == ["gpt-6-luna", "MiniMax-M3.1-Flash"]
+        reloaded_wiki = json.loads(ai_path.read_text(encoding="utf-8"))
+        assert {m["model"]: m["api_key"] for m in reloaded_wiki["pi"]["subagents"]["models"]} == {
+            "MiniMax-M3.1-Flash": "sub-1",
+            "gpt-6-luna": "sub-2",
+        }
+
+        import asyncio
+        assert asyncio.run(planning_wrapper.generate([], "hi")) == "gpt-6-luna"
+        gw_resp = admin.put("/api/gateway/models", headers=adm_hdr, json={
+            "routing": {"planning": "strong"},
+        })
+        assert gw_resp.status_code == 200
+        assert gw_resp.json()["routing"]["planning"] == "strong"
+        assert asyncio.run(planning_wrapper.generate([], "hi")) == "gpt-5.6-terra"

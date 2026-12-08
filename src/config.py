@@ -595,9 +595,26 @@ def _load_pool_entry(
     merged.update(own_defaults)
     merged.update(provider="openai_compatible", base_url="x", api_key="x", model="x")
     shared = _load_ai_model(merged, section="{}.defaults".format(section))
+    ranked_entries: list[tuple[int, int, Any]] = []
+    for index, item in enumerate(models_raw):
+        if isinstance(item, dict):
+            if "enabled" in item and not isinstance(item["enabled"], bool):
+                raise ConfigError("{}.models[{}].enabled 必须是布尔值".format(section, index))
+            if item.get("enabled", True) is False:
+                continue
+            raw_prio = item.get("priority", 0)
+            if isinstance(raw_prio, bool) or not isinstance(raw_prio, int):
+                raise ConfigError("{}.models[{}].priority 必须是整数".format(section, index))
+            priority = raw_prio
+        else:
+            priority = 0
+        ranked_entries.append((priority, index, item))
+    if not ranked_entries:
+        raise ConfigError("{}.models 至少保留一个启用模型".format(section))
+    ranked_entries.sort(key=lambda entry: (-entry[0], entry[1]))
     models = tuple(
         _load_ai_model(item, section="{}.models[{}]".format(section, index), defaults=shared)
-        for index, item in enumerate(models_raw)
+        for _prio, index, item in ranked_entries
     )
     return AIPoolConfig(strategy=strategy, models=models)
 
@@ -843,3 +860,178 @@ def load_config(path: str | Path = "config/config.json") -> AppConfig:
         gmt_origins=configured_gmt_origins,
     )
     return config
+
+
+def _sanitize_gateway_pool_models(models_raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(models_raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    total = len(models_raw)
+    for idx, item in enumerate(models_raw):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("model") or "").strip()
+        if not name:
+            continue
+        prio = item.get("priority")
+        priority = prio if isinstance(prio, int) and not isinstance(prio, bool) else max(10, (total - idx) * 10 + 50)
+        result.append({
+            "model": name,
+            "enabled": bool(item.get("enabled", True)),
+            "priority": priority,
+        })
+    result.sort(key=lambda m: (-int(m["priority"]), m["model"]))
+    return result
+
+
+def describe_gateway_ai(config_path: str | Path) -> dict[str, Any]:
+    """Return sanitized Gateway AI pool & routing metadata (no secrets/URLs)."""
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    ai = raw.get("ai")
+    if not isinstance(ai, dict):
+        return {"mode": "single", "routing": {}, "pools": {}, "strategies": list(AI_POOL_STRATEGIES)}
+    if "pools" in ai and isinstance(ai["pools"], dict) and ai["pools"]:
+        pools_out: dict[str, Any] = {}
+        shared_timeout = (ai.get("defaults") or {}).get("timeout_seconds") if isinstance(ai.get("defaults"), dict) else None
+        for name, entry in ai["pools"].items():
+            if not isinstance(entry, dict):
+                continue
+            own_timeout = (entry.get("defaults") or {}).get("timeout_seconds") if isinstance(entry.get("defaults"), dict) else None
+            pools_out[str(name)] = {
+                "strategy": str(entry.get("strategy", "random")),
+                "timeout_seconds": own_timeout if own_timeout is not None else shared_timeout,
+                "models": _sanitize_gateway_pool_models(entry.get("models") or []),
+            }
+        first_pool = next(iter(pools_out), "")
+        raw_routing = ai.get("routing") if isinstance(ai.get("routing"), dict) else {}
+        default_pool = str(raw_routing.get("default") or first_pool)
+        routing_out = {role: str(raw_routing.get(role) or default_pool) for role in AI_ROLES}
+        return {
+            "mode": "pools",
+            "routing": routing_out,
+            "pools": pools_out,
+            "strategies": list(AI_POOL_STRATEGIES),
+        }
+    if "models" in ai and isinstance(ai["models"], list):
+        pools_out = {
+            "default": {
+                "strategy": str(ai.get("strategy", "fallback")),
+                "timeout_seconds": (ai.get("defaults") or {}).get("timeout_seconds") if isinstance(ai.get("defaults"), dict) else None,
+                "models": _sanitize_gateway_pool_models(ai["models"]),
+            }
+        }
+        return {
+            "mode": "single",
+            "routing": {role: "default" for role in AI_ROLES},
+            "pools": pools_out,
+            "strategies": list(AI_POOL_STRATEGIES),
+        }
+    return {
+        "mode": "single",
+        "routing": {role: "default" for role in AI_ROLES},
+        "pools": {
+            "default": {
+                "strategy": "fallback",
+                "timeout_seconds": ai.get("timeout_seconds"),
+                "models": [{"model": str(ai.get("model") or ""), "enabled": True, "priority": 100}] if ai.get("model") else [],
+            }
+        },
+        "strategies": list(AI_POOL_STRATEGIES),
+    }
+
+
+def _apply_pool_patch(pool_entry: dict[str, Any], patch: Any, *, pool_name: str) -> None:
+    if not isinstance(patch, dict):
+        raise ConfigError(f"pools.{pool_name} 必须是 JSON 对象")
+    if "strategy" in patch:
+        strategy = str(patch["strategy"])
+        if strategy not in AI_POOL_STRATEGIES:
+            raise ConfigError(f"pools.{pool_name}.strategy 必须是 {' / '.join(AI_POOL_STRATEGIES)} 之一")
+        pool_entry["strategy"] = strategy
+    if "models" in patch:
+        updates_raw = patch["models"]
+        if not isinstance(updates_raw, list):
+            raise ConfigError(f"pools.{pool_name}.models 必须是数组")
+        existing = pool_entry.get("models")
+        if not isinstance(existing, list) or not existing:
+            raise ConfigError(f"pools.{pool_name} 不支持修改模型列表")
+        by_name: dict[str, tuple[int, dict[str, Any]]] = {}
+        for idx, item in enumerate(existing):
+            if isinstance(item, dict) and str(item.get("model") or "") not in by_name:
+                by_name[str(item.get("model") or "")] = (idx, dict(item))
+        seen: set[str] = set()
+        for entry in updates_raw:
+            if not isinstance(entry, dict):
+                raise ConfigError(f"pools.{pool_name}.models 每项必须是对象")
+            name = str(entry.get("model") or "").strip()
+            if not name or name not in by_name or name in seen:
+                continue
+            seen.add(name)
+            idx, updated = by_name[name]
+            prio = entry.get("priority", 0)
+            if isinstance(prio, bool) or not isinstance(prio, int) or not (-1000 <= prio <= 10000):
+                raise ConfigError(f"模型 {name} 优先级须在 -1000 到 10000 之间的整数")
+            updated["enabled"] = bool(entry.get("enabled", True))
+            updated["priority"] = prio
+            by_name[name] = (idx, updated)
+        merged_list = [pair[1] for pair in sorted(by_name.values(), key=lambda pair: (-int(pair[1].get("priority", 0)), pair[0]))]
+        if not any(bool(m.get("enabled", True)) for m in merged_list):
+            raise ConfigError(f"模型池 {pool_name} 至少保留一个启用模型")
+        pool_entry["models"] = merged_list
+
+
+def update_gateway_ai(config_path: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate, atomically write, and return updated Gateway AI configuration."""
+    import copy
+    import os
+    import tempfile
+
+    path = Path(config_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("ai"), dict):
+        raise ConfigError("当前 config.json 缺少 ai 对象配置")
+    if not isinstance(payload, dict):
+        raise ConfigError("请求体必须是 JSON 对象")
+
+    candidate = copy.deepcopy(raw)
+    ai = candidate["ai"]
+
+    if "pools" in ai and isinstance(ai["pools"], dict):
+        if "routing" in payload:
+            routing_patch = payload["routing"]
+            if not isinstance(routing_patch, dict):
+                raise ConfigError("routing 必须是 JSON 对象")
+            allowed_roles = (*AI_ROLES, "default")
+            routing_target = ai.setdefault("routing", {})
+            for role, pool_name in routing_patch.items():
+                if role not in allowed_roles:
+                    raise ConfigError(f"不支持的用途 {role!r}")
+                if not isinstance(pool_name, str) or pool_name not in ai["pools"]:
+                    raise ConfigError(f"目标模型池 {pool_name!r} 不存在")
+                routing_target[role] = pool_name
+        if "pools" in payload:
+            pools_patch = payload["pools"]
+            if not isinstance(pools_patch, dict):
+                raise ConfigError("pools 必须是 JSON 对象")
+            for pool_name, patch in pools_patch.items():
+                if pool_name not in ai["pools"] or not isinstance(ai["pools"][pool_name], dict):
+                    raise ConfigError(f"模型池 {pool_name!r} 不存在")
+                _apply_pool_patch(ai["pools"][pool_name], patch, pool_name=pool_name)
+    elif "models" in ai and isinstance(ai["models"], list):
+        if "pools" in payload and isinstance(payload["pools"], dict) and "default" in payload["pools"]:
+            _apply_pool_patch(ai, payload["pools"]["default"], pool_name="default")
+    else:
+        raise ConfigError("单模型静态配置暂不支持网页热切换，请升级为 pools 结构")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(candidate, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        load_config(tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return describe_gateway_ai(path)

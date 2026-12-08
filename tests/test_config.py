@@ -530,3 +530,76 @@ def test_legacy_ai_config_serves_every_role(tmp_path):
 def test_ai_role_pools_reject_invalid_shapes(tmp_path, ai_section, match):
     with pytest.raises(ConfigError, match=match):
         load_config(_write_ai(tmp_path, ai_section))
+
+
+def test_ai_pool_filters_disabled_and_sorts_by_priority(tmp_path):
+    cfg = load_config(_write_ai(tmp_path, {
+        "strategy": "fallback",
+        "models": [
+            _ai_model(model="low", priority=10),
+            _ai_model(model="off", priority=999, enabled=False),
+            _ai_model(model="top", priority=100, enabled=True),
+        ],
+    }))
+    assert [m.model for m in cfg.ai.models] == ["top", "low"]
+
+    with pytest.raises(ConfigError, match="至少保留一个启用模型"):
+        load_config(_write_ai(tmp_path, {
+            "models": [_ai_model(model="off", enabled=False)],
+        }))
+
+
+def test_describe_and_update_gateway_ai_preserves_secrets(tmp_path):
+    from src.config import describe_gateway_ai, update_gateway_ai
+
+    path = _write_ai(tmp_path, {
+        "defaults": {"temperature": 0.3, "timeout_seconds": 20},
+        "pools": {
+            "fast": {
+                "strategy": "random",
+                "models": [
+                    _ai_model(model="luna", api_key="secret-luna"),
+                    _ai_model(model="flash", api_key="secret-flash"),
+                ],
+            },
+            "strong": {
+                "strategy": "fallback",
+                "models": [_ai_model(model="terra", api_key="secret-terra")],
+            },
+        },
+        "routing": {"planning": "fast", "chat": "fast", "interpretation": "strong"},
+    })
+
+    initial = describe_gateway_ai(path)
+    assert initial["mode"] == "pools"
+    assert initial["routing"] == {"planning": "fast", "chat": "fast", "interpretation": "strong"}
+    assert "api_key" not in json.dumps(initial)
+    assert "base_url" not in json.dumps(initial)
+
+    updated = update_gateway_ai(path, {
+        "routing": {"planning": "strong", "chat": "fast", "interpretation": "strong"},
+        "pools": {
+            "fast": {
+                "strategy": "fallback",
+                "models": [
+                    {"model": "luna", "enabled": False, "priority": 50},
+                    {"model": "flash", "enabled": True, "priority": 120},
+                ],
+            },
+        },
+    })
+    assert updated["routing"]["planning"] == "strong"
+    assert updated["pools"]["fast"]["strategy"] == "fallback"
+    assert [m["model"] for m in updated["pools"]["fast"]["models"]] == ["flash", "luna"]
+
+    reloaded = load_config(path)
+    assert reloaded.ai_for("planning").models[0].model == "terra"
+    assert [m.model for m in reloaded.ai_for("chat").models] == ["flash"]
+    assert reloaded.ai_for("chat").models[0].api_key == "secret-flash"
+
+    with pytest.raises(ConfigError, match="至少保留一个启用模型"):
+        update_gateway_ai(path, {
+            "pools": {"strong": {"models": [{"model": "terra", "enabled": False, "priority": 10}]}},
+        })
+    # Failed update leaves config.json untouched.
+    assert load_config(path).ai_for("planning").models[0].model == "terra"

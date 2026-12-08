@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .access_auth import AccessDenied, CloudflareAccessVerifier
+from .config import ConfigError
 from .hotfix_thresholds import ThresholdError, ThresholdStore, review_threshold
 from .plan_board import PlanError, PlanStore
 from .plan_page import PLAN_HTML
@@ -88,6 +89,7 @@ def create_admin_app(
     team_kb_reviews: TeamKbReviewStore | None = None,
     team_kb_audit: TeamKbAuditStore | None = None,
     wiki_chat_routing_available: bool = False,
+    gateway_ai: Any | None = None,
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -153,6 +155,8 @@ def create_admin_app(
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
+        if gateway_ai is not None:
+            result["gateway_models"] = gateway_ai.get()
         return result
 
     @app.get("/api/patterns")
@@ -357,12 +361,31 @@ def create_admin_app(
         if team_kb_audit is None:
             raise HTTPException(status_code=404, detail="team kb audit unavailable")
         try:
-            config = team_kb_audit.set_model_overrides(payload.get("models"))
+            target = payload["pools"] if "pools" in payload else payload.get("models")
+            config = team_kb_audit.set_model_overrides(target)
         except AuditError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         logger.info("team kb models updated count=%s desired_version=%s operator=%s",
                     len(config["models"]), config["desired_version"], request.state.operator)
         return config
+
+    @app.get("/api/gateway/models")
+    async def get_gateway_models() -> dict[str, Any]:
+        if gateway_ai is None:
+            raise HTTPException(status_code=404, detail="gateway models unavailable")
+        return gateway_ai.get()
+
+    @app.put("/api/gateway/models")
+    async def set_gateway_models(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if gateway_ai is None:
+            raise HTTPException(status_code=404, detail="gateway models unavailable")
+        try:
+            updated = gateway_ai.update(payload)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("gateway models updated routing=%s operator=%s",
+                    updated.get("routing"), request.state.operator)
+        return updated
 
     @app.post("/api/team-kb/audit/items/{item_id}/decision")
     async def decide_team_kb_audit_item(item_id: int, payload: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -1067,12 +1090,22 @@ _INDEX_HTML = r"""<!doctype html>
       </div>
       <div id="wiki-models-control" hidden style="margin-top:8px">
         <details>
-          <summary>Wiki 模型配置 <span class="hint" id="wiki-models-badge"></span></summary>
-          <p class="mode-hint">按优先级从高到低调用，主模型卡顿 25 秒自动顺延。密钥保留在内网，修改后约 15 秒热生效。</p>
-          <form id="wiki-models-form">
-            <div id="wiki-models-list" style="display:grid;gap:6px;margin:8px 0"></div>
-            <button type="submit" class="btn primary">保存模型配置</button>
-          </form>
+          <summary>全站模型配置 <span class="hint" id="wiki-models-badge"></span></summary>
+          <div style="display:grid;gap:12px;margin-top:8px">
+            <form id="gateway-models-form" hidden style="border-top:1px solid var(--line);padding-top:8px">
+              <div style="font-weight:600;font-size:13px">Gateway 入口模型（对话 / AI 规划 / 结果解读）</div>
+              <p class="mode-hint">修改后直接写入 config.json 并实时热生效，无需重启服务；密钥与接口地址保留在服务端。</p>
+              <div id="gateway-models-body" style="display:grid;gap:8px;margin:8px 0"></div>
+              <button type="submit" class="btn primary">保存 Gateway 模型</button>
+            </form>
+            <form id="wiki-models-form" hidden style="border-top:1px solid var(--line);padding-top:8px">
+              <div style="font-weight:600;font-size:13px">Wiki 内网模型（知识库问答 / 查证子代理 / 夜间巡检）</div>
+              <p class="mode-hint">按优先级从高到低调用（子代理按负载轮询），主模型卡顿 25 秒自动顺延。密钥保留在内网，修改约 15 秒热生效。</p>
+              <div id="wiki-models-list" style="display:grid;gap:8px;margin:8px 0"></div>
+              <div id="wiki-embedding-note" class="hint" hidden style="margin-bottom:8px"></div>
+              <button type="submit" class="btn primary">保存 Wiki 模型</button>
+            </form>
+          </div>
         </details>
       </div>
     </div>
@@ -1265,8 +1298,8 @@ function loadSummary() {
       $("#audit-notify-control").hidden = false;
       if (!auditNotifyLoaded) setAuditNotifyChats(summary.team_kb_audit_notify_chats);
     }
-    if (summaryRequest === request && !wikiModelsSaving && summary.team_kb_models) {
-      renderWikiModels(summary.team_kb_models);
+    if (summaryRequest === request && !wikiModelsSaving && !gatewayModelsSaving && (summary.team_kb_models || summary.gateway_models)) {
+      renderAllModels(summary.team_kb_models, summary.gateway_models);
     }
   }).catch(() => { if (summaryRequest === request) summaryRequest = null; });
 }
@@ -1802,29 +1835,132 @@ function setAuditNotifyChats(chats) {
 }
 let wikiModelsLoaded = false;
 let wikiModelsSaving = false;
-function renderWikiModels(cfg, { force = false } = {}) {
-  const box = $("#wiki-models-control");
-  const models = Array.isArray(cfg?.models) ? cfg.models : [];
-  if (!models.length) { box.hidden = true; return; }
-  box.hidden = false;
-  const active = models.find((m) => m.enabled !== false);
-  const pending = Number(cfg.desired_version || 0) > Number(cfg.applied_version || 0);
-  $("#wiki-models-badge").textContent = active
-    ? `（首选：${active.model}${pending ? " · 同步中…" : ""}）`
-    : "（无启用模型）";
-  if (wikiModelsLoaded && !force) return;
-  $("#wiki-models-list").innerHTML = models.map((m) => `
-    <div class="wiki-model-row" data-model="${esc(m.model)}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+let gatewayModelsLoaded = false;
+let gatewayModelsSaving = false;
+let lastWikiModelsCfg = null;
+let lastGatewayModelsCfg = null;
+
+function renderModelRows(poolKey, models) {
+  return (models || []).map((m) => `
+    <div class="wiki-model-row" data-pool="${esc(poolKey)}" data-model="${esc(m.model)}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <label style="display:flex;align-items:center;gap:6px;min-width:190px;font-family:var(--mono);font-size:12px">
         <input type="checkbox" class="wm-enabled" ${m.enabled !== false ? "checked" : ""}>
         <span>${esc(m.model)}</span>
       </label>
-      <label style="font-size:12px;color:var(--muted)">优先级
+      <label style="font-size:12px;color:var(--ink-3)">优先级
         <input type="number" class="wm-prio" value="${Number(m.priority ?? 0)}" min="-1000" max="10000" style="width:74px">
       </label>
       <button type="button" class="btn wm-top" style="padding:2px 8px;font-size:12px">置顶</button>
     </div>`).join("");
-  wikiModelsLoaded = true;
+}
+
+function collectPoolRows(container, selectorPrefix = "") {
+  const pools = {};
+  container.querySelectorAll(`${selectorPrefix}[data-pool-block]`).forEach((block) => {
+    const key = block.dataset.poolBlock;
+    const rows = [...block.querySelectorAll(`.wiki-model-row[data-pool="${key}"]`)].map((row) => ({
+      model: row.dataset.model,
+      enabled: row.querySelector(".wm-enabled").checked,
+      priority: Number(row.querySelector(".wm-prio").value || 0),
+    }));
+    if (rows.length || block.dataset.keepEmpty === "1") pools[key] = rows;
+  });
+  return pools;
+}
+
+function updateModelsBadge() {
+  const parts = [];
+  if (lastGatewayModelsCfg?.routing) {
+    const r = lastGatewayModelsCfg.routing;
+    parts.push(lastGatewayModelsCfg.mode === "pools"
+      ? `Gateway: ${r.planning}/${r.chat}/${r.interpretation}`
+      : `Gateway: ${(lastGatewayModelsCfg.pools?.default?.models?.find((m) => m.enabled !== false) || {}).model || "single"}`);
+  }
+  const wikiPools = lastWikiModelsCfg?.pools || (lastWikiModelsCfg?.models ? { main: lastWikiModelsCfg.models } : {});
+  const mainActive = (wikiPools.main || []).find((m) => m.enabled !== false);
+  const subActive = (wikiPools.subagents || []).filter((m) => m.enabled !== false).length;
+  if (mainActive) {
+    const pending = Number(lastWikiModelsCfg.desired_version || 0) > Number(lastWikiModelsCfg.applied_version || 0);
+    parts.push(`Wiki 主模型: ${mainActive.model}${subActive ? ` · 子代理 ${subActive} 个` : ""}${pending ? " · 同步中…" : ""}`);
+  }
+  $("#wiki-models-badge").textContent = parts.length ? `（${parts.join(" | ")}）` : "";
+}
+
+function renderAllModels(wikiCfg, gwCfg, { forceWiki = false, forceGw = false } = {}) {
+  if (wikiCfg) lastWikiModelsCfg = wikiCfg;
+  if (gwCfg) lastGatewayModelsCfg = gwCfg;
+
+  const box = $("#wiki-models-control");
+  const hasGw = Boolean(lastGatewayModelsCfg?.pools && Object.keys(lastGatewayModelsCfg.pools).length);
+  const wikiPools = lastWikiModelsCfg?.pools || (lastWikiModelsCfg?.models?.length ? { main: lastWikiModelsCfg.models } : {});
+  const hasWiki = Boolean((wikiPools.main || []).length || (wikiPools.subagents || []).length || (wikiPools.nightly_audit || []).length);
+  if (!hasGw && !hasWiki) { box.hidden = true; return; }
+  box.hidden = false;
+  updateModelsBadge();
+
+  const gwForm = $("#gateway-models-form");
+  gwForm.hidden = !hasGw;
+  if (hasGw && (!gatewayModelsLoaded || forceGw)) {
+    const pools = lastGatewayModelsCfg.pools || {};
+    const poolNames = Object.keys(pools);
+    const roleMeta = [["planning", "AI 规划 (planning)"], ["chat", "日常对话 (chat)"], ["interpretation", "日志解读 (interpretation)"]];
+    const routingHtml = lastGatewayModelsCfg.mode === "pools" ? `
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+        ${roleMeta.map(([role, label]) => `
+          <label style="font-size:12px">${label}
+            <select class="gw-route" data-role="${role}" style="margin-left:4px">
+              ${poolNames.map((pn) => `<option value="${esc(pn)}" ${lastGatewayModelsCfg.routing?.[role] === pn ? "selected" : ""}>${esc(pn)}</option>`).join("")}
+            </select>
+          </label>`).join("")}
+      </div>` : "";
+    const strategies = lastGatewayModelsCfg.strategies || ["random", "fallback"];
+    const poolsHtml = poolNames.map((pn) => {
+      const p = pools[pn];
+      const tmo = p.timeout_seconds ? ` · 超时 ${p.timeout_seconds}s` : "";
+      return `
+        <div data-pool-block="${esc(pn)}" style="padding:6px 8px;background:var(--paper);border-radius:6px;display:grid;gap:6px">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px">
+            <strong>池: ${esc(pn)}</strong>
+            <label>调度策略
+              <select class="gw-strategy" data-pool="${esc(pn)}">
+                ${strategies.map((s) => `<option value="${esc(s)}" ${p.strategy === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
+              </select>
+            </label>
+            <span class="hint">${esc(tmo)}</span>
+          </div>
+          ${renderModelRows(pn, p.models || [])}
+        </div>`;
+    }).join("");
+    $("#gateway-models-body").innerHTML = routingHtml + poolsHtml;
+    gatewayModelsLoaded = true;
+  }
+
+  const wikiForm = $("#wiki-models-form");
+  wikiForm.hidden = !hasWiki;
+  if (hasWiki && (!wikiModelsLoaded || forceWiki)) {
+    const poolLabels = [
+      ["main", "主问答模型 (main)", "按优先级从高到低尝试"],
+      ["subagents", "查证子代理 (subagents)", "高优先与启用模型参与并发查证轮询"],
+      ["nightly_audit", "夜间巡检 (nightly_audit)", "未单独配置时自动复用「查证子代理」池"],
+    ];
+    $("#wiki-models-list").innerHTML = poolLabels.map(([key, title, hint]) => {
+      const list = wikiPools[key] || [];
+      if (!list.length && key !== "nightly_audit") return "";
+      const body = list.length
+        ? renderModelRows(key, list)
+        : `<div class="hint" style="font-size:12px">当前未单独配置，自动复用「查证子代理 (subagents)」模型池。</div>`;
+      return `
+        <div data-pool-block="${key}" data-keep-empty="${key === "nightly_audit" ? "1" : "0"}" style="padding:6px 8px;background:var(--paper);border-radius:6px;display:grid;gap:6px">
+          <div style="font-size:12px"><strong>${title}</strong> <span class="hint">${hint}</span></div>
+          ${body}
+        </div>`;
+    }).join("");
+    const emb = lastWikiModelsCfg?.embedding_model || "";
+    const embNote = $("#wiki-embedding-note");
+    embNote.hidden = !emb;
+    if (emb) embNote.textContent = `向量检索模型（只读）：${emb}（更换需内网全量重建向量索引）`;
+    wikiModelsLoaded = true;
+  }
 }
 let routingMode = null;
 let routingSaving = false;
@@ -2147,31 +2283,62 @@ $("#audit-notify-form").onsubmit = async (event) => {
     loadSummary();
   }
 };
-$("#wiki-models-list").addEventListener("click", (event) => {
+$("#wiki-models-control").addEventListener("click", (event) => {
   const btn = event.target.closest(".wm-top");
   if (!btn) return;
-  const rows = [...document.querySelectorAll("#wiki-models-list .wiki-model-row")];
-  const maxPrio = Math.max(0, ...rows.map((r) => Number(r.querySelector(".wm-prio").value) || 0));
   const row = btn.closest(".wiki-model-row");
+  const block = row?.closest("[data-pool-block]");
+  if (!row || !block) return;
+  const rows = [...block.querySelectorAll(".wiki-model-row")];
+  const maxPrio = Math.max(0, ...rows.map((r) => Number(r.querySelector(".wm-prio").value) || 0));
   row.querySelector(".wm-enabled").checked = true;
   row.querySelector(".wm-prio").value = String(maxPrio + 5);
 });
+$("#gateway-models-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (gatewayModelsSaving) return;
+  const form = event.currentTarget;
+  const button = form.querySelector("button[type=submit]");
+  const routing = {};
+  form.querySelectorAll(".gw-route").forEach((sel) => { routing[sel.dataset.role] = sel.value; });
+  const rawPools = collectPoolRows(form);
+  const pools = {};
+  form.querySelectorAll("[data-pool-block]").forEach((block) => {
+    const key = block.dataset.poolBlock;
+    const strategySel = block.querySelector(".gw-strategy");
+    pools[key] = {
+      strategy: strategySel ? strategySel.value : "fallback",
+      models: rawPools[key] || [],
+    };
+  });
+  const payload = Object.keys(routing).length ? { routing, pools } : { pools };
+  gatewayModelsSaving = true;
+  button.disabled = true;
+  try {
+    const res = await api("PUT", "/api/gateway/models", payload);
+    renderAllModels(null, res, { forceGw: true });
+    toast("Gateway 模型配置已保存并实时热生效。");
+  } catch (err) {
+    toast(`保存失败：${err.message}`, true);
+  } finally {
+    gatewayModelsSaving = false;
+    button.disabled = false;
+    summaryRequest = null;
+    loadSummary();
+  }
+};
 $("#wiki-models-form").onsubmit = async (event) => {
   event.preventDefault();
   if (wikiModelsSaving) return;
   const form = event.currentTarget;
   const button = form.querySelector("button[type=submit]");
-  const models = [...document.querySelectorAll("#wiki-models-list .wiki-model-row")].map((row) => ({
-    model: row.dataset.model,
-    enabled: row.querySelector(".wm-enabled").checked,
-    priority: Number(row.querySelector(".wm-prio").value || 0),
-  }));
+  const pools = collectPoolRows(form);
   wikiModelsSaving = true;
   button.disabled = true;
   try {
-    const res = await api("PUT", "/api/team-kb/models", { models });
-    renderWikiModels(res, { force: true });
-    toast("模型配置已保存，约 15 秒内同步到内网生效。");
+    const res = await api("PUT", "/api/team-kb/models", { pools });
+    renderAllModels(res, null, { forceWiki: true });
+    toast("Wiki 模型配置已保存，约 15 秒内同步到内网生效。");
   } catch (err) {
     toast(`保存失败：${err.message}`, true);
   } finally {

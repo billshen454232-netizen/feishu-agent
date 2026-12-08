@@ -220,15 +220,44 @@ class TeamKbAuditStore:
         cleaned.sort(key=lambda m: (-int(m["priority"]), m["model"]))
         return cleaned
 
+    @classmethod
+    def _clean_model_pools(
+        cls,
+        raw_pools: Any,
+        *,
+        fallback_items: Any = None,
+        require_one_enabled: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        pool_names = ("main", "subagents", "nightly_audit")
+        if raw_pools is None:
+            return {
+                "main": cls._clean_model_items(fallback_items or [], require_one_enabled=require_one_enabled),
+                "subagents": [],
+                "nightly_audit": [],
+            }
+        if not isinstance(raw_pools, dict):
+            raise AuditError("pools must be an object")
+        cleaned: dict[str, list[dict[str, Any]]] = {}
+        for name in pool_names:
+            if name in raw_pools:
+                cleaned[name] = cls._clean_model_items(raw_pools[name], require_one_enabled=require_one_enabled)
+            else:
+                cleaned[name] = []
+        return cleaned
+
     def save_reported_models(
         self,
-        items: Any,
+        items: Any = None,
         *,
         applied_version: int = 0,
+        pools: Any = None,
+        embedding_model: str = "",
         now: Optional[int] = None,
     ) -> dict[str, Any]:
         ts = int(time.time()) if now is None else int(now)
-        cleaned = self._clean_model_items(items, require_one_enabled=False)
+        cleaned_pools = self._clean_model_pools(pools, fallback_items=items, require_one_enabled=False)
+        cleaned_main = cleaned_pools["main"]
+        clean_embed = str(embedding_model or "").strip()[:120]
         with closing(self._connect()) as conn, conn:
             ctrl = {
                 row["key"]: row["value"]
@@ -237,16 +266,17 @@ class TeamKbAuditStore:
                     "('model_overrides', 'model_overrides_version', 'model_applied_version')"
                 )
             }
-            conn.execute(
-                "INSERT INTO team_kb_audit_control(key, value) VALUES ('reported_models', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps(cleaned, ensure_ascii=False),),
-            )
-            conn.execute(
-                "INSERT INTO team_kb_audit_control(key, value) VALUES ('reported_models_at', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(ts),),
-            )
+            for key, value in (
+                ("reported_models", json.dumps(cleaned_main, ensure_ascii=False)),
+                ("reported_model_pools", json.dumps(cleaned_pools, ensure_ascii=False)),
+                ("reported_embedding_model", clean_embed),
+                ("reported_models_at", str(ts)),
+            ):
+                conn.execute(
+                    "INSERT INTO team_kb_audit_control(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, value),
+                )
             cur_applied = max(int(ctrl.get("model_applied_version") or 0), max(0, int(applied_version)))
             conn.execute(
                 "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_applied_version', ?) "
@@ -258,10 +288,26 @@ class TeamKbAuditStore:
             overrides = json.loads(ctrl.get("model_overrides") or "[]")
         except (ValueError, TypeError):
             overrides = []
+        if not isinstance(overrides, (list, dict)):
+            overrides = []
         return {
             "desired_version": desired_version,
-            "overrides": overrides if isinstance(overrides, list) else [],
+            "overrides": overrides,
         }
+
+    @staticmethod
+    def _merge_override_list(reported: list[dict[str, Any]], override_list: Any) -> list[dict[str, Any]]:
+        merged = [dict(m) for m in reported if isinstance(m, dict)]
+        if not isinstance(override_list, list):
+            return merged
+        by_name = {str(o.get("model") or ""): o for o in override_list if isinstance(o, dict)}
+        for m in merged:
+            ov = by_name.get(str(m.get("model") or ""))
+            if ov:
+                m["priority"] = int(ov.get("priority", m.get("priority", 0)))
+                m["enabled"] = bool(ov.get("enabled", True))
+        merged.sort(key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")))
+        return merged
 
     def get_model_config(self) -> dict[str, Any]:
         with closing(self._connect()) as conn:
@@ -269,13 +315,18 @@ class TeamKbAuditStore:
                 row["key"]: row["value"]
                 for row in conn.execute(
                     "SELECT key, value FROM team_kb_audit_control WHERE key IN "
-                    "('reported_models', 'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
+                    "('reported_models', 'reported_model_pools', 'reported_embedding_model', "
+                    "'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
                 )
             }
         try:
-            reported = json.loads(ctrl.get("reported_models") or "[]")
+            reported_pools_raw = json.loads(ctrl.get("reported_model_pools") or "null")
         except (ValueError, TypeError):
-            reported = []
+            reported_pools_raw = None
+        try:
+            reported_main_raw = json.loads(ctrl.get("reported_models") or "[]")
+        except (ValueError, TypeError):
+            reported_main_raw = []
         try:
             overrides = json.loads(ctrl.get("model_overrides") or "[]")
         except (ValueError, TypeError):
@@ -283,26 +334,45 @@ class TeamKbAuditStore:
         desired_version = int(ctrl.get("model_overrides_version") or 0)
         applied_version = int(ctrl.get("model_applied_version") or 0)
         reported_at = int(ctrl.get("reported_models_at") or 0)
-        models = [dict(m) for m in reported if isinstance(m, dict)]
-        if desired_version > applied_version and isinstance(overrides, list):
-            by_name = {str(o.get("model") or ""): o for o in overrides if isinstance(o, dict)}
-            for m in models:
-                ov = by_name.get(str(m.get("model") or ""))
-                if ov:
-                    m["priority"] = int(ov.get("priority", m.get("priority", 0)))
-                    m["enabled"] = bool(ov.get("enabled", True))
-            models.sort(key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")))
+        embedding_model = str(ctrl.get("reported_embedding_model") or "")
+        if isinstance(reported_pools_raw, dict):
+            pools = {
+                name: [dict(m) for m in (reported_pools_raw.get(name) or []) if isinstance(m, dict)]
+                for name in ("main", "subagents", "nightly_audit")
+            }
+        else:
+            pools = {
+                "main": [dict(m) for m in reported_main_raw if isinstance(m, dict)],
+                "subagents": [],
+                "nightly_audit": [],
+            }
+        if desired_version > applied_version:
+            if isinstance(overrides, list):
+                pools["main"] = self._merge_override_list(pools["main"], overrides)
+            elif isinstance(overrides, dict):
+                for name in ("main", "subagents", "nightly_audit"):
+                    if name in overrides:
+                        pools[name] = self._merge_override_list(pools[name], overrides[name])
         return {
-            "models": models,
+            "pools": pools,
+            "models": pools["main"],
+            "embedding_model": embedding_model,
             "desired_version": desired_version,
             "applied_version": applied_version,
             "reported_at": reported_at,
         }
 
-    def set_model_overrides(self, items: Any, *, now: Optional[int] = None) -> dict[str, Any]:
-        cleaned = self._clean_model_items(items, require_one_enabled=True)
-        if not cleaned:
-            raise AuditError("请至少保留一个模型配置")
+    def set_model_overrides(self, items_or_pools: Any, *, now: Optional[int] = None) -> dict[str, Any]:
+        if isinstance(items_or_pools, dict):
+            cleaned_payload: Any = self._clean_model_pools(items_or_pools, require_one_enabled=True)
+            if not any(cleaned_payload.values()):
+                raise AuditError("请至少保留一个模型配置")
+        elif isinstance(items_or_pools, list):
+            cleaned_payload = self._clean_model_items(items_or_pools, require_one_enabled=True)
+            if not cleaned_payload:
+                raise AuditError("请至少保留一个模型配置")
+        else:
+            raise AuditError("models must be a list or pool map")
         with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT value FROM team_kb_audit_control WHERE key = 'model_overrides_version'"
@@ -311,7 +381,7 @@ class TeamKbAuditStore:
             conn.execute(
                 "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_overrides', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps(cleaned, ensure_ascii=False),),
+                (json.dumps(cleaned_payload, ensure_ascii=False),),
             )
             conn.execute(
                 "INSERT INTO team_kb_audit_control(key, value) VALUES ('model_overrides_version', ?) "

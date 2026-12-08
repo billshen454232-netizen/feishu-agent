@@ -21,14 +21,25 @@ DEFAULT_SUBAGENT_MAX_TOOL_CALLS = 4
 
 class ResearchPool:
     def __init__(self, models, max_parallel, timeout, max_tool_calls=DEFAULT_SUBAGENT_MAX_TOOL_CALLS):
-        self._models = tuple(models)
-        self._active = [0] * len(models)
+        self.all_models = tuple(models)
+        enabled = [m for m in self.all_models if m.get("enabled", True) is not False] or list(self.all_models)
+        self._models = tuple(enabled)
+        self._active = [0] * len(self._models)
         self._next = 0
         self._lock = Lock()
         self._timeout = timeout
         self._max_tool_calls = max_tool_calls
         self._executor = ThreadPoolExecutor(max_workers=max_parallel, thread_name_prefix="wiki-research")
         self._agent_pool = pi_qa.AgentPool(max_parallel)
+
+    def update_models(self, models) -> None:
+        all_list = sorted(list(models), key=lambda m: int(m.get("priority", 0)), reverse=True)
+        enabled = [m for m in all_list if m.get("enabled", True) is not False] or all_list
+        with self._lock:
+            self.all_models = tuple(all_list)
+            self._models = tuple(enabled)
+            self._active = [0] * len(self._models)
+            self._next = 0
 
     @classmethod
     def from_config(cls, value):
@@ -68,7 +79,12 @@ class ResearchPool:
                 raise ValueError(f"{label}.models 中有不合法的 base_url")
             if "context_window" in model:
                 pi_context.settings_from_config({"context_window": model["context_window"], "reserve_tokens": 512})
-        return cls(models, parallel, timeout, max_calls) if models else None
+            if "priority" in model and type(model["priority"]) is not int:
+                raise ValueError(f"{label}.models[].priority 必须是整数")
+            if "enabled" in model and type(model["enabled"]) is not bool:
+                raise ValueError(f"{label}.models[].enabled 必须是布尔值")
+        sorted_models = sorted(models, key=lambda m: int(m.get("priority", 0)), reverse=True)
+        return cls(sorted_models, parallel, timeout, max_calls) if sorted_models else None
 
     @staticmethod
     def _parse_task(item):
@@ -123,12 +139,13 @@ class ResearchPool:
         if budget <= 0:
             return {"status": "timeout"}
         with self._lock:
-            size = len(self._models)
+            current_models = tuple(self._models)
+            size = len(current_models)
             order = [(self._next + offset) % size for offset in range(size)]
             index = min(order, key=self._active.__getitem__)
             self._active[index] += 1
             self._next = (index + 1) % size
-        models = [self._models[(index + offset) % size] for offset in range(size)]
+        models = [current_models[(index + offset) % size] for offset in range(size)]
         try:
             report = research(models, budget, task)
             logger.info("Pi subagent_done group=%s model=%s status=answered ms=%d",

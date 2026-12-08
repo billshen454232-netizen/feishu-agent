@@ -209,7 +209,7 @@ class CardAI:
         self._open = None if allow_redirects else build_opener(_NoRedirects()).open
 
     @classmethod
-    def from_file(cls, path: str) -> Optional["CardAI"]:
+    def from_file(cls, path: str, *, init_subagents: bool = True) -> Optional["CardAI"]:
         if not path or not Path(path).is_file():
             return None
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -259,7 +259,8 @@ class CardAI:
             ai.pi_system_prompt = prompt.strip()
         from pi_research import ResearchPool
 
-        ai.pi_subagents = ResearchPool.from_config(pi.get("subagents"))
+        if init_subagents:
+            ai.pi_subagents = ResearchPool.from_config(pi.get("subagents"))
         nightly = pi.get("nightly_audit")
         if nightly is not None:
             if not isinstance(nightly, dict):
@@ -287,9 +288,17 @@ class CardAI:
                 if isinstance(m, dict) and m.get("api_key") and m.get("model")
                 and str(m.get("base_url") or "").startswith(("http://", "https://"))
             ]
+            for m in valid_models:
+                if "priority" in m and type(m["priority"]) is not int:
+                    raise ValueError("ai.json 的 pi.nightly_audit.models[].priority 必须是整数")
+                if "enabled" in m and type(m["enabled"]) is not bool:
+                    raise ValueError("ai.json 的 pi.nightly_audit.models[].enabled 必须是布尔值")
+            valid_models.sort(key=lambda m: int(m.get("priority", 0)), reverse=True)
+            active_nightly = [m for m in valid_models if m.get("enabled", True) is not False]
             ai.pi_nightly_audit = {
                 "enabled": enabled, "hour": hour, "minute": minute,
-                "lookback_hours": lookback, "max_clusters": max_clusters, "models": valid_models,
+                "lookback_hours": lookback, "max_clusters": max_clusters,
+                "models": active_nightly or valid_models, "all_models": valid_models,
             }
         # A marked entry with missing fields must not trigger the legacy fallback.
         ai.wecom_tables_configured = any('wecom_tables' in model for model in entries)

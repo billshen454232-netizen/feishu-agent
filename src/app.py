@@ -5,6 +5,7 @@ import hmac
 import logging
 import os
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,8 +13,8 @@ from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Response
 
-from .ai_client import create_ai_client
-from .config import ConfigError, load_config
+from .ai_client import SwitchableAIClient, create_ai_client
+from .config import ConfigError, describe_gateway_ai, load_config, update_gateway_ai
 from .conversation import ConversationStore
 from .conversation_log import ConversationLog
 from .access_auth import CloudflareAccessVerifier
@@ -78,7 +79,15 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     qa_store = QaStore(config.job_queue.database_path)
     qa_store.initialize()
     conversations = ConversationStore(config.conversation.max_history_messages)
-    ai_client, planning_ai_client, interpretation_ai_client = _create_role_ai_clients(config)
+    raw_chat_client, raw_planning_client, raw_interp_client = _create_role_ai_clients(config)
+    ai_client = SwitchableAIClient(raw_chat_client)
+    planning_ai_client = SwitchableAIClient(raw_planning_client)
+    interpretation_ai_client = SwitchableAIClient(raw_interp_client)
+    ai_targets: dict[str, list[SwitchableAIClient]] = {
+        "chat": [ai_client],
+        "planning": [planning_ai_client],
+        "interpretation": [interpretation_ai_client],
+    }
     feishu_client = FeishuClient(config.feishu)
     job_queue = MessageJobQueue()
 
@@ -195,10 +204,15 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                 if config.admin.access_team_domain
                 else None
             )
+            admin_chat_client = SwitchableAIClient(create_ai_client(config.ai_for("chat")))
+            admin_curation_client = SwitchableAIClient(create_ai_client(config.ai_for("interpretation")))
+            admin_review_client = SwitchableAIClient(create_ai_client(config.ai_for("interpretation")))
+            ai_targets["chat"].append(admin_chat_client)
+            ai_targets["interpretation"].extend([admin_curation_client, admin_review_client])
             admin_qa = QaService(
                 # Separate clients: the review page runs its own event loop in another thread.
-                answer_client=create_ai_client(config.ai_for("chat")),
-                curation_client=create_ai_client(config.ai_for("interpretation")),
+                answer_client=admin_chat_client,
+                curation_client=admin_curation_client,
                 knowledge_base=script_knowledge_base,
                 capability_context=script_catalog.read_capability_context,
                 catalog_text=script_catalog.read,
@@ -207,6 +221,11 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             )
             plan_store = PlanStore(config.job_queue.database_path)
             plan_store.initialize()
+            gateway_ai_ctrl = (
+                _GatewayAIController(config_path, ai_targets)
+                if config.runtime.role == "gateway" and Path(config_path).is_file()
+                else None
+            )
             admin_server = AdminServer(
                 create_admin_app(
                     report_store,
@@ -214,12 +233,13 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     qa_service=admin_qa,
                     plan_store=plan_store,
                     threshold_store=threshold_store,
-                    review_client=create_ai_client(config.ai_for("interpretation")),
+                    review_client=admin_review_client,
                     route_store=route_store,
                     route_contracts=executable_contracts,
                     team_kb_reviews=team_kb_reviews,
                     team_kb_audit=team_kb_audit,
                     wiki_chat_routing_available=config.runtime.role == "gateway",
+                    gateway_ai=gateway_ai_ctrl,
                 ),
                 port=config.admin.port,
             )
@@ -255,6 +275,29 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             _add_duty_routes(app, duty_queries)
 
     return app
+
+
+class _GatewayAIController:
+    """Validate/persist Gateway AI config and hot-swap live role clients."""
+
+    def __init__(self, config_path: str | Path, targets: dict[str, list[SwitchableAIClient]]) -> None:
+        self._config_path = Path(config_path)
+        self._targets = targets
+        self._lock = threading.Lock()
+
+    def get(self) -> dict[str, Any]:
+        return describe_gateway_ai(self._config_path)
+
+    def update(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            result = update_gateway_ai(self._config_path, payload)
+            new_cfg = load_config(self._config_path)
+            for role, wrappers in self._targets.items():
+                pool = new_cfg.ai_for(role)
+                for wrapper in wrappers:
+                    wrapper.set_client(create_ai_client(pool))
+            logger.warning("gateway ai config reloaded routing=%s", result.get("routing"))
+            return result
 
 
 def _create_role_ai_clients(config: Any) -> tuple[Any, Any, Any]:
@@ -627,7 +670,12 @@ def _add_gateway_worker_routes(
             return {"desired_version": 0, "overrides": []}
         try:
             applied = int(payload.get("applied_version") or 0)
-            return team_kb_audit.save_reported_models(payload.get("items") or [], applied_version=applied)
+            return team_kb_audit.save_reported_models(
+                payload.get("items") or [],
+                applied_version=applied,
+                pools=payload.get("pools"),
+                embedding_model=str(payload.get("embedding_model") or ""),
+            )
         except AuditError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
