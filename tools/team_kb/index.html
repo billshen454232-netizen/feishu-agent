@@ -17,7 +17,7 @@
     .kb-results .kb-title { font-weight: 600; }
     .kb-results .kb-sub { color: #7f8c8d; font-size: 12px; }
     .kb-results h4 { margin: 10px 0 2px; font-size: 12px; color: #42b983; }
-    .kb-results mark, .kb-hit td { background: #fff3a8; }
+    .kb-results mark, .kb-hit, .kb-hit td { background: #fff3a8; }
     .kb-upload { display: block; margin: 0 15px 8px; padding: 6px; text-align: center; border: 1px solid #42b983; border-radius: 4px; color: #42b983; font-size: 13px; text-decoration: none; }
   </style>
 </head>
@@ -67,7 +67,7 @@
               });
             }
             if (d.rows.length) {
-              html += '<h4>用例（共 ' + d.row_total + ' 条匹配' + (d.row_total > d.rows.length ? '，显示前 ' + d.rows.length + ' 条' : '') + '）</h4>';
+              html += '<h4>匹配内容（共 ' + d.row_total + ' 条' + (d.row_total > d.rows.length ? '，显示前 ' + d.rows.length + ' 条' : '') + '）</h4>';
               d.rows.forEach(function (r) {
                 html += '<a href="' + href(r.path) + '" data-find="' + esc(r.find) + '"><span class="kb-title">' + esc(r.title) + '</span>'
                   + (r.level ? ' <span class="kb-sub">[' + esc(r.level) + ']</span>' : '')
@@ -91,12 +91,12 @@
         var find = sessionStorage.getItem('kb-find');
         if (!find) return;
         sessionStorage.removeItem('kb-find');
-        var cells = document.querySelectorAll('.markdown-section td');
-        for (var i = 0; i < cells.length; i++) {
-          if (cells[i].textContent.indexOf(find) >= 0) {
-            var row = cells[i].parentNode;
-            row.classList.add('kb-hit');
-            row.scrollIntoView({block: 'center'});
+        var targets = document.querySelectorAll('.markdown-section td, .markdown-section h2, .markdown-section h3, .markdown-section h4, .markdown-section li, .markdown-section p');
+        for (var i = 0; i < targets.length; i++) {
+          if (targets[i].textContent.indexOf(find) >= 0) {
+            var hit = targets[i].tagName === 'TD' ? targets[i].parentNode : targets[i];
+            hit.classList.add('kb-hit');
+            hit.scrollIntoView({block: 'center'});
             break;
           }
         }

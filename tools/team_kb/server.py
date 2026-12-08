@@ -100,7 +100,115 @@ class SearchIndex:
         logger.warning("search index loaded: %s features, %s rows", len(features), len(rows))
 
     @staticmethod
-    def _rows(rel: str, title: str, owner: str, body: str) -> List[Dict]:
+    def _clean_md_text(text: str) -> str:
+        text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        text = re.sub(r"`([^`]+)`", r"\1", text)
+        return re.sub(r"[ \t]+", " ", text).strip()
+
+    @classmethod
+    def _prose_rows(cls, rel: str, title: str, owner: str, body: str) -> List[Dict]:
+        rows: List[Dict] = []
+        lines = body.splitlines()
+        heading_stack: List[Tuple[int, str]] = []
+        buf: List[str] = []
+        buf_chars = 0
+        in_table = False
+        in_case_table = False
+        seen_first_h1 = False
+
+        def section_label() -> str:
+            if not heading_stack:
+                return ""
+            joined = " / ".join(h for _, h in heading_stack[-2:])
+            return joined if len(joined) <= 80 else heading_stack[-1][1][:80]
+
+        def flush_buf() -> None:
+            nonlocal buf, buf_chars
+            if not buf:
+                return
+            sec = section_label()
+            leaf = heading_stack[-1][1] if heading_stack else buf[0]
+            joined = " ".join(buf)
+            rows.append({
+                "path": rel,
+                "title": title,
+                "owner": owner,
+                "module": sec or "正文",
+                "level": "",
+                "item": joined[:160],
+                "expected": "",
+                "find": leaf[:40],
+                "_body": "\n".join(buf),
+                "_text": (title + " " + sec + " " + joined).lower(),
+            })
+            buf = []
+            buf_chars = 0
+
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if line.lstrip().startswith("|"):
+                if not in_table:
+                    flush_buf()
+                    in_table = True
+                    if idx + 1 < len(lines) and normalize.SEP.match(lines[idx + 1]):
+                        header_cells = normalize.cells(line)
+                        in_case_table = "预期结果" in header_cells
+                        continue
+                    in_case_table = False
+                if in_case_table or normalize.SEP.match(line):
+                    continue
+                cells = [cls._clean_md_text(c) for c in normalize.cells(line) if c.strip()]
+                if cells:
+                    sec = section_label()
+                    row_text = " | ".join(cells)
+                    anchor = next((c for c in cells if len(c) >= 2 and c != "-"), cells[0])
+                    rows.append({
+                        "path": rel,
+                        "title": title,
+                        "owner": owner,
+                        "module": sec or "正文表格",
+                        "level": "",
+                        "item": row_text[:160],
+                        "expected": "",
+                        "find": anchor[:40],
+                        "_text": (title + " " + sec + " " + row_text).lower(),
+                    })
+                continue
+
+            in_table = False
+            in_case_table = False
+
+            heading_match = re.match(r"^(#{1,4})[ \t]+(.+?)\s*$", stripped)
+            if heading_match:
+                flush_buf()
+                level = len(heading_match.group(1))
+                htext = cls._clean_md_text(heading_match.group(2))
+                if level == 1 and not seen_first_h1:
+                    seen_first_h1 = True
+                    continue
+                while heading_stack and heading_stack[-1][0] >= level:
+                    heading_stack.pop()
+                if htext:
+                    heading_stack.append((level, htext))
+                continue
+
+            if not stripped:
+                continue
+
+            clean = re.sub(r"^(?:[-*+]\s+|>\s+)", "", stripped)
+            clean = cls._clean_md_text(clean)
+            if not clean or re.match(r"^来源：.*本组\s*\d+\s*条", clean):
+                continue
+            if buf_chars + len(clean) > 1200 and buf:
+                flush_buf()
+            buf.append(clean)
+            buf_chars += len(clean) + 1
+
+        flush_buf()
+        return rows
+
+    @classmethod
+    def _rows(cls, rel: str, title: str, owner: str, body: str) -> List[Dict]:
         rows = []
         for record in normalize.case_records(body):
             item = record.get("测试项") or record.get("执行步骤") or ""
@@ -111,6 +219,8 @@ class SearchIndex:
                 "find": item[:40],
                 "_text": (title + " " + " ".join(record.values())).lower(),  # feature name counts too
             })
+        if not rows:
+            rows.extend(cls._prose_rows(rel, title, owner, body))
         return rows
 
     def search(self, query: str, limit: int = 40) -> Dict:
@@ -137,16 +247,34 @@ class SearchIndex:
                 features.append((value, feature))
         rows = []
         for row in self.rows:
-            value = score(row["_text"], row["title"].lower())
+            value = score(row["_text"], row["title"].lower(), row.get("module", "").lower())
             if value:
                 rows.append((value + {"P0": 3, "P1": 2, "P2": 1}.get(row["level"], 0), row))
         features.sort(key=lambda item: -item[0])
         rows.sort(key=lambda item: -item[0])
+
+        def format_row(row: Dict) -> Dict:
+            out = {k: v for k, v in row.items() if not k.startswith("_")}
+            body_text = row.get("_body")
+            if body_text and not all(t in out["module"].lower() for t in terms):
+                best_line = ""
+                best_hits = 0
+                for raw_line in body_text.splitlines():
+                    low = raw_line.lower()
+                    hits = sum(1 for t in terms if t in low)
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_line = raw_line
+                if best_line:
+                    out["item"] = best_line[:160]
+                    out["find"] = best_line[:40]
+            return out
+
         public = lambda item: {k: v for k, v in item.items() if not k.startswith("_")}  # noqa: E731
         return {
             "query": query, "terms": terms,
             "features": [public(f) for _, f in features[:10]],
-            "rows": [public(r) for _, r in rows[:limit]],
+            "rows": [format_row(r) for _, r in rows[:limit]],
             "row_total": len(rows),
         }
 

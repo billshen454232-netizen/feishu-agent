@@ -1099,3 +1099,46 @@ def test_wiki_agent_uses_fast_owner_path_without_calling_ai(tmp_path, monkeypatc
     assert "唐黎艳 在知识库里有 1 份用例：\n- 浮桥 用例集（赛季组，3 条）" == result["text"]
     store = server.pi_context.SessionStore(database, scope)
     assert len(store.history()["turns"]) == 1
+
+
+def test_search_indexes_non_case_markdown_headings_prose_and_tables_without_duplicating_cases(tmp_path):
+    kb = _kb(tmp_path)
+    (tmp_path / "groups.json").write_text(json.dumps(["系统组", "赛季组", "战斗组"], ensure_ascii=False), encoding="utf-8")
+    case_res = kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "唐黎艳",
+                          "files": [{"name": "浮桥用例集.md", "content": _b64(TABLE)}]})
+    assert case_res["ok"] and case_res["files"][0]["status"] == "added"
+    prose_doc = (
+        "# 三国谋定天下 全量武将与战法知识库\n\n"
+        "## 武将索引\n\n"
+        "### 武将：陆抗（吴 / S3 / 辅助）\n"
+        "- 定位：吴国辅助核心\n"
+        "- 自带战法：**文武兼资**，提升友军谋略伤害。\n\n"
+        "### 战法表\n"
+        "| 战法名 | 类型 | 效果 |\n"
+        "|---|---|---|\n"
+        "| 韬光养晦 | 指挥 | 谋略减伤 |\n"
+    )
+    prose_res = kb.upload({"uploader": "滕景霖", "group": "战斗组", "owner": "滕景霖",
+                           "files": [{"name": "全量知识库.md", "content": _b64(prose_doc)}]})
+    assert prose_res["ok"] and prose_res["files"][0]["status"] == "added"
+
+    case_hits = kb.index.search("提示需要同盟")
+    assert case_hits["row_total"] == 1 and case_hits["rows"][0]["expected"] == "提示需要同盟"
+
+    hero_hits = kb.index.search("陆抗")
+    assert hero_hits["row_total"] >= 1
+    assert "陆抗" in hero_hits["rows"][0]["module"]
+    assert hero_hits["rows"][0]["path"] == "战斗组/全量知识库.md"
+
+    tactic_hits = kb.index.search("文武兼资")
+    assert tactic_hits["row_total"] >= 1
+    assert "文武兼资" in tactic_hits["rows"][0]["item"]
+    assert "文武兼资" in tactic_hits["rows"][0]["find"]
+
+    table_hits = kb.index.search("韬光养晦")
+    assert table_hits["row_total"] == 1
+    assert table_hits["rows"][0]["find"] == "韬光养晦"
+
+    _, qa_candidates = kb.index.qa.initial_candidates("陆抗的自带战法是什么")
+    assert "战斗组/全量知识库.md" in qa_candidates
+
