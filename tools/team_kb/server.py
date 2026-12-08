@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, quote, urlparse, urlsplit
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ad_auth  # noqa: E402
 import build_site  # noqa: E402
 import cards  # noqa: E402
 import nightly_audit  # noqa: E402
@@ -1168,18 +1169,31 @@ def _save_import_state(folder: Path, state: Dict) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     kb: Optional[KnowledgeBase] = None
+    auth: Optional[ad_auth.AuthManager] = None
 
     def log_message(self, fmt: str, *args) -> None:  # one line per request in journald
         logger.info("%s %s", self.address_string(), fmt % args)
 
-    def _json(self, status: int, payload: Dict) -> None:
+    def _json(self, status: int, payload: Dict, headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _read_json_body(self, limit: int) -> Tuple[Optional[Dict], Optional[Tuple[int, Dict]]]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > limit:
+            return None, (413, {"ok": False, "errors": ["请求内容为空或过大"], "error": "请求内容为空或过大"})
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None, (400, {"ok": False, "errors": ["请求格式不对"], "error": "请求格式不对"})
+        return (payload if isinstance(payload, dict) else {}), None
 
     def do_GET(self) -> None:  # noqa: N802
         url = urlparse(self.path)
@@ -1203,6 +1217,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": "找不到导入记录"})
             return self._json(200, {"status": state["status"], "ready": state["ready"], "total": len(state["parts"]),
                                     "error": state.get("error", "")})
+        if url.path == "/api/auth/me":
+            try:
+                groups = list(self.kb.groups())
+            except ValueError as exc:
+                return self._json(503, {"error": str(exc)})
+            if self.auth is None:
+                return self._json(200, {"auth_required": False, "authenticated": False, "user": None, "groups": groups})
+            user = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+            return self._json(200, {"auth_required": True, "authenticated": user is not None, "user": user, "groups": groups})
         if url.path == "/api/groups":
             try:
                 groups = self.kb.groups()
@@ -1233,17 +1256,51 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/internal/advise":
             return self._advise()
+        if path == "/api/auth/login":
+            if self.auth is None:
+                return self._json(404, {"ok": False, "error": "not enabled"})
+            payload, err = self._read_json_body(65536)
+            if err is not None:
+                return self._json(err[0], {"ok": False, "error": err[1]["error"]})
+            try:
+                res = self.auth.authenticate(
+                    str(payload.get("username") or ""),
+                    str(payload.get("password") or ""),
+                    chosen_group=str(payload.get("group") or ""),
+                )
+            except ad_auth.AuthError as exc:
+                return self._json(401, {"ok": False, "error": str(exc)})
+            headers = None
+            if not res.get("needs_group"):
+                token = self.auth.issue_token(res["user"])
+                headers = {
+                    "Set-Cookie": f"{ad_auth.COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ad_auth.SESSION_TTL_SECONDS}"
+                }
+            return self._json(200, res, headers=headers)
+        if path == "/api/auth/logout":
+            return self._json(
+                200,
+                {"ok": True},
+                headers={"Set-Cookie": f"{ad_auth.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
+            )
         if path != "/api/upload":
             return self._json(404, {"error": "not found"})
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > MAX_BODY_BYTES:
-            return self._json(413, {"ok": False, "errors": ["上传内容为空或过大"]})
+        session = None
+        if self.auth is not None:
+            session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+            if session is None:
+                return self._json(401, {"ok": False, "errors": ["请先使用公司 Windows 域账号登录后再上传"]})
+        payload, err = self._read_json_body(MAX_BODY_BYTES)
+        if err is not None:
+            return self._json(err[0], {"ok": False, "errors": err[1]["errors"]})
+        if session is not None:
+            payload["uploader"] = session["name"]
+            if session.get("group") and not payload.get("allow_cross_group"):
+                payload["group"] = session["group"]
+            if not str(payload.get("owner") or "").strip():
+                payload["owner"] = session["name"]
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return self._json(400, {"ok": False, "errors": ["请求格式不对"]})
-        try:
-            result = self.kb.upload(payload if isinstance(payload, dict) else {})
+            result = self.kb.upload(payload)
         except Exception:  # noqa: BLE001
             logger.exception("upload failed")
             return self._json(500, {"ok": False, "errors": ["服务器处理失败，请联系管理员"]})
@@ -1854,6 +1911,7 @@ def main() -> None:
     parser.add_argument("--agent-config", default="", help="feishu-agent Worker config.json (gateway_base_url, worker_token)")
     parser.add_argument("--ai-config", default="", help="ai.json with the card models (see cards.py); absent = no cards")
     parser.add_argument("--audit-now", action="store_true", help="run one nightly gap audit against Gateway immediately and exit")
+    parser.add_argument("--no-auth", action="store_true", help="disable AD login requirement on /api/upload")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     kb = KnowledgeBase(
@@ -1863,6 +1921,7 @@ def main() -> None:
     )
     kb.index.load()
     Handler.kb = kb
+    Handler.auth = None if (args.no_auth or args.audit_now) else ad_auth.AuthManager(kb.root, groups_fn=kb.groups)
     gateway = _gateway_settings(args.agent_config)
     ai = cards.CardAI.from_file(args.ai_config)
     kb.ai = ai

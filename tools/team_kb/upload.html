@@ -23,6 +23,10 @@
     th, td { border: 1px solid #e1e4e8; padding: 6px 8px; text-align: left; vertical-align: top; }
     .added, .updated { color: #2e8b57; } .unchanged { color: #7f8c8d; } .rejected { color: #c0392b; } .held { color: #d68910; }
     .rules { background: #f6f8fa; padding: 10px 14px; border-radius: 4px; font-size: 13px; line-height: 1.7; }
+    .auth-card { margin-top: 18px; padding: 18px 20px; border: 1px solid #d9e2ec; border-radius: 6px; background: #fafbfc; max-width: 440px; }
+    .auth-card h2 { margin: 0 0 6px; font-size: 16px; }
+    .user-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; padding: 10px 14px; border-radius: 6px; background: #eefaf3; border: 1px solid #bce3cb; font-size: 13px; }
+    input[readonly], select:disabled { background: #f2f4f7; color: #52606d; }
   </style>
 </head>
 <body>
@@ -35,12 +39,31 @@
     所有新上传或更新的文档都会先进入待审核区，管理员在后台审核通过后才会正式放行入库；若命中 IP、密码、token、手机号等规则也会一并标出。<br>
     用例表格会自动统一表头；Excel 合并单元格会向下填充，空分级记为「未分级」。
   </div>
-  <form id="f">
-    <label>上传人 <span class="hint">（必填，会记录在版本历史里）</span></label>
+  <div id="user-bar" class="user-bar" hidden>
+    <span id="user-summary"></span>
+    <button type="button" class="secondary" id="logout-btn">切换账号 / 退出</button>
+  </div>
+  <form id="auth-form" class="auth-card" hidden>
+    <h2>Windows 域账号登录</h2>
+    <p class="hint" style="margin:0 0 10px">使用公司电脑 Windows 开机域账号（如 <code>b_shentao</code>）和密码验证一次，30 天内自动保持登录并带出上传人与组别。</p>
+    <label for="ad-user">域账号</label>
+    <input type="text" id="ad-user" maxlength="64" placeholder="如 b_shentao" autocomplete="username" required>
+    <label for="ad-pass">Windows 域密码</label>
+    <input type="password" id="ad-pass" maxlength="128" autocomplete="current-password" required style="width:260px;padding:6px 8px;border:1px solid #ccc;border-radius:4px;font-size:14px">
+    <div id="ad-group-wrap" hidden>
+      <label for="ad-group">所属组别 <span class="hint">（首次登录请选一次，后续自动记住）</span></label>
+      <select id="ad-group"></select>
+    </div>
+    <br><button type="submit" id="ad-login-btn">登录</button>
+    <div id="ad-error" class="rejected" style="margin-top:8px"></div>
+  </form>
+  <form id="f" hidden>
+    <label>上传人 <span class="hint" id="uploader-hint">（必填，会记录在版本历史里）</span></label>
     <input type="text" id="uploader" maxlength="20" required>
     <label for="group">组别</label>
     <select id="group" required disabled><option value="">正在加载组别…</option></select>
-    <label>测试（作者） <span class="hint">（默认同上传人；替别人上传时填原作者）</span></label>
+    <label class="inline-check" id="cross-group-wrap" hidden><input type="checkbox" id="cross-group"> 确需上传到其他组别（默认锁定为本人所在组，防止选错）</label>
+    <label>测试（作者） <span class="hint" id="owner-hint">（默认同上传人；替别人上传时填原作者）</span></label>
     <input type="text" id="owner" maxlength="20">
     <label>文件或文件夹</label>
     <div id="dropzone" class="dropzone">
@@ -61,21 +84,126 @@
     var $ = function (id) { return document.getElementById(id); };
     var MAX_BATCH_FILES = 15;
     var MAX_BATCH_BYTES = 15 * 1024 * 1024;
-    $('uploader').value = localStorage.getItem('kb-uploader') || '';
     var groupSelect = $('group');
     var selectedQueue = []; // [{ file, rawRel, fromFolder }]
     var skippedCount = 0;
+    var currentUser = null;
+    var authRequired = false;
 
-    fetch('api/groups', {cache: 'no-store'}).then(function (response) {
-      if (!response.ok) throw new Error('groups unavailable');
-      return response.json();
-    }).then(function (data) {
-      groupSelect.options.length = 0;
-      data.groups.forEach(function (name) { groupSelect.add(new Option(name, name)); });
-      groupSelect.disabled = false;
+    function fillGroupOptions(sel, groups, preferred) {
+      sel.options.length = 0;
+      groups.forEach(function (name) { sel.add(new Option(name, name)); });
+      if (preferred && groups.indexOf(preferred) >= 0) sel.value = preferred;
+    }
+
+    function applyAuthState(data) {
+      authRequired = !!data.auth_required;
+      var groups = data.groups || [];
+      fillGroupOptions(groupSelect, groups, data.user && data.user.group);
+      fillGroupOptions($('ad-group'), groups, '');
+      if (authRequired && !data.authenticated) {
+        currentUser = null;
+        $('user-bar').hidden = true;
+        $('f').hidden = true;
+        $('auth-form').hidden = false;
+        $('ad-pass').value = '';
+        return;
+      }
+      $('auth-form').hidden = true;
+      $('f').hidden = false;
       $('go').disabled = false;
-    }).catch(function () {
-      groupSelect.options[0] = new Option('组别加载失败，请刷新重试', '');
+      if (authRequired && data.user) {
+        currentUser = data.user;
+        $('user-summary').innerHTML = '当前登录：<b>' + esc(data.user.name) + '</b>（<code>' + esc(data.user.username) + '</code>'
+          + (data.user.group ? ' · ' + esc(data.user.group) : '') + '）';
+        $('user-bar').hidden = false;
+        $('uploader').value = data.user.name;
+        $('uploader').readOnly = true;
+        $('uploader-hint').textContent = '（已按登录域账号自动锁定）';
+        if (data.user.group) {
+          groupSelect.value = data.user.group;
+          groupSelect.disabled = true;
+          $('cross-group-wrap').hidden = false;
+          $('cross-group').checked = false;
+        } else {
+          groupSelect.disabled = false;
+          $('cross-group-wrap').hidden = true;
+        }
+        if (!$('owner').value.trim()) $('owner').placeholder = '默认同登录人：' + data.user.name;
+      } else {
+        currentUser = null;
+        $('user-bar').hidden = true;
+        $('uploader').value = localStorage.getItem('kb-uploader') || '';
+        $('uploader').readOnly = false;
+        $('uploader-hint').textContent = '（必填，会记录在版本历史里）';
+        groupSelect.disabled = false;
+        $('cross-group-wrap').hidden = true;
+      }
+    }
+
+    $('cross-group').addEventListener('change', function () {
+      if (currentUser && currentUser.group) {
+        groupSelect.disabled = !$('cross-group').checked;
+        if (!$('cross-group').checked) groupSelect.value = currentUser.group;
+      }
+    });
+
+    function refreshAuth() {
+      return fetch('api/auth/me', {cache: 'no-store', credentials: 'same-origin'}).then(function (response) {
+        if (!response.ok) throw new Error('auth unavailable');
+        return response.json();
+      }).then(applyAuthState).catch(function () {
+        return fetch('api/groups', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (d) {
+          applyAuthState({auth_required: false, authenticated: false, user: null, groups: d.groups || []});
+        }).catch(function () {
+          groupSelect.options[0] = new Option('组别加载失败，请刷新重试', '');
+          $('f').hidden = false;
+        });
+      });
+    }
+    refreshAuth();
+
+    $('auth-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      $('ad-error').textContent = '';
+      $('ad-login-btn').disabled = true;
+      $('ad-login-btn').textContent = '正在验证域账号…';
+      var body = {
+        username: $('ad-user').value.trim(),
+        password: $('ad-pass').value,
+        group: $('ad-group-wrap').hidden ? '' : $('ad-group').value
+      };
+      fetch('api/auth/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        body: JSON.stringify(body)
+      }).then(function (r) {
+        return r.json().then(function (d) { return {ok: r.ok, data: d}; });
+      }).then(function (res) {
+        if (!res.ok || !res.data.ok) throw new Error(res.data.error || '登录失败');
+        if (res.data.needs_group) {
+          $('ad-group-wrap').hidden = false;
+          fillGroupOptions($('ad-group'), res.data.groups || [], '');
+          $('ad-error').textContent = '域账号验证成功，请先选择你的所属组别再点登录';
+          return;
+        }
+        $('ad-group-wrap').hidden = true;
+        $('ad-pass').value = '';
+        return refreshAuth();
+      }).catch(function (err) {
+        $('ad-error').textContent = err && err.message ? err.message : '登录失败，请检查账号或密码';
+      }).then(function () {
+        $('ad-login-btn').disabled = false;
+        $('ad-login-btn').textContent = '登录';
+      });
+    });
+
+    $('logout-btn').addEventListener('click', function () {
+      fetch('api/auth/logout', {method: 'POST', credentials: 'same-origin'}).then(function () {
+        $('out').innerHTML = '';
+        return refreshAuth();
+      });
     });
 
     function esc(s) { return String(s || '').replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
@@ -274,8 +402,12 @@
           $('go').textContent = batches.length > 1 ? ('处理中（第 ' + (idx + 1) + ' / ' + batches.length + ' 批）…') : '处理中…';
           return Promise.all(batch.map(read)).then(function (files) {
             return fetch('api/upload', {method: 'POST', headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({uploader: uploader, group: group, owner: owner, files: files})});
-          }).then(function (r) { return r.json(); }).then(function (d) {
+              credentials: 'same-origin',
+              body: JSON.stringify({uploader: uploader, group: group, owner: owner, allow_cross_group: $('cross-group').checked, files: files})});
+          }).then(function (r) {
+            if (r.status === 401) { refreshAuth(); }
+            return r.json();
+          }).then(function (d) {
             if (!d.ok) throw new Error((d.errors || ['请求失败']).join('；'));
             allResults = allResults.concat(d.files || []);
           });

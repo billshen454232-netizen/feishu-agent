@@ -1267,3 +1267,89 @@ def test_snapshots_daily_retention_preview_restore_and_commit_revert(tmp_path):
     assert kb.index.search("提示需要同盟")["row_total"] == 1
 
 
+def test_ad_auth_login_group_resolution_cookie_and_upload_identity_lock(tmp_path, monkeypatch):
+    import http.cookiejar
+    import threading
+    import urllib.error
+    import urllib.request
+
+    kb = _kb(tmp_path, require_review=True)
+    (tmp_path / "groups.json").write_text(json.dumps(["系统组", "赛季组", "战斗组"], ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "cases/战斗组/滕景霖").mkdir(parents=True)
+
+    def fake_ldap(*, username, password, **kwargs):
+        if password != "secret-pass":
+            raise server.ad_auth.AuthError("域账号或密码错误")
+        if username == "tengjinglin":
+            return {"username": "tengjinglin", "display_name": "滕景霖(tengjinglin)", "cn": "滕景霖", "department": "游戏研发"}
+        return {"username": "b_shentao", "display_name": "沈涛(b_shentao)", "cn": "沈涛", "department": "游戏测试"}
+
+    auth = server.ad_auth.AuthManager(tmp_path, groups_fn=kb.groups, ldap_fn=fake_ldap)
+
+    # Group inferred automatically from existing cases/<group>/<name> directory
+    auto_login = auth.authenticate("BILIBILI\\tengjinglin", "secret-pass")
+    assert auto_login["needs_group"] is False and auto_login["user"]["name"] == "滕景霖" and auto_login["user"]["group"] == "战斗组"
+
+    monkeypatch.setattr(server.Handler, "kb", kb)
+    monkeypatch.setattr(server.Handler, "auth", auth)
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_port}"
+
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def call(method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        # Browsing and search remain accessible without login
+        with urllib.request.urlopen(base + "/api/search?q=x", timeout=5) as resp:
+            assert resp.status == 200
+        st, me = call("GET", "/api/auth/me")
+        assert st == 200 and me["auth_required"] is True and me["authenticated"] is False
+
+        # Unauthenticated upload is rejected with 401
+        st, denied = call("POST", "/api/upload", {"uploader": "坏人", "group": "系统组", "files": [{"name": "a.md", "content": _b64(TABLE)}]})
+        assert st == 401 and "登录" in denied["errors"][0]
+
+        # Wrong domain password fails with 401
+        st, bad = call("POST", "/api/auth/login", {"username": "b_shentao@bilibili.local", "password": "wrong"})
+        assert st == 401 and bad["ok"] is False
+
+        # First login without group prompts group binding once, then issues session cookie & saves users.json
+        st, step1 = call("POST", "/api/auth/login", {"username": "b_shentao@bilibili.local", "password": "secret-pass"})
+        assert st == 200 and step1["needs_group"] is True and step1["user"]["name"] == "沈涛"
+        st, step2 = call("POST", "/api/auth/login", {"username": "b_shentao", "password": "secret-pass", "group": "系统组"})
+        assert st == 200 and step2["needs_group"] is False and step2["user"]["group"] == "系统组"
+
+        st, me2 = call("GET", "/api/auth/me")
+        assert st == 200 and me2["authenticated"] is True and me2["user"] == {"username": "b_shentao", "name": "沈涛", "group": "系统组"}
+
+        # Upload locks uploader to logged-in user and group to user's group even if client sent spoofed fields
+        st, up = call("POST", "/api/upload", {
+            "uploader": "别人", "group": "战斗组", "owner": "",
+            "files": [{"name": "测试用.md", "content": _b64(TABLE)}],
+        })
+        assert st == 200 and up["ok"] and up["files"][0]["status"] == "held"
+        assert up["files"][0]["path"] == "系统组/沈涛/测试用.md"
+        meta = kb.unreported()[-1]
+        assert meta["uploader"] == "沈涛" and meta["group"] == "系统组"
+
+        # Logout clears session
+        assert call("POST", "/api/auth/logout", {})[0] == 200
+        assert call("GET", "/api/auth/me")[1]["authenticated"] is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+
