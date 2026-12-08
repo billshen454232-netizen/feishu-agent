@@ -144,7 +144,7 @@ class TeamKbQuestionStore:
                 conn.execute("ALTER TABLE team_kb_questions ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'")
             if "source" not in columns:
                 conn.execute("ALTER TABLE team_kb_questions ADD COLUMN source TEXT NOT NULL DEFAULT 'team_kb'")
-            for column in ("chat_type", "user_id", "thread_id", "root_id", "scope"):
+            for column in ("chat_type", "user_id", "thread_id", "root_id", "scope", "group_hint"):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE team_kb_questions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_questions_source_status ON team_kb_questions (source, status, asked_at)")
@@ -153,23 +153,24 @@ class TeamKbQuestionStore:
     def ask(self, question_id: str, chat_id: str, text: str, now: Optional[int] = None, *,
             references: Optional[list[dict[str, Any]]] = None, source: str = "team_kb",
             chat_type: str = "", user_id: str = "", thread_id: str = "", root_id: str = "",
-            scope: str | None = None) -> bool:
+            scope: str | None = None, group_hint: str = "") -> bool:
         """Queue a question (keyed by the Feishu message id, so a re-processed message is not asked twice).
 
         ``references`` are reviewed answers (``{id, question, answer}``) the team-kb answer must prefer.
-        ``scope`` is an opaque conversation key. The rest of the request metadata stays on the Gateway.
+        ``scope`` is an opaque conversation key. ``group_hint`` is an optional KB group name hint.
         """
         timestamp = int(time.time()) if now is None else now
         refs = [{"id": int(r["id"]), "question": str(r["question"])[:300], "answer": str(r["answer"])[:2000],
                  "stale": bool(r.get("stale"))}
                 for r in (references or [])[:MAX_REFERENCES]]
+        hint = str(group_hint or "").strip()[:40]
         with self._connect() as conn:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO team_kb_questions (question_id, chat_id, text, status, asked_at, "
-                "references_json, source, chat_type, user_id, thread_id, root_id, scope) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "references_json, source, chat_type, user_id, thread_id, root_id, scope, group_hint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (question_id, chat_id, text[:MAX_QUESTION_CHARS], QUESTION_PENDING, timestamp,
-                 json.dumps(refs, ensure_ascii=False), source, chat_type, user_id, thread_id, root_id, scope or ""),
+                 json.dumps(refs, ensure_ascii=False), source, chat_type, user_id, thread_id, root_id, scope or "", hint),
             )
             conn.commit()
             return cursor.rowcount > 0
@@ -180,7 +181,7 @@ class TeamKbQuestionStore:
         cutoff = timestamp - max_age if max_age is not None else None
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT question_id, text, asked_at, references_json, scope FROM team_kb_questions WHERE source = ? "
+                "SELECT question_id, text, asked_at, references_json, scope, group_hint FROM team_kb_questions WHERE source = ? "
                 "AND status = ? AND (? IS NULL OR asked_at > ?) ORDER BY asked_at LIMIT ?",
                 (source, QUESTION_PENDING, cutoff, cutoff, limit),
             ).fetchall()
@@ -195,6 +196,8 @@ class TeamKbQuestionStore:
                             "references": json.loads(row["references_json"] or "[]")}
                     if row["scope"]:
                         item["scope"] = row["scope"]
+                    if row["group_hint"]:
+                        item["group_hint"] = row["group_hint"]
                     claimed.append(item)
             conn.commit()
         return claimed

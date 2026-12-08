@@ -132,7 +132,7 @@ class QAIndex:
             self._rows.setdefault(row["path"], []).append(row)
         self.owners = sorted({f["owner"] for f in features if f.get("owner")}, key=len, reverse=True)
 
-    def rank(self, question: str, candidates: Optional[List[int]] = None) -> List[tuple]:
+    def rank(self, question: str, candidates: Optional[List[int]] = None, *, preferred_group: str = "") -> List[tuple]:
         """``[(score, feature index)]`` best first."""
         query = set(grams(question))
         scored = []
@@ -143,19 +143,26 @@ class QAIndex:
                 weight = max((FIELD_WEIGHTS[name] for name, values in fields.items() if g in values), default=0.0)
                 score += self._idf.get(g, 0.0) * weight
             if score:
+                if preferred_group and self.features[index].get("group") == preferred_group:
+                    score *= 1.25
                 scored.append((score, index))
         scored.sort(key=lambda item: (-item[0], self.features[item[1]]["path"]))
         return scored
 
-    def retrieve(self, question: str) -> Dict:
+    def retrieve(self, question: str, *, preferred_group: str = "") -> Dict:
         owner = next((o for o in self.owners if o in question), "")
         rest = question.replace(owner, " ") if owner else question
         candidates = [i for i, f in enumerate(self.features) if f.get("owner") == owner] if owner else None
-        ranked = self.rank(rest, candidates)
+        ranked = self.rank(rest, candidates, preferred_group=preferred_group)
         best = ranked[0][0] if ranked else 0.0
         picked = [i for score, i in ranked[:MAX_FEATURES] if score >= self._min_score and score >= best * RELATIVE_CUTOFF]
         if not picked:  # details that only the case rows mention (「补兵额度用完后显示什么」)
             ranked = self._row_search(rest, None if candidates is None else {self.features[i]["path"] for i in candidates})
+            if preferred_group and ranked:
+                ranked = sorted(
+                    ((score * (1.25 if self.features[i].get("group") == preferred_group else 1.0), i) for score, i in ranked),
+                    key=lambda item: (-item[0], self.features[item[1]]["path"]),
+                )
             best = ranked[0][0] if ranked else 0.0
             picked = [i for score, i in ranked[:MAX_FEATURES] if score >= best * RELATIVE_CUTOFF]
         if not picked:
@@ -167,7 +174,7 @@ class QAIndex:
         features = [self.features[i] for i in picked]
         return {"kind": "features", "features": features, "rows": self._pick_rows(rest, features)}
 
-    def initial_candidates(self, question: str) -> tuple[str, List[str]]:
+    def initial_candidates(self, question: str, *, preferred_group: str = "") -> tuple[str, List[str]]:
         lookup = INTRO_PREFIX.sub("", question).strip(" \t？?。！!") or question
         if not grams(lookup):
             return lookup, []
@@ -175,8 +182,16 @@ class QAIndex:
         if 2 <= len(lookup) <= 80:
             phrase = lookup.casefold()
             exact.update(row["path"] for row in self._all_rows if phrase in row["_text"].casefold())
-        ranked = self.retrieve(lookup)
-        paths = dict.fromkeys(path for path, _ in exact.most_common(MAX_FEATURES))
+        ranked = self.retrieve(lookup, preferred_group=preferred_group)
+        exact_sorted = sorted(
+            exact.items(),
+            key=lambda kv: (
+                -(kv[1] * (1.25 if preferred_group and kv[0] in self._index_by_path
+                           and self.features[self._index_by_path[kv[0]]].get("group") == preferred_group else 1.0)),
+                kv[0],
+            ),
+        )
+        paths = dict.fromkeys(path for path, _ in exact_sorted[:MAX_FEATURES])
         if ranked["kind"] == "features":
             paths.update((feature["path"], None) for feature in ranked["features"])
         return lookup, list(paths)[:MAX_FEATURES]
@@ -399,7 +414,8 @@ def format_owner_answer(retrieval: Dict, started: float) -> Dict:
     }
 
 
-def answer_with_agent(question, ai, references, wiki, session=None, question_id="", *, pool=None, evidence_store=None):
+def answer_with_agent(question, ai, references, wiki, session=None, question_id="", *, pool=None,
+                      evidence_store=None, group_hint: str = ""):
     started = time.perf_counter()
     question = normalize.mask_text((question or "").strip()[:500])
     references = [r for r in references if isinstance(r, dict) and r.get("answer")][:3]
@@ -565,11 +581,21 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             "可用 {\"task\":\"查证目标\",\"group\":\"分组名\"} 为子代理限定分组范围；单点简单问题自行查证或直接作答，不要多余委派。"
         )
     agent_options = {}
+    clean_group_hint = normalize.mask_text(str(group_hint or "").strip())[:40]
+    if clean_group_hint:
+        agent_options["group_hint"] = clean_group_hint
+        prompt += (
+            f"\n来源线索：当前提问来自「{clean_group_hint}」关联问答群（仅作优先级参考）。"
+            "请优先查证该组相关文档；若证据不足或涉及跨模块/其他赛季联动，请主动扩查其他分组或全库。"
+        )
     prefetch = getattr(wiki, "initial_evidence", None)
     if prefetch is not None:
         prefetch_started = time.perf_counter()
         try:
-            initial_evidence = prefetch(question)
+            if clean_group_hint and "group_hint" in inspect.signature(prefetch).parameters:
+                initial_evidence = prefetch(question, group_hint=clean_group_hint)
+            else:
+                initial_evidence = prefetch(question)
         except (OSError, ValueError) as exc:
             logger.warning("Pi 初始资料检索失败（%s）", type(exc).__name__)
         else:

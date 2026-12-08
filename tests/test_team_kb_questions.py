@@ -410,3 +410,26 @@ async def test_team_kb_answers_go_out_as_feedback_cards_and_votes_reach_the_reco
 
     await processor.deliver_team_kb_answer(questions.get("om_1"), UNAVAILABLE_REPLY, kind="team_kb_unavailable")
     assert feishu.replies == [("om_1", UNAVAILABLE_REPLY)]  # notices stay plain text, without buttons
+
+
+@pytest.mark.asyncio
+async def test_team_kb_question_passes_group_hint_through_claim(tmp_path):
+    from src.execution_report import ExecutionReportStore, MESSAGE_ROUTING_WIKI_GROUP
+
+    questions = _store(tmp_path)
+    processor, store, _, _ = _qa_processor(tmp_path, questions)
+    processor._config = replace(processor._config, runtime=RuntimeConfig(role="gateway"))
+    reports = ExecutionReportStore(tmp_path / "reports.sqlite3")
+    reports.initialize()
+    reports.set_message_routing_groups({"oc_battle": "wiki", "oc_general": "wiki"})
+    reports.set_wiki_group_hints({"oc_battle": "战斗组"})
+    reports.set_message_routing_mode(MESSAGE_ROUTING_WIKI_GROUP)
+    processor._report_store = reports
+
+    store.create_if_new("om_b1", "evt_b1", "oc_battle", "ou_1", "连击怎么结算", chat_type="group", now=1000)
+    store.create_if_new("om_g1", "evt_g1", "oc_general", "ou_1", "通用问题", chat_type="group", now=1001)
+    await processor.process_one("om_b1")
+    await processor.process_one("om_g1")
+    claimed = {item["id"]: item for item in questions.claim(now=1002)}
+    assert claimed["om_b1"]["group_hint"] == "战斗组"
+    assert "group_hint" not in claimed["om_g1"]

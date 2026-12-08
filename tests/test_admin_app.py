@@ -629,3 +629,21 @@ def test_admin_qa_renders_and_returns_round_timings(tmp_path):
     assert len(items) == 1 and items[0]["round_timings"] == timings
 
 
+def test_message_routing_groups_supports_optional_wiki_group_hints(tmp_path):
+    store = _store(tmp_path)
+    client = _client_with(create_admin_app(store, wiki_chat_routing_available=True))
+    groups_url = "/api/settings/message-routing-groups"
+    res = client.put(groups_url, headers=HEADERS, json={
+        "wiki": ["oc_battle 战斗组", "oc_general", "oc_season|赛季组"],
+        "operations": ["oc_ops"],
+    })
+    assert res.status_code == 200
+    assert res.json() == {
+        "message_routing_groups": {"oc_battle": "wiki", "oc_general": "wiki", "oc_season": "wiki", "oc_ops": "operations"},
+        "wiki_group_hints": {"oc_battle": "战斗组", "oc_season": "赛季组"},
+    }
+    assert client.put(groups_url, headers=HEADERS, json={"wiki": ["oc_battle bad*group"], "operations": []}).status_code == 400
+    assert client.get("/api/summary").json()["wiki_group_hints"] == {"oc_battle": "战斗组", "oc_season": "赛季组"}
+    assert _store(tmp_path).wiki_group_hints() == {"oc_battle": "战斗组", "oc_season": "赛季组"}
+
+

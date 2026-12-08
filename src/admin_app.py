@@ -159,6 +159,7 @@ def create_admin_app(
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
+            result["wiki_group_hints"] = store.wiki_group_hints()
         if gateway_ai is not None:
             gw_cfg = gateway_ai.get()
             gw_cfg["discovered_cache"] = store.get_discovered_models("gateway")
@@ -282,25 +283,50 @@ def create_admin_app(
         return {"message_routing_mode": mode}
 
     @app.put("/api/settings/message-routing-groups")
-    async def set_message_routing_groups(payload: dict[str, Any], request: Request) -> dict[str, dict[str, str]]:
+    async def set_message_routing_groups(payload: dict[str, Any], request: Request) -> dict[str, Any]:
         if not wiki_chat_routing_available:
             raise HTTPException(status_code=409, detail="仅 Gateway 支持消息分流设置")
         groups: dict[str, str] = {}
+        hints: dict[str, str] = {}
+        raw_hints = payload.get("wiki_hints")
+        if raw_hints is not None and not isinstance(raw_hints, dict):
+            raise HTTPException(status_code=400, detail="wiki_hints must be an object")
         for route in ("wiki", "operations"):
             ids = payload.get(route)
             if not isinstance(ids, list):
                 raise HTTPException(status_code=400, detail="请同时提供 Wiki 和运维群 ID 列表")
-            for chat_id in ids:
-                if not isinstance(chat_id, str) or not re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat_id):
+            for raw_entry in ids:
+                if not isinstance(raw_entry, str):
                     raise HTTPException(status_code=400, detail="群 ID 必须以 oc_ 开头")
+                cleaned = raw_entry.strip()
+                if route == "wiki":
+                    m = re.fullmatch(r"(oc_[A-Za-z0-9_-]+)(?:[\s|,，:：]+(.+))?", cleaned)
+                    if not m:
+                        raise HTTPException(status_code=400, detail="群 ID 必须以 oc_ 开头")
+                    chat_id = m.group(1)
+                    hint = (m.group(2) or "").strip()
+                    if isinstance(raw_hints, dict) and chat_id in raw_hints:
+                        hint = str(raw_hints[chat_id] or "").strip()
+                    if hint:
+                        if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _.-]{1,20}", hint):
+                            raise HTTPException(status_code=400, detail="群对应分组名限 20 个字符，可用中文、字母、数字、空格、下划线、短横线和中点")
+                        hints[chat_id] = hint
+                else:
+                    chat_id = cleaned
+                    if not re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat_id):
+                        raise HTTPException(status_code=400, detail="群 ID 必须以 oc_ 开头")
                 if chat_id in groups:
                     raise HTTPException(status_code=400, detail="群 ID 不可重复，也不能同时属于两条线路")
                 groups[chat_id] = route
         if "wiki" not in groups.values() and store.message_routing_mode() == MESSAGE_ROUTING_WIKI_GROUP:
             raise HTTPException(status_code=409, detail="请先切回原 AI 规划，再清空 Wiki 问答群")
         store.set_message_routing_groups(groups)
-        logger.info("message routing groups updated count=%s operator=%s", len(groups), request.state.operator)
-        return {"message_routing_groups": groups}
+        store.set_wiki_group_hints(hints)
+        logger.info("message routing groups updated count=%s hints=%s operator=%s", len(groups), len(hints), request.state.operator)
+        res: dict[str, Any] = {"message_routing_groups": groups}
+        if hints:
+            res["wiki_group_hints"] = hints
+        return res
 
     if qa_service is not None and qa_service.store is not None:
         _add_qa_routes(app, qa_service)
@@ -1207,7 +1233,7 @@ _INDEX_HTML = r"""<!doctype html>
         </p>
         <details>
           <summary>编辑群线路</summary>
-          <p class="mode-hint">每行一个飞书群 ID。按群分流时，Wiki 群直接查 Wiki；运维群和未配置的群保留原 AI 规划。</p>
+          <p class="mode-hint">每行一个飞书群 ID；Wiki 群可在群 ID 后空格写对应组名（如 <code>oc_xxx 战斗组</code>，优先查该组，未写则全库检索）。按群分流时，Wiki 群直接查 Wiki；运维群和未配置的群保留原 AI 规划。</p>
           <form id="routing-groups">
             <p><label>Wiki 问答群<br><textarea name="wiki" rows="2" cols="43" spellcheck="false"></textarea></label></p>
             <p><label>服务器运维群<br><textarea name="operations" rows="2" cols="43" spellcheck="false"></textarea></label></p>
@@ -1476,7 +1502,7 @@ function loadSummary() {
     $("#mode").disabled = false;
     if (summaryRequest === request && !routingSaving) {
       setRoutingMode(summary.message_routing_mode);
-      if (!routingGroupsLoaded && summary.message_routing_groups) setRoutingGroups(summary.message_routing_groups);
+      if (!routingGroupsLoaded && summary.message_routing_groups) setRoutingGroups(summary.message_routing_groups, summary.wiki_group_hints || {});
     }
     if (summaryRequest === request && !auditNotifySaving && Array.isArray(summary.team_kb_audit_notify_chats)) {
       $("#audit-notify-control").hidden = false;
@@ -2554,10 +2580,14 @@ function updateWikiConcSummary() {
 let routingMode = null;
 let routingSaving = false;
 let routingGroupsLoaded = false;
-function setRoutingGroups(groups) {
-  for (const route of ["wiki", "operations"]) {
-    $("#routing-groups").elements[route].value = Object.keys(groups).filter((id) => groups[id] === route).join("\n");
-  }
+function setRoutingGroups(groups, hints = {}) {
+  $("#routing-groups").elements.wiki.value = Object.keys(groups)
+    .filter((id) => groups[id] === "wiki")
+    .map((id) => (hints && hints[id] ? `${id} ${hints[id]}` : id))
+    .join("\n");
+  $("#routing-groups").elements.operations.value = Object.keys(groups)
+    .filter((id) => groups[id] === "operations")
+    .join("\n");
   routingGroupsLoaded = true;
 }
 function setRoutingMode(mode) {
@@ -2831,14 +2861,16 @@ $("#routing-groups").onsubmit = async (event) => {
   if (!routingGroupsLoaded || routingSaving) return;
   const form = event.currentTarget;
   const button = form.querySelector("button[type=submit]");
-  const payload = Object.fromEntries(["wiki", "operations"].map((route) => [route,
-    form.elements[route].value.split(/\s+/).filter(Boolean)]));
+  const payload = {
+    wiki: form.elements.wiki.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+    operations: form.elements.operations.value.split(/\s+/).filter(Boolean),
+  };
   routingSaving = true;
   button.disabled = true;
   setRoutingMode(routingMode);
   try {
     const result = await api("PUT", "/api/settings/message-routing-groups", payload);
-    setRoutingGroups(result.message_routing_groups);
+    setRoutingGroups(result.message_routing_groups, result.wiki_group_hints || {});
     toast("群线路已保存。");
   } catch (err) {
     toast(`保存失败：${err.message}`, true);

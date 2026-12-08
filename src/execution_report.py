@@ -46,6 +46,7 @@ MESSAGE_ROUTING_WIKI_GROUP = "wiki_group"
 MESSAGE_ROUTING_MODES = (MESSAGE_ROUTING_PLANNER, MESSAGE_ROUTING_WIKI_GROUP)
 SETTING_MESSAGE_ROUTING_MODE = "message_routing_mode"
 SETTING_MESSAGE_ROUTING_GROUPS = "message_routing_groups"
+SETTING_WIKI_GROUP_HINTS = "wiki_group_hints"
 
 KEY_ERROR_LINE_COUNT = 3
 ERROR_KEYWORDS = (
@@ -387,6 +388,22 @@ class ExecutionReportStore:
 
     def set_message_routing_groups(self, groups: dict[str, str]) -> None:
         self._set_setting(SETTING_MESSAGE_ROUTING_GROUPS, json.dumps(groups, sort_keys=True))
+
+    def wiki_group_hints(self) -> dict[str, str]:
+        value = self._get_setting(SETTING_WIKI_GROUP_HINTS)
+        if not value:
+            return {}
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {str(k): str(v) for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+
+    def set_wiki_group_hints(self, hints: dict[str, str]) -> None:
+        cleaned = {str(k): str(v).strip() for k, v in hints.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+        self._set_setting(SETTING_WIKI_GROUP_HINTS, json.dumps(cleaned, ensure_ascii=False, sort_keys=True))
 
     def get_discovered_models(self, scope: str) -> dict[str, dict[str, Any]]:
         if scope not in ("gateway", "wiki"):

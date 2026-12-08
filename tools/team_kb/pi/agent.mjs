@@ -265,7 +265,8 @@ async function run(config) {
     const knownStops = new Set(['stop', 'length', 'toolUse', 'error', 'aborted', 'deferred', 'malformed_tool_markup']);
     const event = (stage, fields = {}) => send({ type: 'progress', stage, ...fields });
     const priorEvidence = [];
-    const messageText = (evidence = [], initial = []) => JSON.stringify({ question: config.question, reviewed_answers: config.references,
+    const messageText = (evidence = [], initial = []) => JSON.stringify({ question: config.question,
+      question_group_hint: config.group_hint || undefined, reviewed_answers: config.references,
       older_summary: history.summary || undefined, recent_turns: history.turns?.length ? history.turns : undefined,
       initial_wiki_evidence: initial.length ? initial : undefined,
       earlier_tool_results: evidence.length ? evidence : undefined, task_timing: staticTiming });

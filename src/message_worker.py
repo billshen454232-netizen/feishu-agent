@@ -1203,7 +1203,7 @@ class MessageJobProcessor:
             return
         references = [{"id": item["archive_id"], "question": item["canonical_question"], "answer": item["answer"],
                        "stale": bool(item.get("stale"))} for item in similar]
-        request_scope = {}
+        request_scope: dict[str, Any] = {}
         if self._config.runtime.role == "gateway":
             request_scope = {
                 "chat_type": job.chat_type,
@@ -1212,6 +1212,10 @@ class MessageJobProcessor:
                 "root_id": job.root_id,
                 "scope": job.scope,
             }
+            if job.chat_type == "group" and self._report_store is not None:
+                hint = self._report_store.wiki_group_hints().get(job.chat_id, "")
+                if hint:
+                    request_scope["group_hint"] = hint
         self._team_kb_questions.ask(message_id, job.chat_id, question, references=references, **request_scope)
         # The Gateway queue's part is done; a restart must not ask again (the answer is delivered by message id).
         self._store.mark_done(message_id)

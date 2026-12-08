@@ -267,8 +267,8 @@ class WikiTools:
         self._preindexing = threading.Event()
         self._preindex_lock = threading.Lock()
 
-    def initial_evidence(self, question: str) -> list[dict]:
-        lookup, paths = self.index.initial_candidates(question)
+    def initial_evidence(self, question: str, group_hint: str = "") -> list[dict]:
+        lookup, paths = self.index.initial_candidates(question, preferred_group=group_hint)
         if not paths:
             return []
         docs = {doc.rel: doc for doc in self._catalog()}

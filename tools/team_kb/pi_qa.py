@@ -37,7 +37,7 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
 
 def run_agent(models, timeout, system, question, tool, *, tool_names=(), settings=None, history=None,
               references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None,
-              timings=None):
+              timings=None, group_hint=None):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
     model_keys = ("model", "base_url", "api_key", "context_window", "provider")
@@ -47,6 +47,8 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
                "timeout_ms": int(budget * 1000)}
     if initial_evidence:
         payload["initial_evidence"] = initial_evidence
+    if isinstance(group_hint, str) and group_hint.strip():
+        payload["group_hint"] = group_hint.strip()[:40]
     if retrieval_trace_id is not None:
         payload["trace_retrieval_decisions"] = True
         payload["retrieval_trace_id"] = (retrieval_trace_id if re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", retrieval_trace_id)

@@ -1756,10 +1756,14 @@ class QuestionPoller(threading.Thread):
                 return result
         evidence_store = pi_context.EvidenceStore(self.kb.root / "registry" / "pi-sessions.sqlite3")
         extra_kwargs = {"pool": self._agent_pool}
-        if "evidence_store" in inspect.signature(qa.answer_with_agent).parameters:
+        agent_sig = inspect.signature(qa.answer_with_agent).parameters
+        if "evidence_store" in agent_sig:
             extra_kwargs["evidence_store"] = evidence_store
+        group_hint = str(item.get("group_hint") or "").strip()[:40]
+        if group_hint and "group_hint" in agent_sig:
+            extra_kwargs["group_hint"] = group_hint
         if session is None:
-            if "question_id" in inspect.signature(qa.answer_with_agent).parameters:
+            if "question_id" in agent_sig:
                 extra_kwargs["question_id"] = question_id
             result = qa.answer_with_agent(question, ai, references, tools, **extra_kwargs)
         else:
