@@ -67,6 +67,28 @@ def parse_answer(raw: Any) -> dict[str, Any]:
         elapsed_ms = 0
     answer = {"ok": ok, "text": text, "sources": sources, "model": str(raw.get("model") or "")[:100],
               "error": str(raw.get("error") or raw.get("reason") or "")[:300], "elapsed_ms": elapsed_ms}
+    round_timings = []
+    for item in (raw.get("round_timings") or [])[:30]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            rnd = max(1, int(item.get("round") or (len(round_timings) + 1)))
+            ms = max(0, int(item.get("ms") or 0))
+        except (TypeError, ValueError):
+            continue
+        entry: dict[str, Any] = {"round": rnd, "ms": ms}
+        stop = str(item.get("stop") or "")[:32]
+        if stop:
+            entry["stop"] = stop
+        stage = str(item.get("stage") or "")[:20]
+        if stage:
+            entry["stage"] = stage
+        tools = [str(t)[:40] for t in (item.get("tools") or [])[:8] if isinstance(t, str) and t]
+        if tools:
+            entry["tools"] = tools
+        round_timings.append(entry)
+    if round_timings:
+        answer["round_timings"] = round_timings
     if not ok and raw.get("partial") is True and text and sources:
         answer["partial"] = True
     return answer

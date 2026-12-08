@@ -15,6 +15,7 @@ Standard library only, Python 3.9+.
 from __future__ import annotations
 
 import argparse
+import inspect
 import logging
 import math
 import re
@@ -612,11 +613,17 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
     stage1_error = None
     raw_draft = ""
     draft_model = ""
+    round_timings: List[Dict] = []
+    run_kwargs = dict(
+        tool_names=tool_names, settings=ai.pi_settings, references=reference_context(references),
+        history=session.history() if session is not None else None, pool=pool, **agent_options, **trace_options,
+    )
+    if "timings" in inspect.signature(pi_qa.run_agent).parameters:
+        run_kwargs["timings"] = round_timings
     try:
         raw_draft, draft_model = pi_qa.run_agent(
             ai.models, ai.timeout, prompt, question, call,
-            tool_names=tool_names, settings=ai.pi_settings, references=reference_context(references),
-            history=session.history() if session is not None else None, pool=pool, **agent_options, **trace_options,
+            **run_kwargs,
         )
     except cards.CardError as exc:
         stage1_error = exc
@@ -652,8 +659,15 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
         elif checkpoint is not None:
             draft_for_judge = checkpoint[0]
         try:
+            judge_started = time.perf_counter()
             judge_payload = _build_judge_payload(question, references, stored_evidence, draft_for_judge)
             judge_raw, judge_model = ai.complete(JUDGE_PROMPT, judge_payload, max_tokens=2048)
+            round_timings.append({
+                "round": len(round_timings) + 1,
+                "stage": "judge",
+                "ms": int((time.perf_counter() - judge_started) * 1000),
+                "stop": "judge",
+            })
             judge_clean, judge_had_markup = strip_tool_markup(judge_raw)
             if judge_clean and not (judge_had_markup and not judge_clean):
                 cited_ids = dict.fromkeys(WIKI_CITATION.findall(judge_clean))
@@ -667,14 +681,19 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
                     session.append(question_id, question, final_text)
                 logger.info("Pi judge finalized qid=%s stage1_err=%s evidence=%d model=%s",
                             question_id or "-", bool(stage1_error), len(stored_evidence), judge_model)
-                return {"ok": True, "text": final_text, "model": judge_model, "sources": cited[:MAX_FEATURES],
-                        "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+                res = {"ok": True, "text": final_text, "model": judge_model, "sources": cited[:MAX_FEATURES],
+                       "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+                if round_timings:
+                    res["round_timings"] = round_timings
+                return res
         except cards.CardError as exc:
             logger.warning("Pi judge fallback qid=%s reason=%s", question_id or "-", exc)
 
     if stage1_error is not None:
         failure = {"ok": False, "text": "", "sources": [], "model": "", "error": str(stage1_error),
                    "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+        if round_timings:
+            failure["round_timings"] = round_timings
         if checkpoint is not None:
             text, unresolved, cited = checkpoint
             if unresolved:
@@ -692,8 +711,11 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
     text = normalize.mask_text(WIKI_CITATION.sub("", cleaned_draft))[:3000]
     if session is not None:
         session.append(question_id, question, text)
-    return {"ok": True, "text": text, "model": draft_model, "sources": cited[:MAX_FEATURES],
-            "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+    res = {"ok": True, "text": text, "model": draft_model, "sources": cited[:MAX_FEATURES],
+           "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+    if round_timings:
+        res["round_timings"] = round_timings
+    return res
 
 
 def answer(question: str, index: QAIndex, ai: Optional["cards.CardAI"], references: Optional[List[Dict]] = None) -> Dict:

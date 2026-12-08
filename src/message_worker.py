@@ -1241,6 +1241,7 @@ class MessageJobProcessor:
                 sources={"team_kb": answer["sources"], "archives": [r["id"] for r in question.get("references") or []]},
                 model=answer.get("model", ""), elapsed_ms=max(0, answered - asked) * 1000 if asked else 0,
                 status=qa_status,
+                round_timings=answer.get("round_timings") or (),
             )
         job = self._store.get(message_id)
         if job is None:
@@ -1277,14 +1278,15 @@ class MessageJobProcessor:
             return False
 
     def _record_team_kb_qa(self, message_id: str, question: str, answer: str, *, sources: dict[str, Any], model: str,
-                           elapsed_ms: int, status: str = QA_PENDING) -> None:
+                           elapsed_ms: int, status: str = QA_PENDING,
+                           round_timings: tuple[dict[str, Any], ...] | list[dict[str, Any]] = ()) -> None:
         """Put a team-kb answer on the review page (问答) so a wrong one can be corrected and archived."""
         store = self._qa_service.store
         if store is None:
             return
         try:
             store.record(message_id, question, answer, sources=sources, model=model, elapsed_ms=elapsed_ms,
-                         status=status, domain=DOMAIN_TEAM_KB)
+                         status=status, domain=DOMAIN_TEAM_KB, round_timings=round_timings)
         except Exception:  # noqa: BLE001 - review bookkeeping must never affect the reply
             logger.warning("team kb qa record not stored message_id=%s", message_id, exc_info=True)
 

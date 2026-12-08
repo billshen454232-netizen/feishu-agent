@@ -1080,6 +1080,7 @@ _INDEX_HTML = r"""<!doctype html>
   dl.facts div { display: flex; gap: 6px; }
   dl.facts dt { margin: 0; }
   dl.facts dd { margin: 0; color: var(--ink-2); }
+  .round-timings { color: var(--ink-3); font-size: 12px; cursor: help; }
   .reason { margin: 10px 0 6px; font-size: 13px; color: var(--ink-2); }
   pre.lines {
     margin: 0 0 12px; padding: 10px 12px; background: #f6f8fa; border-radius: 4px; border-left: 3px solid var(--line);
@@ -1588,6 +1589,26 @@ function emptyFor(key) {
 }
 
 const secs = (ms) => ms ? `${(ms / 1000).toFixed(1)} 秒` : "";
+function formatRoundTimings(timings) {
+  if (!Array.isArray(timings) || !timings.length) return "";
+  const agentSteps = timings.filter((t) => t && t.stage !== "judge");
+  const hasJudge = timings.some((t) => t && t.stage === "judge");
+  const parts = timings.map((t) => {
+    const s = ((Number(t.ms) || 0) / 1000).toFixed(1) + "s";
+    return t.stage === "judge" ? `核验 ${s}` : s;
+  });
+  const tip = timings.map((t) => {
+    const s = ((Number(t.ms) || 0) / 1000).toFixed(1) + "s";
+    const head = t.stage === "judge" ? `第${t.round}步(外部核验)` : `第${t.round}轮`;
+    const tools = Array.isArray(t.tools) && t.tools.length ? ` [${t.tools.join(", ")}]` : "";
+    const stop = t.stop && t.stop !== "judge" ? ` (${t.stop})` : "";
+    return `${head} ${s}${tools}${stop}`;
+  }).join("\n");
+  const countLabel = agentSteps.length
+    ? `共 ${agentSteps.length} 轮${hasJudge ? "+核验" : ""}`
+    : "外部核验";
+  return ` <span class="round-timings" title="${esc(tip)}">（${countLabel}：${esc(parts.join(" + "))}）</span>`;
+}
 
 function qaToolbar(count) {
   const importer = `<label class="btn">导入填好的 Excel<input type="file" class="qa-import" accept=".xlsx" hidden></label>`;
@@ -1652,7 +1673,7 @@ function renderQa(items) {
         <dl class="facts">
           <div><dt>时间</dt><dd>${fmt(r.created_at)}</dd></div>
           ${r.planning_model ? `<div><dt>需求分析</dt><dd>${esc(r.planning_model)}，${secs(r.planning_ms)}</dd></div>` : ""}
-          ${r.answer_model ? `<div><dt>回答</dt><dd>${esc(r.answer_model)}，${secs(r.answer_ms)}</dd></div>` : ""}
+          ${r.answer_model ? `<div><dt>回答</dt><dd>${esc(r.answer_model)}，${secs(r.answer_ms)}${formatRoundTimings(r.round_timings)}</dd></div>` : ""}
         </dl>
       </div>
       <p class="qa-question">${esc(r.question)}</p>

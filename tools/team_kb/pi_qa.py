@@ -36,7 +36,8 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
 
 
 def run_agent(models, timeout, system, question, tool, *, tool_names=(), settings=None, history=None,
-              references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None):
+              references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None,
+              timings=None):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
     model_keys = ("model", "base_url", "api_key", "context_window", "provider")
@@ -50,7 +51,11 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
         payload["trace_retrieval_decisions"] = True
         payload["retrieval_trace_id"] = (retrieval_trace_id if re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", retrieval_trace_id)
                                          else "local")
-    exchange = lambda child: _agent_exchange(child, payload, tool)
+    exchange = (
+        (lambda child: _agent_exchange(child, payload, tool, timings=timings))
+        if timings is not None
+        else (lambda child: _agent_exchange(child, payload, tool))
+    )
     if pool is not None:
         return pool.run(budget, exchange)
     return _invoke(PI_DIR / "agent.mjs", budget, exchange)
@@ -176,7 +181,7 @@ def _timed_exchange(child, budget, exchange):
         timer.join()
 
 
-def _agent_exchange(child, payload, tool):
+def _agent_exchange(child, payload, tool, *, timings=None):
     write_lock = threading.Lock()
     closed = threading.Event()
 
@@ -235,6 +240,20 @@ def _agent_exchange(child, payload, tool):
                         logger.info("Pi retrieval_trace question_id=%s stage=%s tool=%s %s", trace_id, stage, tool_name, counts)
                     else:
                         logger.info("Pi %s tool=%s %s", stage, tool_name, counts)
+                    if stage == "model_end" and isinstance(timings, list):
+                        entry = {
+                            "round": message["round"] if type(message.get("round")) is int else len(timings) + 1,
+                            "ms": max(0, int(message.get("elapsed_ms") or 0)),
+                        }
+                        if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred"):
+                            entry["stop"] = stop
+                        tools_used = message.get("tools")
+                        if isinstance(tools_used, list):
+                            allowed_tools = allowed | {"get_task_time", "get_context_usage", "save_wiki_checkpoint"}
+                            clean_tools = [t for t in tools_used[:8] if isinstance(t, str) and t in allowed_tools]
+                            if clean_tools:
+                                entry["tools"] = clean_tools
+                        timings.append(entry)
                 elif trace_id and stage == "model_payload":
                     round_number = message.get("round")
                     delegate_listed = message.get("delegate_listed")

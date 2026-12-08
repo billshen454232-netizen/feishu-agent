@@ -366,12 +366,18 @@ async def test_reviewed_answers_are_reused_or_sent_along_and_new_answers_go_to_r
     claimed = questions.claim()
     assert claimed[0]["references"] == [{"id": kb_id, "question": "浮桥之前是谁测的", "answer": "唐黎艳测的", "stale": False}]
 
-    answer = parse_answer({**ANSWER, "text": "浮桥由唐黎艳测试（浮桥 用例集 · 唐黎艳）"})
+    round_timings = [
+        {"round": 1, "ms": 3400, "stop": "toolUse", "tools": ["search_wiki"]},
+        {"round": 2, "ms": 1200, "stop": "stop"},
+    ]
+    answer = parse_answer({**ANSWER, "text": "浮桥由唐黎艳测试（浮桥 用例集 · 唐黎艳）", "round_timings": round_timings})
+    assert answer["round_timings"] == round_timings
     asked = questions.get("om_2")["asked_at"]
     await processor.deliver_team_kb_answer(questions.finish("om_2", answer, now=asked + 5), format_reply(answer), answer=answer)
     record = qa_store.get_record("om_2")
     assert record["domain"] == "team_kb" and record["status"] == "pending" and record["answer_ms"] == 5000
     assert record["sources"] == {"team_kb": ANSWER["sources"], "archives": [kb_id]}
+    assert record["round_timings"] == round_timings
 
 
 class CardFeishu(FakeFeishuClient):

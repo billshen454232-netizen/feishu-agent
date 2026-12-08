@@ -1408,6 +1408,7 @@ def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(t
         question_id="om_q1", evidence_store=evidence_store,
     )
     assert res1["ok"] is True and res1["model"] == "judge-model"
+    assert res1["round_timings"][-1]["stage"] == "judge" and res1["round_timings"][-1]["stop"] == "judge"
     assert "S12" in res1["text"] and "S15" in res1["text"] and "[wiki:" not in res1["text"] and "``" not in res1["text"]
     assert {s["title"] for s in res1["sources"]} == {"S12 弈定江淮", "S15 赤壁惊涛"}
     persisted = evidence_store.list_for("om_q1")

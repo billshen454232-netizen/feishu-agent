@@ -411,15 +411,20 @@ def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(m
         t.start()
         try:
             endpoint = f"http://127.0.0.1:{srv.server_port}/v1"
+            timings = []
             text, model = pi_qa.run_agent(
                 [{"model": m, "base_url": endpoint, "api_key": "fixture"} for m in ("primary", "backup")],
-                15, "Wiki", "测试短上下文折叠", tool, tool_names=("read_wiki_doc",),
+                15, "Wiki", "测试短上下文折叠", tool, tool_names=("read_wiki_doc",), timings=timings,
             )
         finally:
             srv.shutdown()
             t.join()
 
     assert (text, model) == ("备用模型给出干净回答", "backup")
+    assert len(timings) == 4
+    assert timings[0]["round"] == 1 and timings[0]["tools"] == ["read_wiki_doc"] and timings[0]["stop"] == "toolUse"
+    assert timings[1]["round"] == 2 and timings[1]["tools"] == ["read_wiki_doc"] and timings[1]["stop"] == "toolUse"
+    assert timings[3]["round"] == 1 and timings[3]["stop"] == "stop" and all(t["ms"] >= 0 for t in timings)
     # Round 2 sees full Round 1 text; Round 3 folds Round 1 to index stub while keeping Round 2 full!
     r2_tools = [m["content"] for m in requests[1]["messages"] if m["role"] == "tool"]
     assert len(r2_tools) == 1 and "第一轮超长正文" in r2_tools[0]

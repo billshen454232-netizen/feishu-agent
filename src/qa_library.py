@@ -151,7 +151,8 @@ class QaStore:
                 if not self._has_columns(conn, table, ("domain",)):
                     conn.execute("ALTER TABLE {} ADD COLUMN domain TEXT NOT NULL DEFAULT '{}'".format(table, DOMAIN_SCRIPT))
             for column, definition in (("feedback", "TEXT NOT NULL DEFAULT ''"), ("feedback_user", "TEXT NOT NULL DEFAULT ''"),
-                                       ("feedback_name", "TEXT NOT NULL DEFAULT ''"), ("feedback_at", "INTEGER NOT NULL DEFAULT 0")):
+                                       ("feedback_name", "TEXT NOT NULL DEFAULT ''"), ("feedback_at", "INTEGER NOT NULL DEFAULT 0"),
+                                       ("round_timings_json", "TEXT NOT NULL DEFAULT '[]'")):
                 if not self._has_columns(conn, "qa_records", (column,)):
                     conn.execute("ALTER TABLE qa_records ADD COLUMN {} {}".format(column, definition))
             conn.commit()
@@ -169,14 +170,15 @@ class QaStore:
         elapsed_ms: int,
         status: str = QA_PENDING,
         domain: str = DOMAIN_SCRIPT,
+        round_timings: Iterable[dict[str, Any]] = (),
         now: int | None = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO qa_records
-                    (message_id, question, answer, sources_json, answer_model, answer_ms, status, created_at, domain)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (message_id, question, answer, sources_json, answer_model, answer_ms, status, created_at, domain, round_timings_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message_id,
@@ -188,6 +190,7 @@ class QaStore:
                     status,
                     _now(now),
                     domain if domain in DOMAINS else DOMAIN_SCRIPT,
+                    json.dumps(list(round_timings), ensure_ascii=False),
                 ),
             )
             conn.commit()
@@ -640,6 +643,12 @@ class QaStore:
     def _record_dict(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
         item["sources"] = json.loads(item.pop("sources_json") or "{}")
+        raw_timings = item.pop("round_timings_json", None)
+        try:
+            parsed_timings = json.loads(raw_timings or "[]")
+        except ValueError:
+            parsed_timings = []
+        item["round_timings"] = parsed_timings if isinstance(parsed_timings, list) else []
         return item
 
 

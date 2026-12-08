@@ -282,6 +282,7 @@ async function run(config) {
       let callsExhausted = false;
       let blockedCount = 0;
       let modelStarted;
+      let endedRound = 0;
       let importComplete = false;
       const carriedEvidence = priorEvidence.slice();
       const initialEvidence = config.initial_evidence?.slice() ?? [];
@@ -396,7 +397,12 @@ async function run(config) {
           });
         },
         finishTurn({ message }) {
+          endedRound = requestCount;
+          const roundTools = Array.isArray(message.content)
+            ? message.content.filter((b) => b?.type === 'toolCall' && typeof b.name === 'string').map((b) => b.name).slice(0, 8)
+            : [];
           const details = { round: requestCount, elapsed_ms: Date.now() - modelStarted, stop: message.stopReason };
+          if (roundTools.length) details.tools = roundTools;
           if (trace) {
             details.delegate_requested = message.content.some(
               (block) => block.type === 'toolCall' && block.name === 'delegate_wiki_research',
@@ -437,6 +443,14 @@ async function run(config) {
         if (Date.now() >= deadline) break;
       } finally {
         clearTimeout(timer);
+        if (requestCount > endedRound && modelStarted > 0) {
+          endedRound = requestCount;
+          event('model_end', {
+            round: requestCount,
+            elapsed_ms: Date.now() - modelStarted,
+            stop: Date.now() >= deadline ? 'aborted' : 'error',
+          });
+        }
       }
       priorEvidence.push(...thisAttempt);
       while (priorEvidence.length && estimatedTokens(priorEvidence) > settings.context_window) priorEvidence.shift();

@@ -598,3 +598,34 @@ def test_admin_team_kb_backups_endpoints_and_ui_tab(tmp_path):
     assert client.post("/api/team-kb/backups/restore", headers=HEADERS, json={"mode": "snapshot", "target": "20261208-030000-daily"}).json()["pre_restore_id"] == "20261208-163100-pre-restore"
     assert [c[0] for c in calls] == ["kb_backups_list", "kb_backup_create", "kb_restore_preview", "kb_restore_apply"]
 
+
+def test_admin_qa_renders_and_returns_round_timings(tmp_path):
+    from src.qa_library import QaService, QaStore
+
+    store = _store(tmp_path)
+    qa_store = QaStore(tmp_path / "db.sqlite3")
+    qa_store.initialize()
+    timings = [
+        {"round": 1, "ms": 3400, "stop": "toolUse", "tools": ["search_wiki"]},
+        {"round": 2, "ms": 2100, "stop": "stop"},
+    ]
+    qa_store.record(
+        "om_rt",
+        "举荐是哪个赛季的特色玩法",
+        "S7 汉祚黄天",
+        sources={"team_kb": []},
+        model="MiniMax-M4",
+        elapsed_ms=5500,
+        domain="team_kb",
+        round_timings=timings,
+    )
+    client = TestClient(
+        create_admin_app(store, qa_service=QaService(answer_client=None, store=qa_store)),
+        base_url="http://127.0.0.1:8901",
+    )
+    html = client.get("/").text
+    assert "formatRoundTimings" in html
+    items = client.get("/api/qa?status=pending").json()["items"]
+    assert len(items) == 1 and items[0]["round_timings"] == timings
+
+
