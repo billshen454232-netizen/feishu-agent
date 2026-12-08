@@ -433,7 +433,7 @@ def create_admin_app(
             raise HTTPException(status_code=404, detail="team kb audit unavailable")
         try:
             target = payload["pools"] if "pools" in payload else payload.get("models")
-            config = team_kb_audit.set_model_overrides(target)
+            config = team_kb_audit.set_model_overrides(target, channel_concurrency=payload.get("channel_concurrency"))
         except AuditError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if team_kb_model_broker is not None:
@@ -1247,6 +1247,9 @@ _INDEX_HTML = r"""<!doctype html>
                 <label style="flex:1.5 1 180px;display:grid;gap:3px">API Key（已存渠道留空复用原密钥）
                   <input id="md-key" type="password" placeholder="留空复用，或填新 sk-..." autocomplete="off" style="width:100%;padding:5px 8px;border:1px solid var(--line);border-radius:4px;background:#fff;font-family:monospace;font-size:12px">
                 </label>
+                <label id="md-concurrency-wrap" style="width:120px;display:grid;gap:3px">渠道并发上限
+                  <input id="md-concurrency" type="number" min="1" max="128" placeholder="不限" style="width:100%;padding:5px 8px;border:1px solid var(--line);border-radius:4px;background:#fff;font-size:12px">
+                </label>
                 <button type="button" id="md-fetch" class="btn primary">拉取模型列表</button>
                 <button type="button" id="md-probe" class="btn">测试已选模型</button>
               </div>
@@ -1278,6 +1281,7 @@ _INDEX_HTML = r"""<!doctype html>
                 <button type="submit" class="btn primary">保存 Wiki 模型</button>
               </div>
               <p class="mode-hint">按优先级从高到低调用（子代理按负载轮询），主模型卡顿 25 秒自动顺延。密钥保留在内网，保存后快速同步生效。</p>
+              <div id="wiki-channel-limits" style="padding:8px 10px;background:var(--paper);border-radius:6px;display:grid;gap:6px;margin:8px 0"></div>
               <div id="wiki-models-list" style="display:grid;gap:8px;margin:8px 0"></div>
               <div id="wiki-embedding-note" class="hint" hidden></div>
             </form>
@@ -2195,6 +2199,7 @@ const modelUi = {
   selectedChannel: { wiki: "", gateway: "" },
   draftUrl: { wiki: "", gateway: "" },
   draftKey: { wiki: "", gateway: "" },
+  draftConc: "",
   newChannels: { wiki: {}, gateway: {} },
   cache: { wiki: {}, gateway: {} },
   discovered: { wiki: [], gateway: [] },
@@ -2319,8 +2324,10 @@ function renderDiscoverArea() {
       const preferred = channels.find((c) => c.label.includes("llmapi")) || channels[0];
       modelUi.selectedChannel[scope] = preferred.channel_id;
       modelUi.draftUrl[scope] = preferred.endpoint || "";
+      if (scope === "wiki") modelUi.draftConc = preferred.concurrency ? String(preferred.concurrency) : "";
     } else {
       modelUi.selectedChannel[scope] = "__new__";
+      if (scope === "wiki") modelUi.draftConc = "";
     }
     applyCachedSelection(scope);
   }
@@ -2330,9 +2337,10 @@ function renderDiscoverArea() {
   const chips = channels.map((ch) => {
     const cached = findCachedDiscovery(scope, ch.channel_id, ch.endpoint);
     const badge = cached?.models?.length ? ` · ${cached.models.length}` : "";
+    const concBadge = scope === "wiki" && ch.concurrency ? ` · 并发${ch.concurrency}` : "";
     return `
       <button type="button" class="chip md-ch-btn" data-cid="${esc(ch.channel_id)}" aria-pressed="${ch.channel_id === activeCid}">
-        ${esc(ch.label)} (${esc(ch.key_hint || "***")})${badge}
+        ${esc(ch.label)} (${esc(ch.key_hint || "***")})${badge}${concBadge}
       </button>`;
   }).join("");
   $("#models-channels-row").innerHTML = `<span class="hint">已存渠道：</span>${chips}
@@ -2340,6 +2348,8 @@ function renderDiscoverArea() {
 
   $("#md-url").value = modelUi.draftUrl[scope] || "";
   $("#md-key").value = modelUi.draftKey[scope] || "";
+  $("#md-concurrency-wrap").style.display = scope === "wiki" ? "grid" : "none";
+  if (scope === "wiki") $("#md-concurrency").value = modelUi.draftConc || "";
   $("#md-filter").value = modelUi.filter[scope] || "";
   if (!modelUi.discovering && !modelUi.probing) {
     $("#md-status").textContent = modelUi.statusText[scope] || "";
@@ -2470,6 +2480,7 @@ function renderAllModels(wikiCfg, gwCfg, { forceWiki = false, forceGw = false } 
           <div class="pool-rows" style="display:grid;gap:6px">${body}</div>
         </div>`;
     }).join("");
+    renderWikiChannelLimits();
     const emb = lastWikiModelsCfg?.embedding_model || "";
     const embNote = $("#wiki-embedding-note");
     embNote.hidden = !emb;
@@ -2477,6 +2488,68 @@ function renderAllModels(wikiCfg, gwCfg, { forceWiki = false, forceGw = false } 
     wikiModelsLoaded = true;
   }
   syncScopeVisibility();
+}
+
+function renderWikiChannelLimits() {
+  const box = $("#wiki-channel-limits");
+  if (!box) return;
+  const existingVals = {};
+  box.querySelectorAll(".wc-limit").forEach((inp) => { existingVals[inp.dataset.cid] = inp.value; });
+  const stored = (lastWikiModelsCfg?.channels || []).map((ch) => ({
+    channel_id: ch.channel_id,
+    label: ch.label || ch.endpoint || ch.channel_id,
+    key_hint: ch.key_hint || "***",
+    concurrency: ch.concurrency || "",
+  }));
+  const staged = Object.entries(modelUi.newChannels.wiki || {}).map(([cid, ch]) => ({
+    channel_id: cid,
+    label: ch.label || ch.endpoint || cid,
+    key_hint: "新渠道",
+    concurrency: ch.concurrency || "",
+  }));
+  const allChannels = [...stored, ...staged];
+  if (!allChannels.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const rowsHtml = allChannels.map((ch) => {
+    const val = Object.hasOwn(existingVals, ch.channel_id) ? existingVals[ch.channel_id] : (ch.concurrency ? String(ch.concurrency) : "");
+    return `
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;background:#fff;padding:4px 8px;border:1px solid var(--line);border-radius:4px">
+        <span>${esc(ch.label)} <span class="hint">(${esc(ch.key_hint)})</span></span>
+        <input type="number" class="wc-limit" data-cid="${esc(ch.channel_id)}" value="${esc(val)}" min="1" max="128" placeholder="不限" style="width:68px;padding:3px 6px;border:1px solid var(--line);border-radius:4px">
+      </label>`;
+  }).join("");
+  box.innerHTML = `
+    <div style="font-size:12px"><strong>API 渠道并发额度</strong> <span class="hint" id="wiki-conc-summary"></span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px">${rowsHtml}</div>`;
+  updateWikiConcSummary();
+}
+
+function updateWikiConcSummary() {
+  const el = $("#wiki-conc-summary");
+  if (!el) return;
+  const workerCap = Number(lastWikiModelsCfg?.worker_concurrency || 12);
+  const limits = {};
+  $("#wiki-channel-limits")?.querySelectorAll(".wc-limit").forEach((inp) => {
+    const n = Number(inp.value);
+    if (inp.value.trim() && Number.isInteger(n) && n >= 1) limits[inp.dataset.cid] = Math.min(128, n);
+  });
+  const mainBlock = $("#wiki-models-form")?.querySelector('[data-pool-block="main"]');
+  const enabledCids = new Set(
+    [...(mainBlock?.querySelectorAll(".wiki-model-row") || [])]
+      .filter((r) => r.querySelector(".wm-enabled")?.checked)
+      .map((r) => r.dataset.channelId || "")
+  );
+  let effectiveCap = workerCap;
+  if (enabledCids.size) {
+    let sumCap = 0;
+    let hasUnlimited = false;
+    enabledCids.forEach((cid) => {
+      if (limits[cid]) sumCap += limits[cid];
+      else hasUnlimited = true;
+    });
+    if (!hasUnlimited) effectiveCap = Math.min(workerCap, sumCap);
+  }
+  el.textContent = `Worker 槽位 ${workerCap}；当前主问答最多同时领取 ${effectiveCap} 条（留空=不限，总上限受 ${workerCap} 制约）`;
 }
 let routingMode = null;
 let routingSaving = false;
@@ -2807,6 +2880,26 @@ $("#models-scope-tabs").addEventListener("change", (event) => {
 });
 $("#md-url").addEventListener("input", (event) => { modelUi.draftUrl[modelUi.scope] = event.target.value; });
 $("#md-key").addEventListener("input", (event) => { modelUi.draftKey[modelUi.scope] = event.target.value; });
+$("#md-concurrency").addEventListener("input", (event) => {
+  modelUi.draftConc = event.target.value;
+  const cid = modelUi.selectedChannel.wiki;
+  if (cid && cid !== "__new__") {
+    const inp = $(`#wiki-channel-limits .wc-limit[data-cid="${CSS.escape(cid)}"]`);
+    if (inp) { inp.value = event.target.value; updateWikiConcSummary(); }
+  }
+});
+$("#wiki-models-form").addEventListener("input", (event) => {
+  const lim = event.target.closest(".wc-limit");
+  if (!lim) return;
+  if (lim.dataset.cid === modelUi.selectedChannel.wiki) {
+    modelUi.draftConc = lim.value;
+    $("#md-concurrency").value = lim.value;
+  }
+  updateWikiConcSummary();
+});
+$("#wiki-models-form").addEventListener("change", (event) => {
+  if (event.target.closest(".wm-enabled")) updateWikiConcSummary();
+});
 $("#md-filter").addEventListener("input", (event) => { modelUi.filter[modelUi.scope] = event.target.value; renderDiscoverArea(); });
 $("#md-list").addEventListener("change", (event) => {
   const chk = event.target.closest(".md-item-chk");
@@ -2823,9 +2916,14 @@ $("#models-discover-box").addEventListener("click", async (event) => {
     modelUi.draftKey[scope] = "";
     if (cid === "__new__") {
       modelUi.draftUrl[scope] = "";
+      if (scope === "wiki") modelUi.draftConc = "";
     } else {
       const ch = currentChannelsFor(scope).find((c) => c.channel_id === cid);
       modelUi.draftUrl[scope] = ch?.endpoint || "";
+      if (scope === "wiki") {
+        const limInp = $(`#wiki-channel-limits .wc-limit[data-cid="${CSS.escape(cid)}"]`);
+        modelUi.draftConc = limInp ? limInp.value : (ch?.concurrency ? String(ch.concurrency) : "");
+      }
     }
     modelUi.checked[scope].clear();
     applyCachedSelection(scope);
@@ -2853,7 +2951,11 @@ $("#models-discover-box").addEventListener("click", async (event) => {
       if (!urlVal || !keyVal) { toast("新建或更换地址时需填写完整 API 链接与 API Key", true); return; }
       useCid = `new_${++newChannelSeq}`;
       try { useSource = new URL(urlVal).host; } catch { useSource = urlVal; }
-      modelUi.newChannels[scope][useCid] = { endpoint: urlVal, api_key: keyVal, label: useSource };
+      const rawConc = Number($("#md-concurrency")?.value || "");
+      modelUi.newChannels[scope][useCid] = {
+        endpoint: urlVal, api_key: keyVal, label: useSource,
+        ...(scope === "wiki" && Number.isInteger(rawConc) && rawConc >= 1 ? { concurrency: Math.min(128, rawConc) } : {}),
+      };
     }
     const existingRows = [...rowsWrap.querySelectorAll(".wiki-model-row")];
     const maxPrio = Math.max(95, ...existingRows.map((r) => Number(r.querySelector(".wm-prio").value) || 0));
@@ -2876,6 +2978,7 @@ $("#models-discover-box").addEventListener("click", async (event) => {
       rowsWrap.insertAdjacentHTML("afterbegin", html);
       added += 1;
     });
+    if (scope === "wiki") renderWikiChannelLimits();
     toast(added ? `已将 ${added} 个模型加入 ${targetPool}，请记得点击保存` : "所选模型已在该池中");
     return;
   }
@@ -2978,6 +3081,7 @@ $("#wiki-models-control").addEventListener("click", (event) => {
       return;
     }
     row.remove();
+    if (poolKey === "main") updateWikiConcSummary();
     if (!remaining.length) {
       block.querySelector(".pool-rows").innerHTML = `<div class="hint empty-pool-note" style="font-size:12px">${poolKey === "nightly_audit" ? "当前未单独配置，自动复用「查证子代理 (subagents)」模型池。" : "暂无模型"}</div>`;
     }
@@ -3032,6 +3136,15 @@ $("#wiki-models-form").onsubmit = async (event) => {
     if (usedCids.has(cid)) newChannels[cid] = { base_url: entry.endpoint, api_key: entry.api_key };
   }
   const body = Object.keys(newChannels).length ? { pools, new_channels: newChannels } : { pools };
+  const channelConcurrency = {};
+  form.querySelectorAll("#wiki-channel-limits .wc-limit").forEach((inp) => {
+    const cid = inp.dataset.cid;
+    const raw = inp.value.trim();
+    if (!cid || !raw) return;
+    const val = Number(raw);
+    if (Number.isInteger(val) && val >= 1 && val <= 128) channelConcurrency[cid] = val;
+  });
+  body.channel_concurrency = channelConcurrency;
   wikiModelsSaving = true;
   button.disabled = true;
   try {

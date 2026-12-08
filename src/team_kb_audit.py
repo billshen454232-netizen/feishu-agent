@@ -247,13 +247,37 @@ class TeamKbAuditStore:
             if not cid or cid in seen or (endpoint and not endpoint.startswith(("http://", "https://"))):
                 continue
             seen.add(cid)
-            cleaned.append({
+            item_out = {
                 "channel_id": cid,
                 "label": str(ch.get("label") or "")[:120],
                 "endpoint": endpoint,
                 "key_hint": str(ch.get("key_hint") or "***")[:32],
                 "provider": str(ch.get("provider") or "openai_compatible")[:40],
-            })
+            }
+            conc = ch.get("concurrency")
+            if type(conc) is int and 1 <= conc <= 128:
+                item_out["concurrency"] = conc
+            cleaned.append(item_out)
+        return cleaned
+
+    @staticmethod
+    def _clean_channel_concurrency(raw_map: Any) -> dict[str, int]:
+        if raw_map is None:
+            return {}
+        if not isinstance(raw_map, dict):
+            raise AuditError("channel_concurrency must be an object")
+        cleaned: dict[str, int] = {}
+        for raw_cid, raw_val in list(raw_map.items())[:40]:
+            cid = str(raw_cid or "").strip()[:64]
+            if not cid or raw_val is None or raw_val == "":
+                continue
+            try:
+                val = int(raw_val) if not isinstance(raw_val, bool) else -1
+            except (TypeError, ValueError):
+                raise AuditError("渠道并发上限须为 1–128 的整数") from None
+            if not 1 <= val <= 128:
+                raise AuditError("渠道并发上限须为 1–128 的整数")
+            cleaned[cid] = val
         return cleaned
 
     @classmethod
@@ -289,6 +313,7 @@ class TeamKbAuditStore:
         pools: Any = None,
         channels: Any = None,
         embedding_model: str = "",
+        worker_concurrency: Any = None,
         now: Optional[int] = None,
     ) -> dict[str, Any]:
         ts = int(time.time()) if now is None else int(now)
@@ -296,6 +321,7 @@ class TeamKbAuditStore:
         cleaned_main = cleaned_pools["main"]
         cleaned_channels = self._clean_channels(channels)
         clean_embed = str(embedding_model or "").strip()[:120]
+        clean_workers = str(max(1, int(worker_concurrency))) if type(worker_concurrency) is int and 1 <= worker_concurrency <= 128 else ""
         with closing(self._connect()) as conn, conn:
             ctrl = {
                 row["key"]: row["value"]
@@ -304,13 +330,16 @@ class TeamKbAuditStore:
                     "('model_overrides', 'model_overrides_version', 'model_applied_version')"
                 )
             }
-            for key, value in (
+            pairs = [
                 ("reported_models", json.dumps(cleaned_main, ensure_ascii=False)),
                 ("reported_model_pools", json.dumps(cleaned_pools, ensure_ascii=False)),
                 ("reported_model_channels", json.dumps(cleaned_channels, ensure_ascii=False)),
                 ("reported_embedding_model", clean_embed),
                 ("reported_models_at", str(ts)),
-            ):
+            ]
+            if clean_workers:
+                pairs.append(("reported_worker_concurrency", clean_workers))
+            for key, value in pairs:
                 conn.execute(
                     "INSERT INTO team_kb_audit_control(key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -355,7 +384,7 @@ class TeamKbAuditStore:
                 for row in conn.execute(
                     "SELECT key, value FROM team_kb_audit_control WHERE key IN "
                     "('reported_models', 'reported_model_pools', 'reported_model_channels', 'reported_embedding_model', "
-                    "'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
+                    "'reported_worker_concurrency', 'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
                 )
             }
         try:
@@ -378,7 +407,11 @@ class TeamKbAuditStore:
         applied_version = int(ctrl.get("model_applied_version") or 0)
         reported_at = int(ctrl.get("reported_models_at") or 0)
         embedding_model = str(ctrl.get("reported_embedding_model") or "")
-        channels = reported_channels_raw if isinstance(reported_channels_raw, list) else []
+        try:
+            worker_concurrency = max(1, int(ctrl.get("reported_worker_concurrency") or 12))
+        except (TypeError, ValueError):
+            worker_concurrency = 12
+        channels = [dict(ch) for ch in reported_channels_raw if isinstance(ch, dict)] if isinstance(reported_channels_raw, list) else []
         if isinstance(reported_pools_raw, dict):
             pools = {
                 name: [dict(m) for m in (reported_pools_raw.get(name) or []) if isinstance(m, dict)]
@@ -400,25 +433,41 @@ class TeamKbAuditStore:
                             [dict(m) for m in overrides[name] if isinstance(m, dict)],
                             key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")),
                         )
+                ov_conc = overrides.get("channel_concurrency")
+                if isinstance(ov_conc, dict):
+                    for ch in channels:
+                        cid = ch.get("channel_id")
+                        if cid in ov_conc:
+                            ch["concurrency"] = ov_conc[cid]
+                        else:
+                            ch.pop("concurrency", None)
         return {
             "pools": pools,
             "models": pools["main"],
             "channels": channels,
             "embedding_model": embedding_model,
+            "worker_concurrency": worker_concurrency,
             "desired_version": desired_version,
             "applied_version": applied_version,
             "reported_at": reported_at,
         }
 
-    def set_model_overrides(self, items_or_pools: Any, *, now: Optional[int] = None) -> dict[str, Any]:
+    def set_model_overrides(self, items_or_pools: Any, *, channel_concurrency: Any = None, now: Optional[int] = None) -> dict[str, Any]:
         if isinstance(items_or_pools, dict):
             cleaned_payload: Any = self._clean_model_pools(items_or_pools, require_one_enabled=True)
             if not any(cleaned_payload.values()):
                 raise AuditError("请至少保留一个模型配置")
+            if channel_concurrency is not None:
+                cleaned_payload["channel_concurrency"] = self._clean_channel_concurrency(channel_concurrency)
         elif isinstance(items_or_pools, list):
             cleaned_payload = self._clean_model_items(items_or_pools, require_one_enabled=True)
             if not cleaned_payload:
                 raise AuditError("请至少保留一个模型配置")
+            if channel_concurrency is not None:
+                cleaned_payload = {
+                    "main": cleaned_payload,
+                    "channel_concurrency": self._clean_channel_concurrency(channel_concurrency),
+                }
         else:
             raise AuditError("models must be a list or pool map")
         with closing(self._connect()) as conn, conn:

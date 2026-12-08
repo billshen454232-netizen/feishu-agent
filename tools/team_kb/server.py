@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -393,6 +394,7 @@ class KnowledgeBase:
         if isinstance(data.get("models"), list):
             raw_entries.extend(m for m in data["models"] if isinstance(m, dict))
         pi_cfg = data.get("pi") if isinstance(data.get("pi"), dict) else {}
+        conc_raw = pi_cfg.get("channel_concurrency") if isinstance(pi_cfg.get("channel_concurrency"), dict) else {}
         for pool_name in ("subagents", "nightly_audit"):
             pool_raw = pi_cfg.get(pool_name) if isinstance(pi_cfg.get(pool_name), dict) else {}
             if isinstance(pool_raw.get("models"), list):
@@ -412,13 +414,17 @@ class KnowledgeBase:
                 cid = cls._channel_fingerprint("", key)
             if cid not in secret_map:
                 secret_map[cid] = {"base_url": clean, "api_key": key, "provider": "openai_compatible"}
-                channels_out.append({
+                entry_out = {
                     "channel_id": cid,
                     "label": urlsplit(clean).netloc or clean,
                     "endpoint": clean,
                     "key_hint": cls._mask_key(key),
                     "provider": "openai_compatible",
-                })
+                }
+                cap = conc_raw.get(cid)
+                if type(cap) is int and 1 <= cap <= 128:
+                    entry_out["concurrency"] = cap
+                channels_out.append(entry_out)
         return channels_out, secret_map
 
     def sanitized_models(self) -> List[Dict]:
@@ -450,7 +456,11 @@ class KnowledgeBase:
         if not channels:
             fake_data = {
                 "models": getattr(ai, "all_models", None) or getattr(ai, "models", None) or [],
-                "pi": {"subagents": {"models": list(sub_roster)}, "nightly_audit": {"models": list(na_roster)}},
+                "pi": {
+                    "subagents": {"models": list(sub_roster)},
+                    "nightly_audit": {"models": list(na_roster)},
+                    "channel_concurrency": dict(getattr(ai, "pi_channel_concurrency", None) or {}),
+                },
             }
             channels, _ = self._collect_channels_from_data(fake_data)
         return {
@@ -461,12 +471,15 @@ class KnowledgeBase:
             },
             "channels": channels,
             "embedding_model": str(emb.get("model") or ""),
+            "worker_concurrency": QuestionPoller.WORKERS,
         }
 
-    def apply_model_overrides(self, overrides, *, new_channels: Optional[Dict] = None) -> bool:
+    def apply_model_overrides(self, overrides, *, new_channels: Optional[Dict] = None,
+                              channel_concurrency: Optional[Dict] = None) -> bool:
         """Apply pool additions, removals, priority & enabled updates to ``ai_config_path`` and hot-reload."""
         if not overrides or self.ai_config_path is None or not self.ai_config_path.is_file():
             return False
+        conc_spec = channel_concurrency
         if isinstance(overrides, list):
             legacy_mode = True
             pool_overrides = {"main": overrides}
@@ -476,9 +489,11 @@ class KnowledgeBase:
                 key: val for key, val in overrides.items()
                 if key in ("main", "subagents", "nightly_audit") and isinstance(val, list)
             }
+            if conc_spec is None and isinstance(overrides.get("channel_concurrency"), dict):
+                conc_spec = overrides.get("channel_concurrency")
         else:
             return False
-        if not pool_overrides:
+        if not pool_overrides and conc_spec is None:
             return False
 
         def apply_legacy_entries(entries: List[Dict], spec_list: List[Dict]) -> bool:
@@ -560,6 +575,7 @@ class KnowledgeBase:
             raw = self.ai_config_path.read_text(encoding="utf-8")
             data = json.loads(raw)
             _, channel_secrets = self._collect_channels_from_data(data)
+            cid_alias: Dict[str, str] = {}
             if isinstance(new_channels, dict):
                 for cid, ch in new_channels.items():
                     if isinstance(ch, dict) and ch.get("base_url") and ch.get("api_key"):
@@ -568,9 +584,11 @@ class KnowledgeBase:
                         except ValueError:
                             continue
                         key = str(ch["api_key"]).strip()
+                        actual_cid = self._channel_fingerprint(clean, key)
                         secret_entry = {"base_url": clean, "api_key": key, "provider": "openai_compatible"}
                         channel_secrets[str(cid)] = secret_entry
-                        channel_secrets[self._channel_fingerprint(clean, key)] = secret_entry
+                        channel_secrets[actual_cid] = secret_entry
+                        cid_alias[str(cid)] = actual_cid
             changed = False
             if legacy_mode:
                 if "main" in pool_overrides and isinstance(data.get("models"), list):
@@ -605,6 +623,21 @@ class KnowledgeBase:
                             if pool_changed:
                                 na_cfg["models"] = rebuilt
                                 changed = True
+                    if isinstance(conc_spec, dict):
+                        next_conc: Dict[str, int] = {}
+                        for raw_cid, raw_val in conc_spec.items():
+                            resolved_cid = cid_alias.get(str(raw_cid), str(raw_cid).strip())
+                            if not resolved_cid or raw_val is None or raw_val == "":
+                                continue
+                            if type(raw_val) is int and 1 <= raw_val <= 128:
+                                next_conc[resolved_cid] = raw_val
+                        prev_conc = pi_cfg.get("channel_concurrency") if isinstance(pi_cfg.get("channel_concurrency"), dict) else {}
+                        if next_conc != prev_conc:
+                            if next_conc:
+                                pi_cfg["channel_concurrency"] = next_conc
+                            else:
+                                pi_cfg.pop("channel_concurrency", None)
+                            changed = True
             if changed:
                 tmp = self.ai_config_path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1399,6 +1432,7 @@ class GatewaySync(threading.Thread):
                     "pools": payload["pools"],
                     "channels": payload["channels"],
                     "embedding_model": payload["embedding_model"],
+                    "worker_concurrency": payload.get("worker_concurrency", QuestionPoller.WORKERS),
                     "applied_version": self._applied_model_version,
                 })
                 self._models_warned = False
@@ -1413,6 +1447,7 @@ class GatewaySync(threading.Thread):
                         "pools": after["pools"],
                         "channels": after["channels"],
                         "embedding_model": after["embedding_model"],
+                        "worker_concurrency": after.get("worker_concurrency", QuestionPoller.WORKERS),
                         "applied_version": self._applied_model_version,
                     })
             except RuntimeError as exc:
@@ -1544,7 +1579,7 @@ class QuestionPoller(threading.Thread):
     """Long-polls the Gateway for Feishu questions (design §5.1) and answers them in a small thread pool."""
 
     WAIT_SECONDS = 25
-    WORKERS = 4
+    WORKERS = 12
 
     def __init__(self, kb: KnowledgeBase, base_url: str, token: str, workers: int = WORKERS, *, table_answer=None,
                  agent_pool: Optional[pi_qa.AgentPool] = None) -> None:
@@ -1553,18 +1588,111 @@ class QuestionPoller(threading.Thread):
         self._table_answer = table_answer
         self._agent_pool = agent_pool
         self._queue_path = "/internal/team-kb/table-questions-v2" if table_answer else "/internal/team-kb/questions"
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="team-kb-answer") if not table_answer else None
+        self._workers = max(1, int(workers))
+        self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="team-kb-answer") if not table_answer else None
+        self._quota_cond = threading.Condition()
+        self._in_flight = 0
+        self._channel_inflight: Dict[str, int] = {}
         self._last_error = ""
         self._tools_lock = threading.Lock()
         self._tools = None
         self._tool_index = None
         self._session_locks = [threading.Lock() for _ in range(32)]
 
-    def _wiki_agent(self, item, question_id):
+    @staticmethod
+    def _model_channel_id(model_entry: Dict) -> str:
+        url = str(model_entry.get("base_url") or "").strip()
+        key = str(model_entry.get("api_key") or "").strip()
+        if not (url and key):
+            return ""
+        try:
+            clean = KnowledgeBase._normalize_api_base(url)
+        except ValueError:
+            clean = url.rstrip("/")
+        return KnowledgeBase._channel_fingerprint(clean, key)
+
+    def _enabled_main_channel_caps(self) -> Optional[Dict[str, Optional[int]]]:
+        if self._table_answer is not None or self.kb is None or self.kb.ai is None:
+            return None
+        models = list(getattr(self.kb.ai, "models", None) or ())
+        if not models:
+            return None
+        conc_map = getattr(self.kb.ai, "pi_channel_concurrency", None) or {}
+        caps: Dict[str, Optional[int]] = {}
+        for m in models:
+            if not isinstance(m, dict) or m.get("enabled", True) is False:
+                continue
+            cid = self._model_channel_id(m)
+            if cid not in caps:
+                raw_cap = conc_map.get(cid)
+                caps[cid] = raw_cap if (type(raw_cap) is int and 1 <= raw_cap <= 128) else None
+        return caps or None
+
+    def _available_slots_locked(self) -> int:
+        free_workers = self._workers - self._in_flight
+        if free_workers <= 0:
+            return 0
+        caps = self._enabled_main_channel_caps()
+        if caps is None:
+            return free_workers
+        api_free = 0
+        for cid, cap in caps.items():
+            if cap is None:
+                api_free += free_workers
+            else:
+                api_free += max(0, cap - self._channel_inflight.get(cid, 0))
+        return max(0, min(free_workers, api_free))
+
+    def _reserve_channel_locked(self) -> Optional[str]:
+        caps = self._enabled_main_channel_caps()
+        if not caps:
+            return None
+        for cid, cap in caps.items():
+            if cap is None or self._channel_inflight.get(cid, 0) < cap:
+                self._channel_inflight[cid] = self._channel_inflight.get(cid, 0) + 1
+                return cid
+        return None
+
+    def _release_slot(self, leased_cid: Optional[str]) -> None:
+        with self._quota_cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if leased_cid:
+                cur = self._channel_inflight.get(leased_cid, 0)
+                if cur <= 1:
+                    self._channel_inflight.pop(leased_cid, None)
+                else:
+                    self._channel_inflight[leased_cid] = cur - 1
+            self._quota_cond.notify_all()
+
+    def _ai_for_lease(self, ai, leased_cid: Optional[str]):
+        models = list(getattr(ai, "models", None) or ())
+        if not leased_cid or len(models) <= 1:
+            return ai
+        with self._quota_cond:
+            caps = self._enabled_main_channel_caps() or {}
+            inflight = dict(self._channel_inflight)
+        preferred: List[Dict] = []
+        unsaturated: List[Dict] = []
+        saturated: List[Dict] = []
+        for m in models:
+            cid = self._model_channel_id(m) if isinstance(m, dict) else ""
+            if cid == leased_cid:
+                preferred.append(m)
+            else:
+                cap = caps.get(cid)
+                if cap is None or inflight.get(cid, 0) < cap:
+                    unsaturated.append(m)
+                else:
+                    saturated.append(m)
+        ai_copy = copy.copy(ai)
+        ai_copy.models = preferred + unsaturated + saturated
+        return ai_copy
+
+    def _wiki_agent(self, item, question_id, leased_cid: Optional[str] = None):
         from wiki_tools import Embeddings
 
         started = time.perf_counter()
-        ai = self.kb.ai
+        ai = self._ai_for_lease(self.kb.ai, leased_cid)
         index = self.kb.index.qa
         question, references = str(item.get("text") or ""), item.get("references") or []
         scope = item.get("scope")
@@ -1640,14 +1768,31 @@ class QuestionPoller(threading.Thread):
             self.kb.qa_vectors.record_fast(clean_question, result, kb_version, qa_index=index)
         return result
 
+    def _run_pooled(self, item: Dict, leased_cid: Optional[str]) -> None:
+        try:
+            self.answer_one(item, leased_cid=leased_cid)
+        finally:
+            self._release_slot(leased_cid)
+
     def run(self) -> None:
         while True:
             try:
-                for item in self.poll_once():
-                    if self._pool is None:
+                if self._pool is None:
+                    for item in self.poll_once():
                         self.answer_one(item)
-                    else:
-                        self._pool.submit(self.answer_one, item)
+                else:
+                    with self._quota_cond:
+                        slots = self._available_slots_locked()
+                        while slots <= 0:
+                            self._quota_cond.wait(timeout=1.0)
+                            slots = self._available_slots_locked()
+                    items = self.poll_once(limit=slots)
+                    if items:
+                        with self._quota_cond:
+                            for item in items:
+                                self._in_flight += 1
+                                leased_cid = self._reserve_channel_locked()
+                                self._pool.submit(self._run_pooled, item, leased_cid)
                 if self._last_error:
                     logger.warning("question polling recovered")
                 self._last_error = ""
@@ -1658,11 +1803,13 @@ class QuestionPoller(threading.Thread):
                 self._last_error = message
                 time.sleep(15 if "HTTP 404" in message else 5)
 
-    def poll_once(self) -> List[Dict]:
+    def poll_once(self, limit: Optional[int] = None) -> List[Dict]:
         path = "{}?wait={}".format(self._queue_path, self.WAIT_SECONDS)
+        if limit is not None and self._table_answer is None:
+            path += "&limit={}".format(max(1, int(limit)))
         return list(self._call("GET", path, timeout=self.WAIT_SECONDS + 15).get("items") or [])
 
-    def answer_one(self, item: Dict) -> Dict:
+    def answer_one(self, item: Dict, *, leased_cid: Optional[str] = None) -> Dict:
         question_id = str(item.get("id") or "")
         if self._table_answer is not None:
             try:
@@ -1678,7 +1825,7 @@ class QuestionPoller(threading.Thread):
             return result
         try:
             if getattr(self.kb.ai, "wiki_engine", "direct") == "pi" and hasattr(self.kb.ai, "pi_settings"):
-                result = self._wiki_agent(item, question_id)
+                result = self._wiki_agent(item, question_id, leased_cid=leased_cid)
             else:
                 result = qa.answer(str(item.get("text") or ""), self.kb.index.qa, self.kb.ai,
                                    references=item.get("references") or [])

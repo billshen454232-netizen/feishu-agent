@@ -702,13 +702,15 @@ def _add_gateway_worker_routes(
     @app.get("/internal/team-kb/questions", include_in_schema=False)
     async def claim_team_kb_questions(
         wait: float = 0,
+        limit: int = 5,
         authorization: Optional[str] = Header(default=None),
         x_feishu_worker_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         store = require_team_kb_questions(authorization, x_feishu_worker_id)
+        claim_limit = max(1, min(int(limit), 20))
         deadline = time.monotonic() + max(0.0, min(wait, TEAM_KB_MAX_WAIT_SECONDS))
         while True:
-            items = store.claim()
+            items = store.claim(limit=claim_limit)
             if items:
                 logger.warning("team kb questions claimed ids=%s", [item["id"] for item in items])
                 return {"items": items}
@@ -806,6 +808,7 @@ def _add_gateway_worker_routes(
                 pools=payload.get("pools"),
                 channels=payload.get("channels"),
                 embedding_model=str(payload.get("embedding_model") or ""),
+                worker_concurrency=payload.get("worker_concurrency"),
             )
             if team_kb_model_broker is not None:
                 extra = team_kb_model_broker.channels_for(int(resp.get("desired_version") or 0), applied_version=applied)

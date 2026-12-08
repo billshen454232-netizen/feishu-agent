@@ -1445,5 +1445,51 @@ def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(t
     assert res3["ok"] is True and res3["model"] == "judge-model" and "S12" in res3["text"]
 
 
+def test_question_poller_workers_and_api_channel_quota(tmp_path):
+    assert server.QuestionPoller.WORKERS == 12
+    kb = _kb(tmp_path)
+    ai_path = tmp_path / "team-kb.ai.json"
+    c1 = kb._channel_fingerprint("https://api.one.example/v1", "k1")
+    c2 = kb._channel_fingerprint("https://api.two.example/v1", "k2")
+    ai_path.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "models": [
+            {"model": "m-primary", "base_url": "https://api.one.example/v1", "api_key": "k1", "priority": 100, "enabled": True},
+            {"model": "m-backup", "base_url": "https://api.two.example/v1", "api_key": "k2", "priority": 90, "enabled": True},
+        ],
+        "pi": {"channel_concurrency": {c1: 2, c2: 1}},
+    }), encoding="utf-8")
+    kb.ai_config_path = ai_path
+    kb.ai = server.cards.CardAI.from_file(str(ai_path))
+
+    poller = server.QuestionPoller(kb, "https://gw.invalid", "tok")
+    with poller._quota_cond:
+        assert poller._available_slots_locked() == 3  # min(WORKERS=12, c1(2)+c2(1)=3)
+        poller._in_flight += 1
+        lease1 = poller._reserve_channel_locked()
+        poller._in_flight += 1
+        lease2 = poller._reserve_channel_locked()
+        assert lease1 == c1 and lease2 == c1
+        assert poller._available_slots_locked() == 1
+        # Next request prefers c2 while c1 is at 2/2.
+        ai_third = poller._ai_for_lease(kb.ai, c2)
+        assert [m["model"] for m in ai_third.models] == ["m-backup", "m-primary"]
+        poller._in_flight += 1
+        lease3 = poller._reserve_channel_locked()
+        assert lease3 == c2
+        assert poller._available_slots_locked() == 0
+
+    poller._release_slot(lease1)
+    with poller._quota_cond:
+        assert poller._available_slots_locked() == 1
+        assert poller.poll_once.__name__ == "poll_once"
+    # Verify poll_once includes ?limit= when provided.
+    seen_paths = []
+    poller._call = lambda _m, path, **_kw: seen_paths.append(path) or {"items": []}
+    poller.poll_once(limit=3)
+    assert seen_paths == ["/internal/team-kb/questions?wait=25&limit=3"]
+
+
+
 
 

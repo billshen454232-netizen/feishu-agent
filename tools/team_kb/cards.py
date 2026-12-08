@@ -205,6 +205,7 @@ class CardAI:
         self.pi_import_batch_size = 0
         self.pi_import_background: tuple[dict, ...] = ()
         self.pi_nightly_audit: Dict = {}
+        self.pi_channel_concurrency: Dict[str, int] = {}
         self.wecom_tables_configured = any('wecom_tables' in model for model in models)
         self._open = None if allow_redirects else build_opener(_NoRedirects()).open
 
@@ -307,6 +308,20 @@ class CardAI:
                 "models": active_nightly or valid_models, "all_models": valid_models,
             }
         # A marked entry with missing fields must not trigger the legacy fallback.
+        chan_conc = pi.get("channel_concurrency")
+        if chan_conc is not None:
+            if not isinstance(chan_conc, dict):
+                raise ValueError("ai.json 的 pi.channel_concurrency 必须是对象")
+            parsed_conc: Dict[str, int] = {}
+            for cid, limit in chan_conc.items():
+                if not isinstance(cid, str) or not cid.strip():
+                    continue
+                if limit is None:
+                    continue
+                if type(limit) is not int or not 1 <= limit <= 128:
+                    raise ValueError("ai.json 的 pi.channel_concurrency 值须为 1–128 的整数")
+                parsed_conc[cid.strip()[:64]] = limit
+            ai.pi_channel_concurrency = parsed_conc
         ai.wecom_tables_configured = any('wecom_tables' in model for model in entries)
         return ai
 

@@ -828,3 +828,78 @@ def test_openai_responses_protocol_support_end_to_end(monkeypatch, tmp_path):
     monkeypatch.setattr(pi_qa, "_agent_exchange", lambda child, payload, _tool: seen_agent_cfg.append(payload) or {})
     pi_qa.run_agent([{"model": "gpt-6.2-sol", "base_url": "http://llmapi.example/v1", "api_key": "k1", "provider": "openai_responses"}], 30, "sys", "q", lambda *_: {})
     assert seen_agent_cfg[0]["models"][0]["provider"] == "openai_responses"
+
+
+def test_channel_concurrency_config_syncs_and_claims_by_limit(monkeypatch, tmp_path):
+    from src.app import _TeamKbModelBroker, create_app
+    from src.team_kb_questions import TeamKbQuestionStore
+
+    db_path = tmp_path / "jobs.sqlite3"
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+    broker = _TeamKbModelBroker()
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root)
+    ai_path = tmp_path / "team-kb.ai.json"
+    ai_path.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "models": [
+            {"model": "MiniMax-M4", "base_url": "https://api.minimax.chat/v1", "api_key": "k1", "priority": 100, "enabled": True},
+            {"model": "deepseek-v4.1-flash", "base_url": "https://llmapi.example/v1", "api_key": "k2", "priority": 90, "enabled": True},
+        ],
+    }), encoding="utf-8")
+    kb.ai_config_path = ai_path
+    import cards  # noqa: E402
+    kb.ai = cards.CardAI.from_file(str(ai_path))
+
+    pools = kb.sanitized_model_pools()
+    assert pools["worker_concurrency"] == 12
+    cids = {ch["label"]: ch["channel_id"] for ch in pools["channels"]}
+    audit_store.save_reported_models(
+        pools["pools"]["main"], pools=pools["pools"], channels=pools["channels"], worker_concurrency=12,
+    )
+
+    admin = TestClient(
+        create_admin_app(rep_store, team_kb_audit=audit_store, team_kb_model_broker=broker),
+        base_url="http://127.0.0.1:8901",
+    )
+    resp = admin.put("/api/team-kb/models", headers={"X-Admin-Request": "1"}, json={
+        "pools": pools["pools"],
+        "channel_concurrency": {cids["api.minimax.chat"]: 3, cids["llmapi.example"]: 2},
+    })
+    assert resp.status_code == 200
+    assert resp.json()["worker_concurrency"] == 12
+    pending_ch = {ch["channel_id"]: ch.get("concurrency") for ch in resp.json()["channels"]}
+    assert pending_ch[cids["api.minimax.chat"]] == 3 and pending_ch[cids["llmapi.example"]] == 2
+
+    cfg_disk = audit_store.get_model_config()
+    kb.apply_model_overrides(
+        {"main": cfg_disk["pools"]["main"], "channel_concurrency": {cids["api.minimax.chat"]: 3, cids["llmapi.example"]: 2}},
+    )
+    assert kb.ai.pi_channel_concurrency == {cids["api.minimax.chat"]: 3, cids["llmapi.example"]: 2}
+    assert {ch["channel_id"]: ch.get("concurrency") for ch in kb.sanitized_model_pools()["channels"]} == pending_ch
+
+    # Gateway /internal/team-kb/questions respects ?limit=N
+    cfg_path = tmp_path / "gw-config.json"
+    cfg_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "tok-kb", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "sec", "verification_token": "ver"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: object())
+    with TestClient(create_app(cfg_path)) as gw_client:
+        questions = TeamKbQuestionStore(db_path)
+        for i in range(4):
+            questions.ask(f"om_lim_{i}", "oc_1", f"问题{i}", now=1000 + i)
+        claimed = gw_client.get(
+            "/internal/team-kb/questions?wait=0&limit=2",
+            headers={"Authorization": "Bearer tok-kb", "X-Feishu-Worker-Id": "team-kb"},
+        ).json()["items"]
+        assert [it["id"] for it in claimed] == ["om_lim_0", "om_lim_1"]
+
