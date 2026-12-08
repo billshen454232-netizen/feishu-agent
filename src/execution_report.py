@@ -388,6 +388,111 @@ class ExecutionReportStore:
     def set_message_routing_groups(self, groups: dict[str, str]) -> None:
         self._set_setting(SETTING_MESSAGE_ROUTING_GROUPS, json.dumps(groups, sort_keys=True))
 
+    def get_discovered_models(self, scope: str) -> dict[str, dict[str, Any]]:
+        if scope not in ("gateway", "wiki"):
+            return {}
+        raw = self._get_setting(f"discovered_models:{scope}")
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for key, entry in parsed.items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            models = entry.get("models")
+            probes = entry.get("probes")
+            result[key] = {
+                "cache_key": key,
+                "endpoint": str(entry.get("endpoint") or "")[:240],
+                "fetched_at": int(entry.get("fetched_at") or 0),
+                "models": [m for m in models if isinstance(m, dict)] if isinstance(models, list) else [],
+                "probes": {str(k): v for k, v in probes.items() if isinstance(v, dict)} if isinstance(probes, dict) else {},
+            }
+        return result
+
+    def save_discovered_models(
+        self,
+        scope: str,
+        cache_key: str,
+        *,
+        endpoint: str,
+        models: list[dict[str, Any]],
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        if scope not in ("gateway", "wiki") or not cache_key:
+            return {}
+        ts = self._now(now)
+        current = self.get_discovered_models(scope)
+        prev_probes = (current.get(cache_key) or {}).get("probes") or {}
+        cleaned_models = [
+            {
+                "id": str(m.get("id") or "")[:160],
+                "suggested_provider": str(m.get("suggested_provider") or "openai_compatible")[:40],
+            }
+            for m in models[:500]
+            if isinstance(m, dict) and str(m.get("id") or "").strip()
+        ]
+        keep_ids = {m["id"] for m in cleaned_models}
+        kept_probes = {k: v for k, v in prev_probes.items() if k in keep_ids}
+        entry = {
+            "cache_key": cache_key[:64],
+            "endpoint": str(endpoint or "")[:240],
+            "fetched_at": ts,
+            "models": cleaned_models,
+            "probes": kept_probes,
+        }
+        current[entry["cache_key"]] = entry
+        if len(current) > 20:
+            ranked = sorted(current.items(), key=lambda kv: -int(kv[1].get("fetched_at") or 0))[:20]
+            current = dict(ranked)
+        self._set_setting(f"discovered_models:{scope}", json.dumps(current, ensure_ascii=False))
+        return entry
+
+    def save_probe_results(
+        self,
+        scope: str,
+        cache_key: str,
+        results: list[dict[str, Any]],
+        *,
+        endpoint: str = "",
+        now: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if scope not in ("gateway", "wiki") or not cache_key:
+            return {}
+        ts = self._now(now)
+        current = self.get_discovered_models(scope)
+        entry = current.get(cache_key) or {
+            "cache_key": cache_key[:64],
+            "endpoint": str(endpoint or "")[:240],
+            "fetched_at": ts,
+            "models": [],
+            "probes": {},
+        }
+        if endpoint:
+            entry["endpoint"] = str(endpoint)[:240]
+        probes = dict(entry.get("probes") or {})
+        for r in results[:30]:
+            if not isinstance(r, dict) or not r.get("model"):
+                continue
+            mid = str(r["model"])[:160]
+            probes[mid] = {
+                "model": mid,
+                "ok": bool(r.get("ok")),
+                "provider": str(r.get("provider") or "openai_compatible")[:40],
+                "rtt_ms": int(r.get("rtt_ms") or 0),
+                "error": str(r.get("error") or "")[:200],
+                "probed_at": ts,
+            }
+        entry["probes"] = probes
+        current[entry["cache_key"]] = entry
+        self._set_setting(f"discovered_models:{scope}", json.dumps(current, ensure_ascii=False))
+        return probes
+
     def _set_setting(self, key: str, value: str) -> None:
         with self._connect() as conn:
             conn.execute(

@@ -9,6 +9,7 @@ localhost) and the Host header must be a loopback name (blocks DNS rebinding).
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 import threading
@@ -152,12 +153,16 @@ def create_admin_app(
         if team_kb_audit is not None:
             result["team_kb_audit_open"] = team_kb_audit.count_open()
             result["team_kb_audit_notify_chats"] = team_kb_audit.get_notify_chats()
-            result["team_kb_models"] = team_kb_audit.get_model_config()
+            wiki_cfg = team_kb_audit.get_model_config()
+            wiki_cfg["discovered_cache"] = store.get_discovered_models("wiki")
+            result["team_kb_models"] = wiki_cfg
         if wiki_chat_routing_available:
             result["message_routing_mode"] = store.message_routing_mode()
             result["message_routing_groups"] = store.message_routing_groups()
         if gateway_ai is not None:
-            result["gateway_models"] = gateway_ai.get()
+            gw_cfg = gateway_ai.get()
+            gw_cfg["discovered_cache"] = store.get_discovered_models("gateway")
+            result["gateway_models"] = gw_cfg
         return result
 
     @app.get("/api/patterns")
@@ -351,11 +356,20 @@ def create_admin_app(
         logger.info("team kb audit notify_chats updated count=%s operator=%s", len(chats), request.state.operator)
         return {"notify_chats": chats}
 
+    def _discover_cache_key(payload: dict[str, Any], endpoint: str = "") -> str:
+        cid = str(payload.get("channel_id") or "").strip()
+        if cid:
+            return cid
+        raw_url = str(endpoint or payload.get("base_url") or payload.get("endpoint") or "").strip().rstrip("/")
+        return hashlib.sha256(raw_url.encode("utf-8")).hexdigest()[:12] if raw_url else ""
+
     @app.get("/api/team-kb/models")
     async def get_team_kb_models() -> dict[str, Any]:
         if team_kb_audit is None:
             raise HTTPException(status_code=404, detail="team kb audit unavailable")
-        return team_kb_audit.get_model_config()
+        cfg = team_kb_audit.get_model_config()
+        cfg["discovered_cache"] = store.get_discovered_models("wiki")
+        return cfg
 
     @app.put("/api/team-kb/models")
     async def set_team_kb_models(payload: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -371,6 +385,7 @@ def create_admin_app(
             if isinstance(new_channels, dict) and new_channels:
                 team_kb_model_broker.remember_channels(config["desired_version"], new_channels)
             team_kb_model_broker.wake_sync()
+        config["discovered_cache"] = store.get_discovered_models("wiki")
         logger.info("team kb models updated count=%s desired_version=%s operator=%s",
                     len(config["models"]), config["desired_version"], request.state.operator)
         return config
@@ -380,42 +395,64 @@ def create_admin_app(
         if team_kb_model_broker is None:
             raise HTTPException(status_code=404, detail="team kb model discovery unavailable")
         try:
-            return await team_kb_model_broker.run_task("discover", payload)
+            res = await team_kb_model_broker.run_task("discover", payload)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        endpoint = str(res.get("endpoint") or "")
+        ckey = _discover_cache_key(payload, endpoint)
+        saved = store.save_discovered_models("wiki", ckey, endpoint=endpoint, models=res.get("models") or [])
+        return {**res, "cache_key": ckey, "fetched_at": saved.get("fetched_at", 0), "probes": saved.get("probes", {})}
 
     @app.post("/api/team-kb/models/probe")
     async def probe_team_kb_models(payload: dict[str, Any]) -> dict[str, Any]:
         if team_kb_model_broker is None:
             raise HTTPException(status_code=404, detail="team kb model probing unavailable")
         try:
-            return await team_kb_model_broker.run_task("probe", payload)
+            res = await team_kb_model_broker.run_task("probe", payload)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ckey = _discover_cache_key(payload)
+        probes = store.save_probe_results(
+            "wiki", ckey, res.get("results") or [],
+            endpoint=str(payload.get("base_url") or payload.get("endpoint") or ""),
+        )
+        return {**res, "cache_key": ckey, "probes": probes}
 
     @app.get("/api/gateway/models")
     async def get_gateway_models() -> dict[str, Any]:
         if gateway_ai is None:
             raise HTTPException(status_code=404, detail="gateway models unavailable")
-        return gateway_ai.get()
+        cfg = gateway_ai.get()
+        cfg["discovered_cache"] = store.get_discovered_models("gateway")
+        return cfg
 
     @app.post("/api/gateway/models/discover")
     async def discover_gateway_models_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         if gateway_ai is None:
             raise HTTPException(status_code=404, detail="gateway models unavailable")
         try:
-            return await gateway_ai.discover(payload)
+            res = await gateway_ai.discover(payload)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        endpoint = str(res.get("endpoint") or "")
+        ckey = _discover_cache_key(payload, endpoint)
+        saved = store.save_discovered_models("gateway", ckey, endpoint=endpoint, models=res.get("models") or [])
+        return {**res, "cache_key": ckey, "fetched_at": saved.get("fetched_at", 0), "probes": saved.get("probes", {})}
 
     @app.post("/api/gateway/models/probe")
     async def probe_gateway_models_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         if gateway_ai is None:
             raise HTTPException(status_code=404, detail="gateway models unavailable")
         try:
-            return await gateway_ai.probe(payload)
+            res = await gateway_ai.probe(payload)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ckey = _discover_cache_key(payload)
+        probes = store.save_probe_results(
+            "gateway", ckey, res.get("results") or [],
+            endpoint=str(payload.get("base_url") or payload.get("endpoint") or ""),
+        )
+        return {**res, "cache_key": ckey, "probes": probes}
 
     @app.put("/api/gateway/models")
     async def set_gateway_models(payload: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -425,6 +462,7 @@ def create_admin_app(
             updated = gateway_ai.update(payload)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated["discovered_cache"] = store.get_discovered_models("gateway")
         logger.info("gateway models updated routing=%s operator=%s",
                     updated.get("routing"), request.state.operator)
         return updated
@@ -1928,16 +1966,41 @@ const modelUi = {
   draftUrl: { wiki: "", gateway: "" },
   draftKey: { wiki: "", gateway: "" },
   newChannels: { wiki: {}, gateway: {} },
+  cache: { wiki: {}, gateway: {} },
   discovered: { wiki: [], gateway: [] },
   checked: { wiki: new Set(), gateway: new Set() },
   filter: { wiki: "", gateway: "" },
   probes: { wiki: {}, gateway: {} },
+  statusText: { wiki: "", gateway: "" },
   discovering: false,
   probing: false,
 };
 
 function currentChannelsFor(scope) {
   return scope === "wiki" ? (lastWikiModelsCfg?.channels || []) : (lastGatewayModelsCfg?.channels || []);
+}
+
+function findCachedDiscovery(scope, cid, endpoint = "") {
+  const map = modelUi.cache[scope] || {};
+  if (cid && cid !== "__new__" && map[cid]) return map[cid];
+  const clean = String(endpoint || "").trim().replace(/\/+$/, "");
+  if (!clean) return null;
+  return Object.values(map).find((entry) => String(entry.endpoint || "").replace(/\/+$/, "") === clean) || null;
+}
+
+function applyCachedSelection(scope) {
+  const cid = modelUi.selectedChannel[scope];
+  const url = modelUi.draftUrl[scope] || "";
+  const entry = findCachedDiscovery(scope, cid, url);
+  if (entry && Array.isArray(entry.models) && entry.models.length) {
+    modelUi.discovered[scope] = entry.models;
+    modelUi.probes[scope] = { ...(entry.probes || {}) };
+    modelUi.statusText[scope] = `已加载缓存（${fmt(entry.fetched_at)} 拉取，共 ${entry.models.length} 个模型；需要更新点「拉取模型列表」即可）`;
+  } else {
+    modelUi.discovered[scope] = [];
+    modelUi.probes[scope] = {};
+    modelUi.statusText[scope] = "";
+  }
 }
 
 function renderModelRows(poolKey, models) {
@@ -2005,24 +2068,48 @@ function updateModelsBadge() {
 function renderDiscoverArea() {
   const scope = modelUi.scope;
   const channels = currentChannelsFor(scope);
-  if (!modelUi.selectedChannel[scope] && channels.length) {
-    const preferred = channels.find((c) => c.label.includes("llmapi")) || channels[0];
-    modelUi.selectedChannel[scope] = preferred.channel_id;
-    modelUi.draftUrl[scope] = preferred.endpoint || "";
+  if (!modelUi.selectedChannel[scope]) {
+    const cacheMap = modelUi.cache[scope] || {};
+    const withCache = channels
+      .map((ch) => ({ ch, entry: findCachedDiscovery(scope, ch.channel_id, ch.endpoint) }))
+      .filter((x) => x.entry && x.entry.models?.length)
+      .sort((a, b) => (b.entry.fetched_at || 0) - (a.entry.fetched_at || 0));
+    if (withCache.length) {
+      modelUi.selectedChannel[scope] = withCache[0].ch.channel_id;
+      modelUi.draftUrl[scope] = withCache[0].ch.endpoint || "";
+    } else if (Object.keys(cacheMap).length) {
+      const latest = Object.values(cacheMap).sort((a, b) => (b.fetched_at || 0) - (a.fetched_at || 0))[0];
+      modelUi.selectedChannel[scope] = "__new__";
+      modelUi.draftUrl[scope] = latest.endpoint || "";
+    } else if (channels.length) {
+      const preferred = channels.find((c) => c.label.includes("llmapi")) || channels[0];
+      modelUi.selectedChannel[scope] = preferred.channel_id;
+      modelUi.draftUrl[scope] = preferred.endpoint || "";
+    } else {
+      modelUi.selectedChannel[scope] = "__new__";
+    }
+    applyCachedSelection(scope);
   }
-  if (!modelUi.selectedChannel[scope]) modelUi.selectedChannel[scope] = "__new__";
 
   const activeCid = modelUi.selectedChannel[scope];
-  const chips = channels.map((ch) => `
-    <button type="button" class="chip md-ch-btn" data-cid="${esc(ch.channel_id)}" aria-pressed="${ch.channel_id === activeCid}">
-      ${esc(ch.label)} (${esc(ch.key_hint || "***")})
-    </button>`).join("");
+  const cacheMap = modelUi.cache[scope] || {};
+  const chips = channels.map((ch) => {
+    const cached = findCachedDiscovery(scope, ch.channel_id, ch.endpoint);
+    const badge = cached?.models?.length ? ` · ${cached.models.length}` : "";
+    return `
+      <button type="button" class="chip md-ch-btn" data-cid="${esc(ch.channel_id)}" aria-pressed="${ch.channel_id === activeCid}">
+        ${esc(ch.label)} (${esc(ch.key_hint || "***")})${badge}
+      </button>`;
+  }).join("");
   $("#models-channels-row").innerHTML = `<span class="hint">已存渠道：</span>${chips}
     <button type="button" class="chip md-ch-btn" data-cid="__new__" aria-pressed="${activeCid === "__new__"}">+ 新建 API 链接</button>`;
 
   $("#md-url").value = modelUi.draftUrl[scope] || "";
   $("#md-key").value = modelUi.draftKey[scope] || "";
   $("#md-filter").value = modelUi.filter[scope] || "";
+  if (!modelUi.discovering && !modelUi.probing) {
+    $("#md-status").textContent = modelUi.statusText[scope] || "";
+  }
   $("#models-exec-hint").textContent = scope === "wiki"
     ? "拉取与测速由 JKS 内网执行（可连内网地址与本地反代）"
     : "拉取与测速由 Gateway 公网节点执行";
@@ -2079,8 +2166,14 @@ function syncScopeVisibility() {
 }
 
 function renderAllModels(wikiCfg, gwCfg, { forceWiki = false, forceGw = false } = {}) {
-  if (wikiCfg) lastWikiModelsCfg = wikiCfg;
-  if (gwCfg) lastGatewayModelsCfg = gwCfg;
+  if (wikiCfg) {
+    lastWikiModelsCfg = wikiCfg;
+    if (wikiCfg.discovered_cache) modelUi.cache.wiki = wikiCfg.discovered_cache;
+  }
+  if (gwCfg) {
+    lastGatewayModelsCfg = gwCfg;
+    if (gwCfg.discovered_cache) modelUi.cache.gateway = gwCfg.discovered_cache;
+  }
 
   const box = $("#wiki-models-control");
   const hasGw = Boolean(lastGatewayModelsCfg?.pools && Object.keys(lastGatewayModelsCfg.pools).length);
@@ -2499,9 +2592,8 @@ $("#models-discover-box").addEventListener("click", async (event) => {
       const ch = currentChannelsFor(scope).find((c) => c.channel_id === cid);
       modelUi.draftUrl[scope] = ch?.endpoint || "";
     }
-    modelUi.discovered[scope] = [];
     modelUi.checked[scope].clear();
-    $("#md-status").textContent = "";
+    applyCachedSelection(scope);
     renderDiscoverArea();
     return;
   }
@@ -2571,11 +2663,22 @@ $("#md-fetch").addEventListener("click", async () => {
     });
     modelUi.discovered[scope] = res.models || [];
     modelUi.checked[scope].clear();
-    modelUi.probes[scope] = {};
-    $("#md-status").textContent = `已从 ${res.endpoint} 拉取到 ${modelUi.discovered[scope].length} 个模型`;
+    modelUi.probes[scope] = res.probes || {};
+    if (res.cache_key) {
+      modelUi.cache[scope][res.cache_key] = {
+        cache_key: res.cache_key,
+        endpoint: res.endpoint,
+        fetched_at: res.fetched_at || Math.floor(Date.now() / 1000),
+        models: modelUi.discovered[scope],
+        probes: modelUi.probes[scope],
+      };
+    }
+    modelUi.statusText[scope] = `已从 ${res.endpoint} 拉取到 ${modelUi.discovered[scope].length} 个模型（已缓存）`;
+    $("#md-status").textContent = modelUi.statusText[scope];
     renderDiscoverArea();
   } catch (err) {
-    $("#md-status").textContent = `拉取失败：${err.message}`;
+    modelUi.statusText[scope] = `拉取失败：${err.message}`;
+    $("#md-status").textContent = modelUi.statusText[scope];
     toast(`拉取失败：${err.message}`, true);
   } finally {
     modelUi.discovering = false;
@@ -2600,11 +2703,16 @@ $("#md-probe").addEventListener("click", async () => {
       models: selected,
     });
     (res.results || []).forEach((r) => { modelUi.probes[scope][r.model] = r; });
+    if (res.cache_key && modelUi.cache[scope][res.cache_key]) {
+      modelUi.cache[scope][res.cache_key].probes = res.probes || modelUi.probes[scope];
+    }
     const okCount = (res.results || []).filter((r) => r.ok).length;
-    $("#md-status").textContent = `测速完成：${okCount}/${(res.results || []).length} 个可用`;
+    modelUi.statusText[scope] = `测速完成：${okCount}/${(res.results || []).length} 个可用（已缓存）`;
+    $("#md-status").textContent = modelUi.statusText[scope];
     renderDiscoverArea();
   } catch (err) {
-    $("#md-status").textContent = `测速失败：${err.message}`;
+    modelUi.statusText[scope] = `测速失败：${err.message}`;
+    $("#md-status").textContent = modelUi.statusText[scope];
     toast(`测速失败：${err.message}`, true);
   } finally {
     modelUi.probing = false;

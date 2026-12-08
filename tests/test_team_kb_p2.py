@@ -646,3 +646,67 @@ def test_model_discovery_probing_and_cross_channel_pool_edits(monkeypatch, tmp_p
         assert reloaded["models"][0]["api_key"] == "secret-intranet-1"
         assert reloaded["pi"]["subagents"]["models"][0]["api_key"] == "transient-new-key"
         assert broker.channels_for(ver, applied_version=ver) == {}
+
+
+def test_model_discovery_and_probe_results_are_cached(tmp_path):
+    db_path = tmp_path / "jobs.sqlite3"
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+    audit_store.save_reported_models(
+        [{"model": "m1", "priority": 100, "enabled": True, "channel_id": "ch_wiki", "source": "llmapi"}],
+        channels=[{"channel_id": "ch_wiki", "label": "llmapi", "endpoint": "https://llmapi.example/v1", "key_hint": "p***1"}],
+    )
+
+    class _FakeGwAi:
+        def get(self):
+            return {
+                "mode": "pools",
+                "routing": {"planning": "fast", "chat": "fast", "interpretation": "fast"},
+                "pools": {"fast": {"strategy": "random", "models": [{"model": "gpt-6-luna", "enabled": True, "priority": 100, "channel_id": "ch_gw"}]}},
+                "channels": [{"channel_id": "ch_gw", "label": "cli.example", "endpoint": "https://cli.example/v1", "key_hint": "s***9", "provider": "openai_compatible"}],
+                "strategies": ["random", "fallback"],
+            }
+
+        async def discover(self, _payload):
+            return {"endpoint": "https://cli.example/v1", "models": [{"id": "gpt-6-luna", "suggested_provider": "openai_compatible"}, {"id": "gpt-6.2-sol", "suggested_provider": "openai_compatible"}]}
+
+        async def probe(self, _payload):
+            return {"results": [{"model": "gpt-6-luna", "ok": True, "provider": "openai_compatible", "rtt_ms": 420, "error": ""}]}
+
+    class _FakeBroker:
+        async def run_task(self, kind, _payload):
+            if kind == "discover":
+                return {"endpoint": "https://llmapi.example/v1", "models": [{"id": "deepseek-v4.1-flash", "suggested_provider": "openai_compatible"}]}
+            return {"results": [{"model": "deepseek-v4.1-flash", "ok": True, "provider": "openai_compatible", "rtt_ms": 310, "error": ""}]}
+
+    admin = TestClient(
+        create_admin_app(
+            rep_store,
+            team_kb_audit=audit_store,
+            gateway_ai=_FakeGwAi(),
+            team_kb_model_broker=_FakeBroker(),
+        ),
+        base_url="http://127.0.0.1:8901",
+    )
+    adm_hdr = {"X-Admin-Request": "1"}
+
+    # Discover & probe for both scopes populate persistent cache without extra live calls on reload.
+    d_gw = admin.post("/api/gateway/models/discover", headers=adm_hdr, json={"channel_id": "ch_gw"}).json()
+    assert len(d_gw["models"]) == 2 and d_gw["cache_key"] == "ch_gw" and d_gw["fetched_at"] > 0
+    p_gw = admin.post("/api/gateway/models/probe", headers=adm_hdr, json={"channel_id": "ch_gw", "models": ["gpt-6-luna"]}).json()
+    assert p_gw["probes"]["gpt-6-luna"]["rtt_ms"] == 420
+
+    d_wk = admin.post("/api/team-kb/models/discover", headers=adm_hdr, json={"channel_id": "ch_wiki"}).json()
+    assert d_wk["models"][0]["id"] == "deepseek-v4.1-flash"
+    admin.post("/api/team-kb/models/probe", headers=adm_hdr, json={"channel_id": "ch_wiki", "models": ["deepseek-v4.1-flash"]})
+
+    # Re-opening summary / endpoint APIs returns cached discovery & probe snapshots directly from SQLite.
+    summary = admin.get("/api/summary").json()
+    gw_cached = summary["gateway_models"]["discovered_cache"]["ch_gw"]
+    wk_cached = summary["team_kb_models"]["discovered_cache"]["ch_wiki"]
+    assert [m["id"] for m in gw_cached["models"]] == ["gpt-6-luna", "gpt-6.2-sol"]
+    assert gw_cached["probes"]["gpt-6-luna"]["rtt_ms"] == 420
+    assert [m["id"] for m in wk_cached["models"]] == ["deepseek-v4.1-flash"]
+    assert wk_cached["probes"]["deepseek-v4.1-flash"]["rtt_ms"] == 310
