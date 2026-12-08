@@ -2003,11 +2003,15 @@ function applyCachedSelection(scope) {
   }
 }
 
+function protoShort(p) {
+  return p === "openai_responses" ? "responses" : p === "claude_messages" ? "claude" : "chat";
+}
+
 function renderModelRows(poolKey, models) {
   return (models || []).map((m) => {
     const srcPill = m.source ? `<span class="tag" style="font-size:11px">${esc(m.source)}</span>` : "";
     const protoPill = m.provider && m.provider !== "openai_compatible"
-      ? `<span class="tag" style="font-size:11px">${esc(m.provider)}</span>` : "";
+      ? `<span class="tag" style="font-size:11px">${esc(protoShort(m.provider))}</span>` : "";
     return `
       <div class="wiki-model-row" data-pool="${esc(poolKey)}" data-model="${esc(m.model)}"
            data-channel-id="${esc(m.channel_id || "")}" data-source="${esc(m.source || "")}"
@@ -2134,11 +2138,12 @@ function renderDiscoverArea() {
   const checkedSet = modelUi.checked[scope];
   $("#md-list").innerHTML = filtered.map((m) => {
     const p = probes[m.id];
+    const errShort = p && !p.ok && p.error ? String(p.error).replace(/^HTTP\s+/, "").slice(0, 26) : "";
     const probeBadge = p
       ? (p.ok
-        ? `<span style="color:var(--ok);font-family:monospace;font-size:11px">${p.rtt_ms}ms · ${esc(p.provider === "claude_messages" ? "messages" : "chat")}</span>`
-        : `<span style="color:var(--bad);font-size:11px" title="${esc(p.error)}">失败</span>`)
-      : `<span class="hint" style="font-size:11px">${esc(m.suggested_provider === "claude_messages" ? "claude" : "openai")}</span>`;
+        ? `<span style="color:var(--ok);font-family:monospace;font-size:11px">${p.rtt_ms}ms · ${esc(protoShort(p.provider))}</span>`
+        : `<span style="color:var(--bad);font-size:11px" title="${esc(p.error)}">失败${errShort ? `(${esc(errShort)})` : ""}</span>`)
+      : `<span class="hint" style="font-size:11px">${esc(protoShort(m.suggested_provider))}</span>`;
     return `
       <label style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:#fff;border:1px solid var(--line);border-radius:4px;cursor:pointer;font-size:12px">
         <span style="display:flex;align-items:center;gap:6px;min-width:0">
@@ -2633,7 +2638,7 @@ $("#models-discover-box").addEventListener("click", async (event) => {
       );
       if (dup) return;
       const dMeta = (modelUi.discovered[scope] || []).find((d) => d.id === mid);
-      const prov = scope === "wiki" ? "openai_compatible" : (probes[mid]?.provider || dMeta?.suggested_provider || "openai_compatible");
+      const prov = probes[mid]?.provider || dMeta?.suggested_provider || "openai_compatible";
       const html = renderModelRows(targetPool, [{
         model: mid, enabled: true, priority: maxPrio + 5 + added,
         channel_id: useCid, source: useSource, provider: prov,

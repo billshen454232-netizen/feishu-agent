@@ -233,6 +233,7 @@ class KnowledgeBase:
                     except ValueError:
                         entry["channel_id"] = cls._channel_fingerprint("", key)
                     entry["source"] = urlsplit(url).netloc or ""
+                entry["provider"] = str(m.get("provider") or "openai_compatible")
             items.append(entry)
         return items
 
@@ -393,6 +394,9 @@ class KnowledgeBase:
                 seen.add((name, actual_cid))
                 base_item["priority"] = prio
                 base_item["enabled"] = enabled
+                spec_prov = str(spec.get("provider") or "").strip()
+                if spec_prov in ("openai_compatible", "openai_responses", "claude_messages"):
+                    base_item["provider"] = spec_prov
                 rebuilt.append(base_item)
             if not rebuilt and not allow_empty:
                 return existing, False
@@ -522,34 +526,55 @@ class KnowledgeBase:
             if not mid or mid in seen:
                 continue
             seen.add(mid)
-            models.append({"id": mid, "suggested_provider": "openai_compatible"})
+            suggested = "claude_messages" if mid.lower().startswith("claude") else "openai_compatible"
+            models.append({"id": mid, "suggested_provider": suggested})
         models.sort(key=lambda m: m["id"].lower())
         return {"endpoint": url, "models": models}
 
     def probe_models(self, models: List[str], *, channel_id: str = "", base_url: str = "", api_key: str = "",
                      timeout: float = 15.0) -> Dict:
         url, key = self.resolve_channel(channel_id=channel_id, base_url=base_url, api_key=api_key)
-        chat_url = f"{url}/chat/completions" if (url.endswith("/v1") or "/v1/" in url) else f"{url}/v1/chat/completions"
         cleaned = [str(m).strip() for m in models[:10] if str(m).strip()]
+
+        def _endpoint(suffix: str) -> str:
+            return f"{url}{suffix}" if (url.endswith("/v1") or "/v1/" in url) else f"{url}/v1{suffix}"
 
         def _one(mid: str) -> Dict:
             started = time.monotonic()
-            body = json.dumps({"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode("utf-8")
-            req = Request(
-                chat_url,
-                method="POST",
-                data=body,
-                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "curl/8.0"},
+            order = (
+                ("claude_messages", "openai_compatible", "openai_responses")
+                if mid.lower().startswith("claude")
+                else ("openai_compatible", "openai_responses", "claude_messages")
             )
-            try:
-                with urlopen(req, timeout=timeout) as resp:
-                    _ = resp.read(256)
-                return {"model": mid, "ok": True, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": ""}
-            except HTTPError as exc:
-                err_body = exc.read().decode("utf-8", "replace").replace("\n", " ")[:160]
-                return {"model": mid, "ok": False, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": f"HTTP {exc.code}: {err_body}"}
-            except (URLError, OSError, TimeoutError) as exc:
-                return {"model": mid, "ok": False, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": f"连接失败：{exc}"}
+            last_error = ""
+            for proto in order:
+                attempt_start = time.monotonic()
+                if proto == "openai_compatible":
+                    target = _endpoint("/chat/completions")
+                    body = json.dumps({"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode("utf-8")
+                    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "curl/8.0"}
+                elif proto == "openai_responses":
+                    target = _endpoint("/responses")
+                    body = json.dumps({"model": mid, "input": "hi", "max_output_tokens": 16}).encode("utf-8")
+                    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "curl/8.0"}
+                else:
+                    target = _endpoint("/messages")
+                    body = json.dumps({"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode("utf-8")
+                    headers = {"x-api-key": key, "Authorization": "Bearer " + key, "anthropic-version": "2023-06-01",
+                               "Content-Type": "application/json", "User-Agent": "curl/8.0"}
+                req = Request(target, method="POST", data=body, headers=headers)
+                try:
+                    with urlopen(req, timeout=timeout) as resp:
+                        _ = resp.read(256)
+                    return {"model": mid, "ok": True, "provider": proto, "rtt_ms": int((time.monotonic() - attempt_start) * 1000), "error": ""}
+                except HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", "replace").replace("\n", " ")[:160]
+                    last_error = f"HTTP {exc.code}: {err_body}"
+                    if exc.code in (401, 403):
+                        break
+                except (URLError, OSError, TimeoutError) as exc:
+                    last_error = f"连接失败：{exc}"
+            return {"model": mid, "ok": False, "provider": order[0], "rtt_ms": int((time.monotonic() - started) * 1000), "error": last_error or "探测失败"}
 
         if not cleaned:
             return {"results": []}

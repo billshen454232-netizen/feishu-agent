@@ -710,3 +710,121 @@ def test_model_discovery_and_probe_results_are_cached(tmp_path):
     assert gw_cached["probes"]["gpt-6-luna"]["rtt_ms"] == 420
     assert [m["id"] for m in wk_cached["models"]] == ["deepseek-v4.1-flash"]
     assert wk_cached["probes"]["deepseek-v4.1-flash"]["rtt_ms"] == 310
+
+
+def test_openai_responses_protocol_support_end_to_end(monkeypatch, tmp_path):
+    import asyncio
+    import io
+    import urllib.error
+    import httpx
+    from src.ai_client import OpenAIResponsesClient, create_ai_client
+    from src.config import AIConfig
+    from src.model_discovery import probe_model
+    import cards  # noqa: E402
+    import pi_qa  # noqa: E402
+
+    # 1. Gateway discovery probe falls back from /chat/completions -> /responses cleanly.
+    def gw_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(400, json={"error": {"code": "model_protocol_not_supported", "message": "use v1_responses"}})
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(200, json={"output": [{"type": "message", "content": [{"type": "output_text", "text": "回应正常"}]}]})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(gw_handler)
+    probed = asyncio.run(probe_model("https://llmapi.example/v1", "sk-1", "gpt-6.2-sol", transport=transport))
+    assert probed["ok"] and probed["provider"] == "openai_responses"
+
+    # 2. Gateway runtime OpenAIResponsesClient works via create_ai_client.
+    async def run_gw_client():
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            client = create_ai_client(
+                AIConfig(provider="openai_responses", base_url="https://llmapi.example/v1", api_key="sk-1", model="gpt-6.2-sol"),
+                http_client=http_client,
+            )
+            assert isinstance(client, OpenAIResponsesClient)
+            return await client.generate([], "hello")
+
+    assert asyncio.run(run_gw_client()) == "回应正常"
+
+    # 3. JKS Wiki probe_models falls back /chat/completions -> /responses, and CardAI._chat + pi_qa support openai_responses.
+    class _FakeResp:
+        def __init__(self, body: dict):
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *_args):
+            return self._raw
+
+    seen_urls = []
+
+    def fake_urlopen(req, timeout=15):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/chat/completions"):
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error":{"code":"model_protocol_not_supported"}}'),
+            )
+        if req.full_url.endswith("/responses"):
+            return _FakeResp({"output_text": "Wiki 回答成功"})
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+
+    monkeypatch.setattr(server, "urlopen", fake_urlopen)
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root)
+    res = kb.probe_models(["gpt-6.2-sol"], base_url="http://llmapi.example/v1", api_key="k1")
+    assert res["results"][0]["ok"] and res["results"][0]["provider"] == "openai_responses"
+    assert seen_urls == ["http://llmapi.example/v1/chat/completions", "http://llmapi.example/v1/responses"]
+
+    # CardAI._chat with openai_responses & claude_messages.
+    def fake_urlopen_all(req, timeout=15):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/chat/completions"):
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error":{"code":"model_protocol_not_supported"}}'),
+            )
+        if req.full_url.endswith("/responses"):
+            return _FakeResp({"output_text": "Wiki 回答成功"})
+        if req.full_url.endswith("/messages"):
+            return _FakeResp({"content": [{"type": "text", "text": "Claude 回答成功"}]})
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+
+    ai = cards.CardAI([
+        {"model": "gpt-6.2-sol", "base_url": "http://llmapi.example/v1", "api_key": "k1", "provider": "openai_responses"},
+    ])
+    ai._open = fake_urlopen_all
+    text, used_model = ai.complete("sys", "user")
+    assert text == "Wiki 回答成功" and used_model == "gpt-6.2-sol"
+
+    ai_claude = cards.CardAI([
+        {"model": "claude-sonnet-5-5", "base_url": "http://llmapi.example/v1", "api_key": "k1", "provider": "claude_messages"},
+    ])
+    ai_claude._open = fake_urlopen_all
+    text_c, used_c = ai_claude.complete("sys", "user")
+    assert text_c == "Claude 回答成功" and used_c == "claude-sonnet-5-5"
+
+    # Real pi_qa.run_agent preserves provider field in the serialized Node config payload.
+    class _FakeChild:
+        def __init__(self, written):
+            self.stdin = io.StringIO()
+            self._written = written
+
+    seen_agent_cfg = []
+
+    def fake_invoke(_entry, _budget, exchange):
+        child = _FakeChild(seen_agent_cfg)
+        try:
+            exchange(child)
+        except Exception:
+            pass
+        return ("ok", "gpt-6.2-sol", [])
+
+    monkeypatch.setattr(pi_qa, "_invoke", fake_invoke)
+    monkeypatch.setattr(pi_qa, "_agent_exchange", lambda child, payload, _tool: seen_agent_cfg.append(payload) or {})
+    pi_qa.run_agent([{"model": "gpt-6.2-sol", "base_url": "http://llmapi.example/v1", "api_key": "k1", "provider": "openai_responses"}], 30, "sys", "q", lambda *_: {})
+    assert seen_agent_cfg[0]["models"][0]["provider"] == "openai_responses"

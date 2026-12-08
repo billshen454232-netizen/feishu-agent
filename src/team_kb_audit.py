@@ -217,11 +217,16 @@ class TeamKbAuditStore:
             if not -1000 <= priority <= 10000:
                 raise AuditError(f"模型 {name} 优先级须在 -1000 到 10000 之间")
             enabled = bool(entry.get("enabled", True))
+            provider = str(entry.get("provider") or "").strip()
+            if provider and provider not in ("openai_compatible", "openai_responses", "claude_messages"):
+                raise AuditError(f"不支持的模型协议 {provider!r}")
             item: dict[str, Any] = {"model": name, "priority": priority, "enabled": enabled}
             if cid:
                 item["channel_id"] = cid
             if src:
                 item["source"] = src
+            if provider:
+                item["provider"] = provider
             cleaned.append(item)
         if require_one_enabled and cleaned and not any(m["enabled"] for m in cleaned):
             raise AuditError("至少保留一个启用的模型")

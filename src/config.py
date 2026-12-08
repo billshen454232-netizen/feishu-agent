@@ -13,8 +13,8 @@ class ConfigError(ValueError):
     """Raised when the JSON configuration is missing or invalid."""
 
 
-Provider = Literal["openai_compatible", "claude_messages"]
-AI_PROVIDERS = ("openai_compatible", "claude_messages")
+Provider = Literal["openai_compatible", "openai_responses", "claude_messages"]
+AI_PROVIDERS = ("openai_compatible", "openai_responses", "claude_messages")
 RuntimeRole = Literal["local", "gateway", "worker"]
 
 
@@ -422,7 +422,7 @@ def _load_ai_model(raw: Any, *, section: str, defaults: AIConfig | None = None) 
     if not isinstance(raw, dict):
         raise ConfigError("{} 必须是 JSON 对象".format(section))
     provider = _require_str(raw, "provider", section)
-    if provider not in ("openai_compatible", "claude_messages"):
+    if provider not in AI_PROVIDERS:
         raise ConfigError("Unsupported {}.provider: {}".format(section, provider))
 
     def pick(key, default, cast=str):

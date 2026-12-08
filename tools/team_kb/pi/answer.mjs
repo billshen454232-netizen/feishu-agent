@@ -1,6 +1,8 @@
 import { createInterface } from 'node:readline';
 import { Agent } from '@earendil-works/pi-agent-core';
-import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses';
+import { streamSimple as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { obj, str } from '@earendil-works/pi-schema';
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -18,9 +20,26 @@ function modelFor(entry) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Invalid model base URL');
   }
+  const cleanUrl = url.href.replace(/\/$/, '');
+  const proto = entry.provider || 'openai_compatible';
+  if (proto === 'openai_responses') {
+    return {
+      api: 'openai-responses', provider: 'openai', id: entry.model, name: entry.model,
+      baseUrl: cleanUrl, input: ['text'], reasoning: false, contextWindow: 32000, maxTokens: 2048,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      compat: { supportsDeveloperRole: false, supportsMidConvoSystemMessages: false, supportsStrictMode: false },
+    };
+  }
+  if (proto === 'claude_messages') {
+    return {
+      api: 'anthropic-messages', provider: 'anthropic', id: entry.model, name: entry.model,
+      baseUrl: cleanUrl.replace(/\/v1$/, ''), input: ['text'], reasoning: false, contextWindow: 32000, maxTokens: 2048,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+  }
   return {
     api: 'openai-completions', provider: 'openai', id: entry.model, name: entry.model,
-    baseUrl: url.href.replace(/\/$/, ''), input: ['text'], reasoning: false,
+    baseUrl: cleanUrl, input: ['text'], reasoning: false,
     contextWindow: 32000, maxTokens: 2048,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat: {
@@ -28,6 +47,12 @@ function modelFor(entry) {
       supportsUsageInStreaming: false, supportsStrictMode: false,
     },
   };
+}
+
+function streamForModel(model, transcript, opts) {
+  if (model.api === 'openai-responses') return streamResponses(model, transcript, opts);
+  if (model.api === 'anthropic-messages') return streamAnthropic(model, transcript, opts);
+  return streamCompletions(model, transcript, opts);
 }
 
 async function run() {
@@ -61,7 +86,7 @@ async function run() {
         identity: { attribution: null },
         toolExecution: 'sequential',
         getApiKey: () => entry.api_key,
-        streamFn: (model, transcript, opts) => streamSimple(model, transcript, {
+        streamFn: (model, transcript, opts) => streamForModel(model, transcript, {
           ...opts, maxTokens: 2048, maxRetries: 0,
           // Give the model a final answer turn after the last permitted lookup.
           ...(searches >= config.max_searches ? { toolChoice: 'none' } : {}),

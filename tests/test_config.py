@@ -632,3 +632,24 @@ def test_describe_and_update_gateway_ai_preserves_secrets(tmp_path):
     assert reloaded2.ai_for("chat").models[0].api_key == "secret-luna"
     assert reloaded2.ai_for("chat").models[1].provider == "claude_messages"
     assert reloaded2.ai_for("chat").models[1].api_key == "relay-secret-9999"
+
+    # Supports openai_responses provider in Gateway config.
+    added_resp = update_gateway_ai(path, {
+        "pools": {
+            "strong": {
+                "strategy": "fallback",
+                "models": [
+                    {
+                        "model": "gpt-6.2-sol",
+                        "enabled": True,
+                        "priority": 180,
+                        "base_url": "https://relay.example.com/v1",
+                        "api_key": "relay-secret-9999",
+                        "provider": "openai_responses",
+                    },
+                ],
+            },
+        },
+    })
+    assert added_resp["pools"]["strong"]["models"][0]["provider"] == "openai_responses"
+    assert load_config(path).ai_for("interpretation").models[0].provider == "openai_responses"

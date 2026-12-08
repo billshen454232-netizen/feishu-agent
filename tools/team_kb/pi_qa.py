@@ -30,7 +30,7 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
     # Leave time for Gateway delivery within the question's 120-second lease.
     budget = min(timeout, 90.0)
     payload = {"system": system, "question": question, "references": references,
-               "models": [{key: row[key] for key in ("model", "base_url", "api_key")} for row in models],
+               "models": [{key: row[key] for key in ("model", "base_url", "api_key", "provider") if key in row} for row in models],
                "timeout_ms": int(budget * 1000), "max_searches": MAX_SEARCHES}
     return _invoke(ENTRY, budget, lambda child: _exchange(child, payload, search))
 
@@ -39,7 +39,7 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
               references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
-    model_keys = ("model", "base_url", "api_key", "context_window")
+    model_keys = ("model", "base_url", "api_key", "context_window", "provider")
     payload = {"system": system, "question": question, "references": references, "history": history,
                "scoped": history is not None, "settings": settings, "tool_names": list(tool_names),
                "models": [{key: row[key] for key in model_keys if key in row} for row in models],

@@ -135,18 +135,22 @@ async def probe_model(
     timeout: float = 15.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Probe single-turn reachability and protocol compatibility for one model."""
+    """Probe single-turn reachability and protocol compatibility (/chat, /responses, /messages)."""
     clean_url = normalize_base_url(base_url)
     key = str(api_key or "").strip()
     model_id = str(model or "").strip()
     if not key or not model_id:
         return {"model": model_id, "ok": False, "provider": preferred_provider or "openai_compatible", "rtt_ms": 0, "error": "缺少 API Key 或模型名"}
 
-    order = (
-        ("claude_messages", "openai_compatible")
-        if (preferred_provider == "claude_messages" or (preferred_provider is None and model_id.lower().startswith("claude")))
-        else ("openai_compatible", "claude_messages")
-    )
+    lower = model_id.lower()
+    if preferred_provider in ("openai_compatible", "openai_responses", "claude_messages"):
+        base_order = [preferred_provider, "openai_compatible", "openai_responses", "claude_messages"]
+        order = tuple(dict.fromkeys(base_order))
+    elif lower.startswith("claude"):
+        order = ("claude_messages", "openai_compatible", "openai_responses")
+    else:
+        order = ("openai_compatible", "openai_responses", "claude_messages")
+
     last_error = ""
     started = time.monotonic()
     async with httpx.AsyncClient(timeout=timeout, trust_env=False, transport=transport) as client:
@@ -162,6 +166,16 @@ async def probe_model(
                             "User-Agent": DISCOVERY_USER_AGENT,
                         },
                         json={"model": model_id, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+                    )
+                elif proto == "openai_responses":
+                    resp = await client.post(
+                        _endpoint_path(clean_url, "/responses"),
+                        headers={
+                            "Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json",
+                            "User-Agent": DISCOVERY_USER_AGENT,
+                        },
+                        json={"model": model_id, "input": "hi", "max_output_tokens": 16},
                     )
                 else:
                     resp = await client.post(

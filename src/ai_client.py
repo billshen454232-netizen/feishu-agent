@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import httpx
 
@@ -125,6 +125,62 @@ class OpenAICompatibleClient:
         )
         data = response.json()
         return str(data["choices"][0]["message"]["content"]).strip()
+
+    async def generate_with_provenance(
+        self, history: list[dict[str, str]], user_message: str
+    ) -> AIGeneration:
+        return AIGeneration(await self.generate(history, user_message), self._config.model, False)
+
+
+class OpenAIResponsesClient:
+    """Client for OpenAI Responses API (``/v1/responses``) models."""
+
+    def __init__(
+        self,
+        config: AIConfig,
+        http_client: httpx.AsyncClient | None = None,
+        *,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    ) -> None:
+        self._config = config
+        self._client = http_client or httpx.AsyncClient(timeout=config.timeout_seconds)
+        self._max_retries = max_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
+
+    @staticmethod
+    def _extract_output_text(data: dict[str, Any]) -> str:
+        direct = data.get("output_text")
+        if isinstance(direct, str) and direct.strip():
+            return direct.strip()
+        texts: list[str] = []
+        for item in data.get("output") or []:
+            if not isinstance(item, dict) or item.get("type") != "message":
+                continue
+            for block in item.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                    texts.append(str(block["text"]))
+        return "".join(texts).strip()
+
+    async def generate(self, history: list[dict[str, str]], user_message: str) -> str:
+        input_items = [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in (*history, {"role": "user", "content": user_message})
+        ]
+        response = await _post_with_retry(
+            self._client,
+            f"{self._config.base_url}/responses",
+            max_retries=self._max_retries,
+            retry_backoff_seconds=self._retry_backoff_seconds,
+            headers={"Authorization": f"Bearer {self._config.api_key}", "Content-Type": "application/json"},
+            json={
+                "model": self._config.model,
+                "instructions": self._config.system_prompt,
+                "input": input_items,
+                "max_output_tokens": max(16, self._config.max_tokens),
+            },
+        )
+        return self._extract_output_text(response.json())
 
     async def generate_with_provenance(
         self, history: list[dict[str, str]], user_message: str
@@ -287,6 +343,8 @@ def _build_single_client(
     }
     if config.provider == "openai_compatible":
         return OpenAICompatibleClient(config, http_client=http_client, **retry_kwargs)
+    if config.provider == "openai_responses":
+        return OpenAIResponsesClient(config, http_client=http_client, **retry_kwargs)
     if config.provider == "claude_messages":
         return ClaudeMessagesClient(config, http_client=http_client, **retry_kwargs)
     raise ValueError(f"Unsupported provider: {config.provider}")

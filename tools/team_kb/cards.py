@@ -228,6 +228,9 @@ class CardAI:
         for m in models:
             if "enabled" in m and type(m["enabled"]) is not bool:
                 raise ValueError("ai.json 的 models[].enabled 必须是布尔值")
+            prov = m.get("provider")
+            if prov is not None and prov not in ("openai_compatible", "openai_responses", "claude_messages"):
+                raise ValueError("ai.json 的 models[].provider 不合法")
 
         models.sort(key=priority, reverse=True)
         enabled_models = [m for m in models if m.get("enabled", True) is not False] or list(models)
@@ -293,6 +296,9 @@ class CardAI:
                     raise ValueError("ai.json 的 pi.nightly_audit.models[].priority 必须是整数")
                 if "enabled" in m and type(m["enabled"]) is not bool:
                     raise ValueError("ai.json 的 pi.nightly_audit.models[].enabled 必须是布尔值")
+                prov = m.get("provider")
+                if prov is not None and prov not in ("openai_compatible", "openai_responses", "claude_messages"):
+                    raise ValueError("ai.json 的 pi.nightly_audit.models[].provider 不合法")
             valid_models.sort(key=lambda m: int(m.get("priority", 0)), reverse=True)
             active_nightly = [m for m in valid_models if m.get("enabled", True) is not False]
             ai.pi_nightly_audit = {
@@ -340,19 +346,49 @@ class CardAI:
         """``(card text, model name)`` for a non-table SOP/requirement doc; raises CardError when every model fails."""
         return self._generate_with_system(title, summary, PROSE_PROMPT)
 
+    @staticmethod
+    def _extract_responses_text(data: Dict) -> str:
+        direct = data.get("output_text")
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        texts: List[str] = []
+        for item in data.get("output") or []:
+            if not isinstance(item, dict) or item.get("type") != "message":
+                continue
+            for block in item.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                    texts.append(str(block["text"]))
+        return "".join(texts)
+
     def _chat(self, model: Dict, user: str, system: str = PROMPT, max_tokens: int = 1500) -> str:
-        payload = {"model": model["model"], "temperature": 0.2, "max_tokens": max_tokens,
-                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        request = Request(
-            str(model["base_url"]).rstrip("/") + "/chat/completions", method="POST",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            # Own User-Agent: Cloudflare-fronted relays reject the default "Python-urllib/x.y" (error 1010).
-            headers={"Authorization": "Bearer " + str(model["api_key"]), "Content-Type": "application/json",
-                     "User-Agent": "team-kb/1.0"},
-        )
+        provider = str(model.get("provider") or "openai_compatible")
+        base = str(model["base_url"]).rstrip("/")
+        api_key = str(model["api_key"])
+        headers = {"Content-Type": "application/json", "User-Agent": "team-kb/1.0"}
+        if provider == "openai_responses":
+            url = f"{base}/responses" if (base.endswith("/v1") or "/v1/" in base) else f"{base}/v1/responses"
+            headers["Authorization"] = "Bearer " + api_key
+            payload = {"model": model["model"], "instructions": system, "input": user, "max_output_tokens": max(16, max_tokens)}
+        elif provider == "claude_messages":
+            url = f"{base}/messages" if (base.endswith("/v1") or "/v1/" in base) else f"{base}/v1/messages"
+            headers["x-api-key"] = api_key
+            headers["Authorization"] = "Bearer " + api_key
+            headers["anthropic-version"] = "2023-06-01"
+            payload = {"model": model["model"], "system": system, "max_tokens": max_tokens,
+                       "messages": [{"role": "user", "content": user}]}
+        else:
+            url = base + "/chat/completions"
+            headers["Authorization"] = "Bearer " + api_key
+            payload = {"model": model["model"], "temperature": 0.2, "max_tokens": max_tokens,
+                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        request = Request(url, method="POST", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
         try:
             with (self._open or urlopen)(request, timeout=self.timeout) as response:
                 data = json.loads(response.read().decode("utf-8"))
+            if provider == "openai_responses":
+                return self._extract_responses_text(data)
+            if provider == "claude_messages":
+                return "".join(str(b.get("text") or "") for b in (data.get("content") or []) if b.get("type") == "text")
             return str(data["choices"][0]["message"]["content"] or "")
         except HTTPError as exc:
             raise CardError("HTTP {}".format(exc.code)) from None

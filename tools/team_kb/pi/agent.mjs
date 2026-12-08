@@ -1,6 +1,8 @@
 import { createInterface } from 'node:readline';
 import { Agent } from '@earendil-works/pi-agent-core';
-import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses';
+import { streamSimple as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { arr, int, lit, obj, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -110,13 +112,36 @@ function modelFor(entry, contextWindow, maxTokens) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Invalid model URL');
   }
+  const cleanUrl = url.href.replace(/\/$/, '');
+  const proto = entry.provider || 'openai_compatible';
+  if (proto === 'openai_responses') {
+    return {
+      api: 'openai-responses', provider: 'openai', id: entry.model, name: entry.model,
+      baseUrl: cleanUrl, input: ['text'], reasoning: false, contextWindow, maxTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      compat: { supportsDeveloperRole: false, supportsMidConvoSystemMessages: false, supportsStrictMode: false },
+    };
+  }
+  if (proto === 'claude_messages') {
+    return {
+      api: 'anthropic-messages', provider: 'anthropic', id: entry.model, name: entry.model,
+      baseUrl: cleanUrl.replace(/\/v1$/, ''), input: ['text'], reasoning: false, contextWindow, maxTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+  }
   return {
     api: 'openai-completions', provider: 'openai', id: entry.model, name: entry.model,
-    baseUrl: url.href.replace(/\/$/, ''), input: ['text'], reasoning: false, contextWindow, maxTokens,
+    baseUrl: cleanUrl, input: ['text'], reasoning: false, contextWindow, maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat: { maxTokensField: 'max_tokens', supportsDeveloperRole: false, supportsStore: false,
       supportsUsageInStreaming: false, supportsStrictMode: false },
   };
+}
+
+function streamForModel(model, transcript, opts) {
+  if (model.api === 'openai-responses') return streamResponses(model, transcript, opts);
+  if (model.api === 'anthropic-messages') return streamAnthropic(model, transcript, opts);
+  return streamCompletions(model, transcript, opts);
 }
 
 function estimatedTokens(value) {
@@ -269,15 +294,16 @@ async function run(config) {
           const turnTimeoutMs = hasFallback
             ? Math.min(25000, Math.max(1000, Math.floor(remaining * 0.5)), remaining)
             : remaining;
-          return streamSimple(model, transcript, {
+          return streamForModel(model, transcript, {
             ...opts, maxTokens: reserve, maxRetries: 0,
             ...(finalTurn ? { toolChoice: 'none' } : {}),
             timeoutMs: turnTimeoutMs,
             onPayload(payload) {
               if (!trace) return;
-              const names = Array.isArray(payload.tools) ? payload.tools.map((tool) => tool.function?.name) : [];
+              const names = Array.isArray(payload.tools) ? payload.tools.map((tool) => tool.function?.name || tool.name) : [];
+              const disabled = payload.tool_choice === 'none' || payload.tool_choice?.type === 'none';
               event('model_payload', { round: requestCount,
-                delegate_listed: names.includes('delegate_wiki_research'), tools_disabled: payload.tool_choice === 'none' });
+                delegate_listed: names.includes('delegate_wiki_research'), tools_disabled: disabled });
             },
             onResponse(response) {
               event('model_http', { round: requestCount, status: response.status, elapsed_ms: Date.now() - modelStarted });
