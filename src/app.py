@@ -7,6 +7,8 @@ import os
 import re
 import threading
 import time
+import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -14,7 +16,8 @@ from typing import Any, AsyncIterator, Optional
 from fastapi import FastAPI, Header, HTTPException, Response
 
 from .ai_client import SwitchableAIClient, create_ai_client
-from .config import ConfigError, describe_gateway_ai, load_config, update_gateway_ai
+from .config import ConfigError, describe_gateway_ai, load_config, resolve_gateway_channel, update_gateway_ai
+from .model_discovery import ModelDiscoveryError, discover_models, probe_models_batch
 from .conversation import ConversationStore
 from .conversation_log import ConversationLog
 from .access_auth import CloudflareAccessVerifier
@@ -104,6 +107,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     team_kb_questions.initialize()
     team_kb_audit = TeamKbAuditStore(config.job_queue.database_path)
     team_kb_audit.initialize()
+    team_kb_model_broker = _TeamKbModelBroker() if config.runtime.role == "gateway" else None
     operation_planner = MuliuPlanner(
         ai_client=planning_ai_client,
         script_catalog=script_catalog,
@@ -240,6 +244,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     team_kb_audit=team_kb_audit,
                     wiki_chat_routing_available=config.runtime.role == "gateway",
                     gateway_ai=gateway_ai_ctrl,
+                    team_kb_model_broker=team_kb_model_broker,
                 ),
                 port=config.admin.port,
             )
@@ -270,6 +275,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             app, config, job_store, job_processor, route_store, executable_contracts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
             team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
+            team_kb_model_broker=team_kb_model_broker,
         )
         if duty_queries is not None:
             _add_duty_routes(app, duty_queries)
@@ -278,7 +284,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
 
 
 class _GatewayAIController:
-    """Validate/persist Gateway AI config and hot-swap live role clients."""
+    """Validate/persist Gateway AI config, probe endpoints, and hot-swap live role clients."""
 
     def __init__(self, config_path: str | Path, targets: dict[str, list[SwitchableAIClient]]) -> None:
         self._config_path = Path(config_path)
@@ -287,6 +293,35 @@ class _GatewayAIController:
 
     def get(self) -> dict[str, Any]:
         return describe_gateway_ai(self._config_path)
+
+    async def discover(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            url, key, _ = resolve_gateway_channel(
+                self._config_path,
+                channel_id=str(payload.get("channel_id") or ""),
+                base_url=str(payload.get("base_url") or payload.get("endpoint") or ""),
+                api_key=str(payload.get("api_key") or ""),
+            )
+            return await discover_models(url, key)
+        except ModelDiscoveryError as exc:
+            raise ConfigError(str(exc)) from exc
+
+    async def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            url, key, provider = resolve_gateway_channel(
+                self._config_path,
+                channel_id=str(payload.get("channel_id") or ""),
+                base_url=str(payload.get("base_url") or payload.get("endpoint") or ""),
+                api_key=str(payload.get("api_key") or ""),
+                provider=str(payload.get("provider") or ""),
+            )
+            raw_models = payload.get("models")
+            if not isinstance(raw_models, list) or not raw_models:
+                raise ConfigError("请选择至少一个待测模型")
+            results = await probe_models_batch(url, key, [str(m) for m in raw_models], preferred_provider=provider or None)
+            return {"results": results}
+        except ModelDiscoveryError as exc:
+            raise ConfigError(str(exc)) from exc
 
     def update(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -298,6 +333,100 @@ class _GatewayAIController:
                     wrapper.set_client(create_ai_client(pool))
             logger.warning("gateway ai config reloaded routing=%s", result.get("routing"))
             return result
+
+
+class _TeamKbModelBroker:
+    """In-memory cross-thread bridge for JKS intranet model discovery, probing & transient secrets."""
+
+    SECRET_TTL_SECONDS = 600.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue: deque[dict[str, Any]] = deque()
+        self._waiters: dict[str, dict[str, Any]] = {}
+        self._transient_channels: dict[int, tuple[float, dict[str, dict[str, str]]]] = {}
+
+    def remember_channels(self, version: int, channels: dict[str, Any]) -> None:
+        if not channels:
+            return
+        clean: dict[str, dict[str, str]] = {}
+        for cid, entry in channels.items():
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("base_url") or entry.get("endpoint") or "").strip()
+            key = str(entry.get("api_key") or "").strip()
+            if url and key:
+                clean[str(cid)] = {"base_url": url, "api_key": key}
+        if not clean:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now)
+            self._transient_channels[int(version)] = (now + self.SECRET_TTL_SECONDS, clean)
+
+    def _purge_expired_locked(self, now: float) -> None:
+        for ver in [k for k, (exp, _) in self._transient_channels.items() if exp <= now]:
+            self._transient_channels.pop(ver, None)
+
+    def channels_for(self, desired_version: int, *, applied_version: int) -> dict[str, dict[str, str]]:
+        now = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now)
+            for ver in [k for k in self._transient_channels if k <= applied_version]:
+                self._transient_channels.pop(ver, None)
+            entry = self._transient_channels.get(int(desired_version))
+            return dict(entry[1]) if entry else {}
+
+    def wake_sync(self) -> None:
+        task_id = uuid.uuid4().hex
+        with self._cond:
+            self._queue.append({"task_id": task_id, "kind": "sync_models", "payload": {}})
+            self._cond.notify_all()
+
+    def _wait_next_sync(self, wait_seconds: int) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0, min(wait_seconds, 25))
+        with self._cond:
+            while not self._queue:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return {}
+                self._cond.wait(timeout=rem)
+            return self._queue.popleft()
+
+    async def wait_next(self, wait_seconds: int = 15) -> dict[str, Any]:
+        return await asyncio.to_thread(self._wait_next_sync, wait_seconds)
+
+    def submit_result(self, task_id: str, result: dict[str, Any]) -> bool:
+        with self._lock:
+            waiter = self._waiters.get(task_id)
+            if waiter is None:
+                return False
+            waiter["result"] = result
+            waiter["event"].set()
+            return True
+
+    def _run_task_sync(self, kind: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        task_id = uuid.uuid4().hex
+        event = threading.Event()
+        waiter = {"event": event, "result": None}
+        with self._cond:
+            self._waiters[task_id] = waiter
+            self._queue.append({"task_id": task_id, "kind": kind, "payload": payload})
+            self._cond.notify_all()
+        try:
+            if not event.wait(timeout=timeout):
+                raise ConfigError("内网 Wiki 服务响应超时，请确认内网 team-kb 服务在线（约 15 秒内会重连）")
+            result = waiter["result"] or {}
+        finally:
+            with self._lock:
+                self._waiters.pop(task_id, None)
+        if not result.get("ok"):
+            raise ConfigError(str(result.get("error") or "内网拉取失败"))
+        return dict(result.get("data") or {})
+
+    async def run_task(self, kind: str, payload: dict[str, Any], *, timeout: float = 20.0) -> dict[str, Any]:
+        return await asyncio.to_thread(self._run_task_sync, kind, payload, timeout)
 
 
 def _create_role_ai_clients(config: Any) -> tuple[Any, Any, Any]:
@@ -375,6 +504,7 @@ def _add_gateway_worker_routes(
     team_kb_questions: Optional[TeamKbQuestionStore] = None,
     qa_store: Optional[QaStore] = None,
     team_kb_audit: Optional[TeamKbAuditStore] = None,
+    team_kb_model_broker: Optional[_TeamKbModelBroker] = None,
 ) -> None:
     """Expose a minimal authenticated pull protocol for the intranet worker."""
     delivered_followups: set[str] = set()
@@ -670,14 +800,45 @@ def _add_gateway_worker_routes(
             return {"desired_version": 0, "overrides": []}
         try:
             applied = int(payload.get("applied_version") or 0)
-            return team_kb_audit.save_reported_models(
+            resp = team_kb_audit.save_reported_models(
                 payload.get("items") or [],
                 applied_version=applied,
                 pools=payload.get("pools"),
+                channels=payload.get("channels"),
                 embedding_model=str(payload.get("embedding_model") or ""),
             )
+            if team_kb_model_broker is not None:
+                extra = team_kb_model_broker.channels_for(int(resp.get("desired_version") or 0), applied_version=applied)
+                if extra:
+                    resp["new_channels"] = extra
+            return resp
         except AuditError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/internal/team-kb/model-tasks/next", include_in_schema=False)
+    async def next_team_kb_model_task(
+        wait: int = 15,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Long-poll for intranet model discovery / probing / immediate sync tasks."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_model_broker is None:
+            return {}
+        return await team_kb_model_broker.wait_next(wait)
+
+    @app.post("/internal/team-kb/model-tasks/{task_id}/result", include_in_schema=False)
+    async def post_team_kb_model_task_result(
+        task_id: str,
+        payload: dict[str, Any],
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, bool]:
+        """Deliver result for an intranet model discovery / probing task."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_model_broker is None:
+            return {"accepted": False}
+        return {"accepted": team_kb_model_broker.submit_result(task_id, payload)}
 
     @app.get("/internal/team-kb/nightly-queue", include_in_schema=False)
     async def get_team_kb_nightly_queue(

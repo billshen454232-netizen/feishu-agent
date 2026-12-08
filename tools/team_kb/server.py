@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse, urlsplit
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -186,16 +186,89 @@ class KnowledgeBase:
             self._on_index_loaded()
 
     @staticmethod
-    def _sanitize_list(roster: List[Dict]) -> List[Dict]:
-        return [
-            {
+    def _normalize_api_base(raw_url: str) -> str:
+        url = str(raw_url or "").strip().rstrip("/")
+        for suffix in ("/chat/completions", "/responses", "/messages", "/models"):
+            if url.endswith(suffix):
+                url = url[: -len(suffix)].rstrip("/")
+                break
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            raise ValueError("API 链接必须是以 http:// 或 https:// 开头的合法地址")
+        if parsed.query or parsed.fragment:
+            raise ValueError("API 链接不能包含查询参数或锚点")
+        return url
+
+    @classmethod
+    def _channel_fingerprint(cls, base_url: str, api_key: str) -> str:
+        clean = cls._normalize_api_base(base_url) if base_url else ""
+        return hashlib.sha256(f"{clean}\0{api_key}".encode("utf-8")).hexdigest()[:12]
+
+    @staticmethod
+    def _mask_key(api_key: str) -> str:
+        key = str(api_key or "").strip()
+        if len(key) <= 6:
+            return "***"
+        if len(key) <= 10:
+            return f"{key[:2]}***{key[-2:]}"
+        return f"{key[:4]}***{key[-4:]}"
+
+    @classmethod
+    def _sanitize_list(cls, roster: List[Dict], *, include_channel: bool = False) -> List[Dict]:
+        items: List[Dict] = []
+        for m in roster:
+            if not isinstance(m, dict) or not m.get("model"):
+                continue
+            entry: Dict = {
                 "model": str(m.get("model") or ""),
                 "priority": int(m.get("priority", 0)),
                 "enabled": m.get("enabled", True) is not False,
             }
-            for m in roster
-            if m.get("model")
-        ]
+            if include_channel:
+                url = str(m.get("base_url") or "").strip()
+                key = str(m.get("api_key") or "").strip()
+                if url and key:
+                    try:
+                        entry["channel_id"] = cls._channel_fingerprint(url, key)
+                    except ValueError:
+                        entry["channel_id"] = cls._channel_fingerprint("", key)
+                    entry["source"] = urlsplit(url).netloc or ""
+            items.append(entry)
+        return items
+
+    @classmethod
+    def _collect_channels_from_data(cls, data: Dict) -> Tuple[List[Dict], Dict[str, Dict[str, str]]]:
+        raw_entries: List[Dict] = []
+        if isinstance(data.get("models"), list):
+            raw_entries.extend(m for m in data["models"] if isinstance(m, dict))
+        pi_cfg = data.get("pi") if isinstance(data.get("pi"), dict) else {}
+        for pool_name in ("subagents", "nightly_audit"):
+            pool_raw = pi_cfg.get(pool_name) if isinstance(pi_cfg.get(pool_name), dict) else {}
+            if isinstance(pool_raw.get("models"), list):
+                raw_entries.extend(m for m in pool_raw["models"] if isinstance(m, dict))
+        channels_out: List[Dict] = []
+        secret_map: Dict[str, Dict[str, str]] = {}
+        for m in raw_entries:
+            url = str(m.get("base_url") or "").strip()
+            key = str(m.get("api_key") or "").strip()
+            if not url or not key:
+                continue
+            try:
+                clean = cls._normalize_api_base(url)
+                cid = cls._channel_fingerprint(clean, key)
+            except ValueError:
+                clean = url.rstrip("/")
+                cid = cls._channel_fingerprint("", key)
+            if cid not in secret_map:
+                secret_map[cid] = {"base_url": clean, "api_key": key, "provider": "openai_compatible"}
+                channels_out.append({
+                    "channel_id": cid,
+                    "label": urlsplit(clean).netloc or clean,
+                    "endpoint": clean,
+                    "key_hint": cls._mask_key(key),
+                    "provider": "openai_compatible",
+                })
+        return channels_out, secret_map
 
     def sanitized_models(self) -> List[Dict]:
         """Return main model names, priorities, and enabled flags without leaking keys or URLs."""
@@ -203,34 +276,51 @@ class KnowledgeBase:
         if ai is None:
             return []
         roster = getattr(ai, "all_models", None) or getattr(ai, "models", None) or []
-        return self._sanitize_list(roster)
+        return self._sanitize_list(roster, include_channel=False)
 
     def sanitized_model_pools(self) -> Dict:
-        """Return sanitized rosters for all Wiki AI pools (main, subagents, nightly_audit, embedding)."""
+        """Return sanitized rosters and channel summaries for all Wiki AI pools."""
         ai = self.ai
         if ai is None:
-            return {"pools": {"main": [], "subagents": [], "nightly_audit": []}, "embedding_model": ""}
+            return {"pools": {"main": [], "subagents": [], "nightly_audit": []}, "channels": [], "embedding_model": ""}
         sub = getattr(ai, "pi_subagents", None)
         sub_roster = (getattr(sub, "all_models", None) or getattr(sub, "_models", None) or []) if sub is not None else []
         na = getattr(ai, "pi_nightly_audit", None) or {}
         na_roster = na.get("all_models") or na.get("models") or []
         emb = getattr(ai, "pi_embedding", None) or {}
+        channels: List[Dict] = []
+        if self.ai_config_path is not None and self.ai_config_path.is_file():
+            try:
+                data = json.loads(self.ai_config_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    channels, _ = self._collect_channels_from_data(data)
+            except (OSError, ValueError):
+                channels = []
+        if not channels:
+            fake_data = {
+                "models": getattr(ai, "all_models", None) or getattr(ai, "models", None) or [],
+                "pi": {"subagents": {"models": list(sub_roster)}, "nightly_audit": {"models": list(na_roster)}},
+            }
+            channels, _ = self._collect_channels_from_data(fake_data)
         return {
             "pools": {
-                "main": self.sanitized_models(),
-                "subagents": self._sanitize_list(list(sub_roster)),
-                "nightly_audit": self._sanitize_list(list(na_roster)),
+                "main": self._sanitize_list(getattr(ai, "all_models", None) or getattr(ai, "models", None) or [], include_channel=True),
+                "subagents": self._sanitize_list(list(sub_roster), include_channel=True),
+                "nightly_audit": self._sanitize_list(list(na_roster), include_channel=True),
             },
+            "channels": channels,
             "embedding_model": str(emb.get("model") or ""),
         }
 
-    def apply_model_overrides(self, overrides) -> bool:
-        """Apply priority / enabled updates to ``ai_config_path`` across pools and hot-reload ``kb.ai``."""
+    def apply_model_overrides(self, overrides, *, new_channels: Optional[Dict] = None) -> bool:
+        """Apply pool additions, removals, priority & enabled updates to ``ai_config_path`` and hot-reload."""
         if not overrides or self.ai_config_path is None or not self.ai_config_path.is_file():
             return False
         if isinstance(overrides, list):
+            legacy_mode = True
             pool_overrides = {"main": overrides}
         elif isinstance(overrides, dict):
+            legacy_mode = False
             pool_overrides = {
                 key: val for key, val in overrides.items()
                 if key in ("main", "subagents", "nightly_audit") and isinstance(val, list)
@@ -240,7 +330,7 @@ class KnowledgeBase:
         if not pool_overrides:
             return False
 
-        def apply_entries(entries: List[Dict], spec_list: List[Dict]) -> bool:
+        def apply_legacy_entries(entries: List[Dict], spec_list: List[Dict]) -> bool:
             by_name = {
                 str(o.get("model") or ""): o
                 for o in spec_list
@@ -261,18 +351,106 @@ class KnowledgeBase:
                     updated = True
             return updated
 
+        def rebuild_pool_entries(existing: List[Dict], spec_list: List[Dict], channel_secrets: Dict[str, Dict[str, str]],
+                                 *, allow_empty: bool) -> Tuple[List[Dict], bool]:
+            if not spec_list and not allow_empty:
+                return existing, False
+            by_key: Dict[Tuple[str, str], Dict] = {}
+            by_name: Dict[str, Dict] = {}
+            for item in existing:
+                if not isinstance(item, dict) or not item.get("model"):
+                    continue
+                mname = str(item.get("model") or "")
+                url = str(item.get("base_url") or "").strip()
+                key = str(item.get("api_key") or "").strip()
+                cid = self._channel_fingerprint(url, key) if (url and key) else ""
+                by_key.setdefault((mname, cid), dict(item))
+                by_name.setdefault(mname, dict(item))
+            rebuilt: List[Dict] = []
+            seen: set = set()
+            for spec in spec_list:
+                if not isinstance(spec, dict):
+                    continue
+                name = str(spec.get("model") or "").strip()
+                if not name:
+                    continue
+                cid = str(spec.get("channel_id") or "").strip()
+                prio = int(spec.get("priority", 0))
+                enabled = bool(spec.get("enabled", True))
+                base_item = None
+                if cid and (name, cid) in by_key:
+                    base_item = dict(by_key[(name, cid)])
+                elif cid and cid in channel_secrets:
+                    ch = channel_secrets[cid]
+                    base_item = {"model": name, "base_url": ch["base_url"], "api_key": ch["api_key"]}
+                elif name in by_name:
+                    base_item = dict(by_name[name])
+                if base_item is None:
+                    continue
+                actual_cid = cid or self._channel_fingerprint(str(base_item.get("base_url") or ""), str(base_item.get("api_key") or ""))
+                if (name, actual_cid) in seen:
+                    continue
+                seen.add((name, actual_cid))
+                base_item["priority"] = prio
+                base_item["enabled"] = enabled
+                rebuilt.append(base_item)
+            if not rebuilt and not allow_empty:
+                return existing, False
+            if rebuilt and not any(m.get("enabled", True) is not False for m in rebuilt):
+                return existing, False
+            rebuilt.sort(key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")))
+            return rebuilt, rebuilt != existing
+
         with self._ai_lock:
             old_ai = self.ai
             raw = self.ai_config_path.read_text(encoding="utf-8")
             data = json.loads(raw)
+            _, channel_secrets = self._collect_channels_from_data(data)
+            if isinstance(new_channels, dict):
+                for cid, ch in new_channels.items():
+                    if isinstance(ch, dict) and ch.get("base_url") and ch.get("api_key"):
+                        try:
+                            clean = self._normalize_api_base(str(ch["base_url"]))
+                        except ValueError:
+                            continue
+                        key = str(ch["api_key"]).strip()
+                        secret_entry = {"base_url": clean, "api_key": key, "provider": "openai_compatible"}
+                        channel_secrets[str(cid)] = secret_entry
+                        channel_secrets[self._channel_fingerprint(clean, key)] = secret_entry
             changed = False
-            if "main" in pool_overrides and isinstance(data.get("models"), list):
-                changed |= apply_entries(data["models"], pool_overrides["main"])
-            pi_cfg = data.get("pi") if isinstance(data.get("pi"), dict) else {}
-            if "subagents" in pool_overrides and isinstance((pi_cfg.get("subagents") or {}).get("models"), list):
-                changed |= apply_entries(pi_cfg["subagents"]["models"], pool_overrides["subagents"])
-            if "nightly_audit" in pool_overrides and isinstance((pi_cfg.get("nightly_audit") or {}).get("models"), list):
-                changed |= apply_entries(pi_cfg["nightly_audit"]["models"], pool_overrides["nightly_audit"])
+            if legacy_mode:
+                if "main" in pool_overrides and isinstance(data.get("models"), list):
+                    changed |= apply_legacy_entries(data["models"], pool_overrides["main"])
+            else:
+                if "main" in pool_overrides and isinstance(data.get("models"), list):
+                    rebuilt, pool_changed = rebuild_pool_entries(
+                        data["models"], pool_overrides["main"], channel_secrets, allow_empty=False,
+                    )
+                    if pool_changed:
+                        data["models"] = rebuilt
+                        changed = True
+                pi_cfg = data.setdefault("pi", {}) if isinstance(data.get("pi"), dict) or "pi" not in data else {}
+                if isinstance(pi_cfg, dict):
+                    if "subagents" in pool_overrides:
+                        sub_cfg = pi_cfg.setdefault("subagents", {})
+                        if isinstance(sub_cfg, dict):
+                            cur_sub = sub_cfg.get("models") if isinstance(sub_cfg.get("models"), list) else []
+                            rebuilt, pool_changed = rebuild_pool_entries(
+                                cur_sub, pool_overrides["subagents"], channel_secrets, allow_empty=False,
+                            )
+                            if pool_changed:
+                                sub_cfg["models"] = rebuilt
+                                changed = True
+                    if "nightly_audit" in pool_overrides:
+                        na_cfg = pi_cfg.setdefault("nightly_audit", {})
+                        if isinstance(na_cfg, dict):
+                            cur_na = na_cfg.get("models") if isinstance(na_cfg.get("models"), list) else []
+                            rebuilt, pool_changed = rebuild_pool_entries(
+                                cur_na, pool_overrides["nightly_audit"], channel_secrets, allow_empty=True,
+                            )
+                            if pool_changed:
+                                na_cfg["models"] = rebuilt
+                                changed = True
             if changed:
                 tmp = self.ai_config_path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -282,11 +460,12 @@ class KnowledgeBase:
                     pass
                 tmp.replace(self.ai_config_path)
             existing_sub = getattr(old_ai, "pi_subagents", None) if old_ai is not None else None
+            pi_after = data.get("pi") if isinstance(data.get("pi"), dict) else {}
             new_ai = cards.CardAI.from_file(str(self.ai_config_path), init_subagents=(existing_sub is None))
             if new_ai is not None:
                 if existing_sub is not None:
                     sub_models = [
-                        m for m in ((pi_cfg.get("subagents") or {}).get("models") or [])
+                        m for m in ((pi_after.get("subagents") or {}).get("models") or [])
                         if isinstance(m, dict) and m.get("api_key") and m.get("model")
                         and str(m.get("base_url") or "").startswith(("http://", "https://"))
                     ]
@@ -298,6 +477,85 @@ class KnowledgeBase:
                     self.cards.ai = new_ai
                 logger.warning("team-kb AI pools updated: %s", self.sanitized_model_pools())
         return changed
+
+    def resolve_channel(self, channel_id: str = "", base_url: str = "", api_key: str = "") -> Tuple[str, str]:
+        """Resolve (base_url, api_key) against intranet ai.json channels without returning keys externally."""
+        secret_map: Dict[str, Dict[str, str]] = {}
+        if self.ai_config_path is not None and self.ai_config_path.is_file():
+            try:
+                data = json.loads(self.ai_config_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    _, secret_map = self._collect_channels_from_data(data)
+            except (OSError, ValueError):
+                secret_map = {}
+        cid = str(channel_id or "").strip()
+        clean_url = str(base_url or "").strip()
+        clean_key = str(api_key or "").strip()
+        if cid and cid in secret_map:
+            stored = secret_map[cid]
+            return (self._normalize_api_base(clean_url) if clean_url else stored["base_url"], clean_key or stored["api_key"])
+        if not clean_url:
+            raise ValueError("请输入 API 链接或选择一个已存渠道")
+        if not clean_key:
+            raise ValueError("新渠道必须填写 API Key")
+        return self._normalize_api_base(clean_url), clean_key
+
+    def discover_models(self, *, channel_id: str = "", base_url: str = "", api_key: str = "", timeout: float = 15.0) -> Dict:
+        url, key = self.resolve_channel(channel_id=channel_id, base_url=base_url, api_key=api_key)
+        target = f"{url}/models" if (url.endswith("/v1") or "/v1/" in url) else f"{url}/v1/models"
+        req = Request(target, method="GET", headers={"Authorization": "Bearer " + key, "User-Agent": "curl/8.0", "Accept": "application/json"})
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")[:180]
+            raise ValueError(f"HTTP {exc.code}: {body or exc.reason}") from None
+        except (URLError, OSError, TimeoutError) as exc:
+            raise ValueError(f"连接失败：{exc}") from None
+        raw_items = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(raw_items, list):
+            raise ValueError("接口响应缺少 data 模型数组")
+        seen: set = set()
+        models: List[Dict[str, str]] = []
+        for item in raw_items:
+            mid = str(item.get("id") or "").strip() if isinstance(item, dict) else str(item or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            models.append({"id": mid, "suggested_provider": "openai_compatible"})
+        models.sort(key=lambda m: m["id"].lower())
+        return {"endpoint": url, "models": models}
+
+    def probe_models(self, models: List[str], *, channel_id: str = "", base_url: str = "", api_key: str = "",
+                     timeout: float = 15.0) -> Dict:
+        url, key = self.resolve_channel(channel_id=channel_id, base_url=base_url, api_key=api_key)
+        chat_url = f"{url}/chat/completions" if (url.endswith("/v1") or "/v1/" in url) else f"{url}/v1/chat/completions"
+        cleaned = [str(m).strip() for m in models[:10] if str(m).strip()]
+
+        def _one(mid: str) -> Dict:
+            started = time.monotonic()
+            body = json.dumps({"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode("utf-8")
+            req = Request(
+                chat_url,
+                method="POST",
+                data=body,
+                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "curl/8.0"},
+            )
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    _ = resp.read(256)
+                return {"model": mid, "ok": True, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": ""}
+            except HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "replace").replace("\n", " ")[:160]
+                return {"model": mid, "ok": False, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": f"HTTP {exc.code}: {err_body}"}
+            except (URLError, OSError, TimeoutError) as exc:
+                return {"model": mid, "ok": False, "provider": "openai_compatible", "rtt_ms": int((time.monotonic() - started) * 1000), "error": f"连接失败：{exc}"}
+
+        if not cleaned:
+            return {"results": []}
+        with ThreadPoolExecutor(max_workers=min(4, len(cleaned))) as pool:
+            results = list(pool.map(_one, cleaned))
+        return {"results": results}
 
     def groups(self) -> Tuple[str, ...]:
         try:
@@ -712,9 +970,14 @@ class GatewaySync(threading.Thread):
         self._qa_sync_warned = False
         self._models_warned = False
         self._applied_model_version = 0
+        self._wake = threading.Event()
+
+    def wake(self) -> None:
+        self._wake.set()
 
     def run(self) -> None:
         while True:
+            self._wake.clear()
             try:
                 self.sync_once()
                 if self._last_error:
@@ -725,7 +988,7 @@ class GatewaySync(threading.Thread):
                 if message != self._last_error:
                     logger.error("gateway sync failed: %s", message)
                 self._last_error = message
-            time.sleep(self.interval)
+            self._wake.wait(self.interval)
 
     def sync_once(self) -> None:
         features = [{"path": f["path"], "title": f["title"], "updated_at": f.get("_updated_at", 0)}
@@ -762,6 +1025,7 @@ class GatewaySync(threading.Thread):
                 resp = self._call("POST", "/internal/team-kb/models", {
                     "items": payload["pools"]["main"],
                     "pools": payload["pools"],
+                    "channels": payload["channels"],
                     "embedding_model": payload["embedding_model"],
                     "applied_version": self._applied_model_version,
                 })
@@ -769,12 +1033,13 @@ class GatewaySync(threading.Thread):
                 desired_ver = int(resp.get("desired_version") or 0)
                 overrides = resp.get("overrides")
                 if desired_ver > self._applied_model_version and overrides:
-                    self.kb.apply_model_overrides(overrides)
+                    self.kb.apply_model_overrides(overrides, new_channels=resp.get("new_channels"))
                     self._applied_model_version = desired_ver
                     after = self.kb.sanitized_model_pools()
                     self._call("POST", "/internal/team-kb/models", {
                         "items": after["pools"]["main"],
                         "pools": after["pools"],
+                        "channels": after["channels"],
                         "embedding_model": after["embedding_model"],
                         "applied_version": self._applied_model_version,
                     })
@@ -785,6 +1050,78 @@ class GatewaySync(threading.Thread):
 
     def _call(self, method: str, path: str, payload: Optional[Dict] = None) -> Dict:
         return gateway_request(self.base_url, self.token, method, path, payload)
+
+
+class ModelTaskPoller(threading.Thread):
+    """Long-polls Gateway for intranet model discovery / probing / immediate sync tasks."""
+
+    WAIT_SECONDS = 15
+
+    def __init__(self, kb: KnowledgeBase, base_url: str, token: str, sync: Optional[GatewaySync] = None) -> None:
+        super().__init__(name="team-kb-model-tasks", daemon=True)
+        self.kb, self.base_url, self.token, self.sync = kb, base_url.rstrip("/"), token, sync
+        self._last_error = ""
+
+    def run(self) -> None:
+        while True:
+            try:
+                task = gateway_request(
+                    self.base_url,
+                    self.token,
+                    "GET",
+                    f"/internal/team-kb/model-tasks/next?wait={self.WAIT_SECONDS}",
+                    timeout=self.WAIT_SECONDS + 10,
+                )
+                if self._last_error:
+                    logger.warning("model task poller recovered")
+                self._last_error = ""
+                if task and task.get("task_id"):
+                    self.handle_task(task)
+            except Exception as exc:  # noqa: BLE001
+                msg = f"{type(exc).__name__}: {exc}"
+                if msg != self._last_error:
+                    logger.warning("model task poller error (retrying): %s", msg)
+                self._last_error = msg
+                time.sleep(3)
+
+    def handle_task(self, task: Dict) -> None:
+        task_id = str(task.get("task_id") or "")
+        kind = str(task.get("kind") or "")
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        result: Dict
+        try:
+            if kind == "discover":
+                data = self.kb.discover_models(
+                    channel_id=str(payload.get("channel_id") or ""),
+                    base_url=str(payload.get("base_url") or payload.get("endpoint") or ""),
+                    api_key=str(payload.get("api_key") or ""),
+                )
+                result = {"ok": True, "data": data}
+            elif kind == "probe":
+                data = self.kb.probe_models(
+                    list(payload.get("models") or []),
+                    channel_id=str(payload.get("channel_id") or ""),
+                    base_url=str(payload.get("base_url") or payload.get("endpoint") or ""),
+                    api_key=str(payload.get("api_key") or ""),
+                )
+                result = {"ok": True, "data": data}
+            elif kind == "sync_models":
+                if self.sync is not None:
+                    self.sync.wake()
+                result = {"ok": True, "data": {"woken": True}}
+            else:
+                result = {"ok": False, "error": f"unknown task kind: {kind}"}
+        except ValueError as exc:
+            result = {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": str(exc)}
+        gateway_request(
+            self.base_url,
+            self.token,
+            "POST",
+            f"/internal/team-kb/model-tasks/{quote(task_id, safe='')}/result",
+            result,
+        )
 
 
 class _LockedSession:
@@ -1234,7 +1571,9 @@ def main() -> None:
         print(json.dumps(result or {}, ensure_ascii=False))
         return
     if gateway:
-        GatewaySync(kb, *gateway).start()
+        sync_thread = GatewaySync(kb, *gateway)
+        sync_thread.start()
+        ModelTaskPoller(kb, *gateway, sync=sync_thread).start()
         QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()
         if ai is not None and ai.wiki_engine == "pi":
             nightly_audit.NightlyAuditWorker(

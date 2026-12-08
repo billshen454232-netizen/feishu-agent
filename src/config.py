@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .gmt_server_tab import gmt_origin
+from .model_discovery import channel_fingerprint, mask_api_key, normalize_base_url, source_host
 
 
 class ConfigError(ValueError):
@@ -13,6 +14,7 @@ class ConfigError(ValueError):
 
 
 Provider = Literal["openai_compatible", "claude_messages"]
+AI_PROVIDERS = ("openai_compatible", "claude_messages")
 RuntimeRole = Literal["local", "gateway", "worker"]
 
 
@@ -862,6 +864,72 @@ def load_config(path: str | Path = "config/config.json") -> AppConfig:
     return config
 
 
+def _collect_gateway_channels(ai: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """Collect sanitized Gateway AI channels plus server-only lookup map."""
+    channels_out: list[dict[str, Any]] = []
+    secret_map: dict[str, dict[str, str]] = {}
+    raw_items: list[dict[str, Any]] = []
+    if "pools" in ai and isinstance(ai["pools"], dict):
+        for entry in ai["pools"].values():
+            if isinstance(entry, dict) and isinstance(entry.get("models"), list):
+                raw_items.extend(m for m in entry["models"] if isinstance(m, dict))
+    elif "models" in ai and isinstance(ai["models"], list):
+        raw_items.extend(m for m in ai["models"] if isinstance(m, dict))
+    elif ai.get("base_url") and ai.get("api_key"):
+        raw_items.append(ai)
+
+    for item in raw_items:
+        url = str(item.get("base_url") or "").strip()
+        key = str(item.get("api_key") or "").strip()
+        if not url or not key:
+            continue
+        provider = str(item.get("provider") or "openai_compatible")
+        try:
+            clean_url = normalize_base_url(url)
+            cid = channel_fingerprint(clean_url, key)
+        except ValueError:
+            clean_url = url.rstrip("/")
+            cid = channel_fingerprint("", key)
+        if cid not in secret_map:
+            secret_map[cid] = {"base_url": clean_url, "api_key": key, "provider": provider}
+            channels_out.append({
+                "channel_id": cid,
+                "label": source_host(clean_url) or clean_url,
+                "endpoint": clean_url,
+                "key_hint": mask_api_key(key),
+                "provider": provider,
+            })
+    return channels_out, secret_map
+
+
+def resolve_gateway_channel(
+    config_path: str | Path,
+    *,
+    channel_id: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    provider: str = "",
+) -> tuple[str, str, str]:
+    """Resolve (base_url, api_key, provider) using a new input or stored Gateway channel."""
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    ai = raw.get("ai") if isinstance(raw, dict) else {}
+    _, secret_map = _collect_gateway_channels(ai if isinstance(ai, dict) else {})
+    cid = str(channel_id or "").strip()
+    clean_url = str(base_url or "").strip()
+    clean_key = str(api_key or "").strip()
+    if cid and cid in secret_map:
+        stored = secret_map[cid]
+        final_url = normalize_base_url(clean_url) if clean_url else stored["base_url"]
+        final_key = clean_key or stored["api_key"]
+        final_provider = provider or stored["provider"]
+        return final_url, final_key, final_provider
+    if not clean_url:
+        raise ConfigError("请输入 API 链接或选择一个已存渠道")
+    if not clean_key:
+        raise ConfigError("新渠道必须填写 API Key")
+    return normalize_base_url(clean_url), clean_key, provider or "openai_compatible"
+
+
 def _sanitize_gateway_pool_models(models_raw: Any) -> list[dict[str, Any]]:
     if not isinstance(models_raw, list):
         return []
@@ -875,21 +943,28 @@ def _sanitize_gateway_pool_models(models_raw: Any) -> list[dict[str, Any]]:
             continue
         prio = item.get("priority")
         priority = prio if isinstance(prio, int) and not isinstance(prio, bool) else max(10, (total - idx) * 10 + 50)
+        url = str(item.get("base_url") or "").strip()
+        key = str(item.get("api_key") or "").strip()
+        cid = channel_fingerprint(url, key) if (url and key) else ""
         result.append({
             "model": name,
             "enabled": bool(item.get("enabled", True)),
             "priority": priority,
+            "channel_id": cid,
+            "source": source_host(url) if url else "",
+            "provider": str(item.get("provider") or "openai_compatible"),
         })
     result.sort(key=lambda m: (-int(m["priority"]), m["model"]))
     return result
 
 
 def describe_gateway_ai(config_path: str | Path) -> dict[str, Any]:
-    """Return sanitized Gateway AI pool & routing metadata (no secrets/URLs)."""
+    """Return sanitized Gateway AI pool, channel & routing metadata (no secrets)."""
     raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
     ai = raw.get("ai")
     if not isinstance(ai, dict):
-        return {"mode": "single", "routing": {}, "pools": {}, "strategies": list(AI_POOL_STRATEGIES)}
+        return {"mode": "single", "routing": {}, "pools": {}, "channels": [], "strategies": list(AI_POOL_STRATEGIES)}
+    channels, _ = _collect_gateway_channels(ai)
     if "pools" in ai and isinstance(ai["pools"], dict) and ai["pools"]:
         pools_out: dict[str, Any] = {}
         shared_timeout = (ai.get("defaults") or {}).get("timeout_seconds") if isinstance(ai.get("defaults"), dict) else None
@@ -910,6 +985,7 @@ def describe_gateway_ai(config_path: str | Path) -> dict[str, Any]:
             "mode": "pools",
             "routing": routing_out,
             "pools": pools_out,
+            "channels": channels,
             "strategies": list(AI_POOL_STRATEGIES),
         }
     if "models" in ai and isinstance(ai["models"], list):
@@ -924,6 +1000,7 @@ def describe_gateway_ai(config_path: str | Path) -> dict[str, Any]:
             "mode": "single",
             "routing": {role: "default" for role in AI_ROLES},
             "pools": pools_out,
+            "channels": channels,
             "strategies": list(AI_POOL_STRATEGIES),
         }
     return {
@@ -933,14 +1010,30 @@ def describe_gateway_ai(config_path: str | Path) -> dict[str, Any]:
             "default": {
                 "strategy": "fallback",
                 "timeout_seconds": ai.get("timeout_seconds"),
-                "models": [{"model": str(ai.get("model") or ""), "enabled": True, "priority": 100}] if ai.get("model") else [],
+                "models": [
+                    {
+                        "model": str(ai.get("model") or ""),
+                        "enabled": True,
+                        "priority": 100,
+                        "channel_id": channels[0]["channel_id"] if channels else "",
+                        "source": channels[0]["label"] if channels else "",
+                        "provider": str(ai.get("provider") or "openai_compatible"),
+                    }
+                ] if ai.get("model") else [],
             }
         },
+        "channels": channels,
         "strategies": list(AI_POOL_STRATEGIES),
     }
 
 
-def _apply_pool_patch(pool_entry: dict[str, Any], patch: Any, *, pool_name: str) -> None:
+def _apply_pool_patch(
+    pool_entry: dict[str, Any],
+    patch: Any,
+    *,
+    pool_name: str,
+    channel_secrets: dict[str, dict[str, str]],
+) -> None:
     if not isinstance(patch, dict):
         raise ConfigError(f"pools.{pool_name} 必须是 JSON 对象")
     if "strategy" in patch:
@@ -953,29 +1046,84 @@ def _apply_pool_patch(pool_entry: dict[str, Any], patch: Any, *, pool_name: str)
         if not isinstance(updates_raw, list):
             raise ConfigError(f"pools.{pool_name}.models 必须是数组")
         existing = pool_entry.get("models")
-        if not isinstance(existing, list) or not existing:
+        if not isinstance(existing, list):
             raise ConfigError(f"pools.{pool_name} 不支持修改模型列表")
+        by_key: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
         by_name: dict[str, tuple[int, dict[str, Any]]] = {}
         for idx, item in enumerate(existing):
-            if isinstance(item, dict) and str(item.get("model") or "") not in by_name:
-                by_name[str(item.get("model") or "")] = (idx, dict(item))
-        seen: set[str] = set()
-        for entry in updates_raw:
+            if not isinstance(item, dict):
+                continue
+            mname = str(item.get("model") or "").strip()
+            if not mname:
+                continue
+            url = str(item.get("base_url") or "").strip()
+            key = str(item.get("api_key") or "").strip()
+            cid = channel_fingerprint(url, key) if (url and key) else ""
+            by_key.setdefault((mname, cid), (idx, dict(item)))
+            by_name.setdefault(mname, (idx, dict(item)))
+
+        rebuilt: list[tuple[int, dict[str, Any]]] = []
+        seen: set[tuple[str, str]] = set()
+        for pos, entry in enumerate(updates_raw):
             if not isinstance(entry, dict):
                 raise ConfigError(f"pools.{pool_name}.models 每项必须是对象")
             name = str(entry.get("model") or "").strip()
-            if not name or name not in by_name or name in seen:
+            if not name:
                 continue
-            seen.add(name)
-            idx, updated = by_name[name]
+            req_cid = str(entry.get("channel_id") or "").strip()
             prio = entry.get("priority", 0)
             if isinstance(prio, bool) or not isinstance(prio, int) or not (-1000 <= prio <= 10000):
                 raise ConfigError(f"模型 {name} 优先级须在 -1000 到 10000 之间的整数")
-            updated["enabled"] = bool(entry.get("enabled", True))
-            updated["priority"] = prio
-            by_name[name] = (idx, updated)
-        merged_list = [pair[1] for pair in sorted(by_name.values(), key=lambda pair: (-int(pair[1].get("priority", 0)), pair[0]))]
-        if not any(bool(m.get("enabled", True)) for m in merged_list):
+            enabled = bool(entry.get("enabled", True))
+            req_provider = str(entry.get("provider") or "").strip()
+            req_url = str(entry.get("base_url") or entry.get("endpoint") or "").strip()
+            req_key = str(entry.get("api_key") or "").strip()
+
+            base_item: dict[str, Any] | None = None
+            orig_idx = 10000 + pos
+            if req_url and req_key:
+                clean_url = normalize_base_url(req_url)
+                resolved_cid = channel_fingerprint(clean_url, req_key)
+                prov = req_provider or ("claude_messages" if name.lower().startswith("claude") else "openai_compatible")
+                if prov not in AI_PROVIDERS:
+                    raise ConfigError(f"不支持的 provider {prov!r}")
+                base_item = {"provider": prov, "base_url": clean_url, "api_key": req_key, "model": name}
+            else:
+                pair = by_key.get((name, req_cid)) if req_cid else by_name.get(name)
+                if pair is not None:
+                    orig_idx, base_item = pair[0], dict(pair[1])
+                elif req_cid and req_cid in channel_secrets:
+                    ch = channel_secrets[req_cid]
+                    prov = req_provider or ch["provider"]
+                    if prov not in AI_PROVIDERS:
+                        raise ConfigError(f"不支持的 provider {prov!r}")
+                    base_item = {
+                        "provider": prov,
+                        "base_url": ch["base_url"],
+                        "api_key": ch["api_key"],
+                        "model": name,
+                    }
+                    resolved_cid = req_cid
+                elif name in by_name:
+                    orig_idx, base_item = by_name[name][0], dict(by_name[name][1])
+                else:
+                    raise ConfigError(f"模型 {name} 缺少可用渠道信息，请先从 API 链接拉取并选择渠道")
+                if req_provider:
+                    if req_provider not in AI_PROVIDERS:
+                        raise ConfigError(f"不支持的 provider {req_provider!r}")
+                    base_item["provider"] = req_provider
+                resolved_cid = req_cid or channel_fingerprint(str(base_item.get("base_url") or ""), str(base_item.get("api_key") or ""))
+
+            dedup_key = (name, resolved_cid)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            base_item["enabled"] = enabled
+            base_item["priority"] = prio
+            rebuilt.append((orig_idx, base_item))
+
+        merged_list = [pair[1] for pair in sorted(rebuilt, key=lambda pair: (-int(pair[1].get("priority", 0)), pair[0]))]
+        if not merged_list or not any(bool(m.get("enabled", True)) for m in merged_list):
             raise ConfigError(f"模型池 {pool_name} 至少保留一个启用模型")
         pool_entry["models"] = merged_list
 
@@ -995,6 +1143,7 @@ def update_gateway_ai(config_path: str | Path, payload: dict[str, Any]) -> dict[
 
     candidate = copy.deepcopy(raw)
     ai = candidate["ai"]
+    _, channel_secrets = _collect_gateway_channels(ai)
 
     if "pools" in ai and isinstance(ai["pools"], dict):
         if "routing" in payload:
@@ -1016,10 +1165,10 @@ def update_gateway_ai(config_path: str | Path, payload: dict[str, Any]) -> dict[
             for pool_name, patch in pools_patch.items():
                 if pool_name not in ai["pools"] or not isinstance(ai["pools"][pool_name], dict):
                     raise ConfigError(f"模型池 {pool_name!r} 不存在")
-                _apply_pool_patch(ai["pools"][pool_name], patch, pool_name=pool_name)
+                _apply_pool_patch(ai["pools"][pool_name], patch, pool_name=pool_name, channel_secrets=channel_secrets)
     elif "models" in ai and isinstance(ai["models"], list):
         if "pools" in payload and isinstance(payload["pools"], dict) and "default" in payload["pools"]:
-            _apply_pool_patch(ai, payload["pools"]["default"], pool_name="default")
+            _apply_pool_patch(ai, payload["pools"]["default"], pool_name="default", channel_secrets=channel_secrets)
     else:
         raise ConfigError("单模型静态配置暂不支持网页热切换，请升级为 pools 结构")
 

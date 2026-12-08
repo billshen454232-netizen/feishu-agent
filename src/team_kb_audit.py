@@ -199,14 +199,17 @@ class TeamKbAuditStore:
         if not isinstance(raw_items, list):
             raise AuditError("models must be a list")
         cleaned: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for entry in raw_items[:30]:
+        seen: set[tuple[str, str]] = set()
+        for entry in raw_items[:60]:
             if not isinstance(entry, dict):
                 raise AuditError("each model entry must be an object")
             name = str(entry.get("model") or "").strip()[:120]
-            if not name or name in seen:
+            cid = str(entry.get("channel_id") or "").strip()[:32]
+            src = str(entry.get("source") or "").strip()[:120]
+            dedup = (name, cid)
+            if not name or dedup in seen:
                 continue
-            seen.add(name)
+            seen.add(dedup)
             try:
                 priority = int(entry.get("priority", 0))
             except (TypeError, ValueError) as exc:
@@ -214,10 +217,38 @@ class TeamKbAuditStore:
             if not -1000 <= priority <= 10000:
                 raise AuditError(f"模型 {name} 优先级须在 -1000 到 10000 之间")
             enabled = bool(entry.get("enabled", True))
-            cleaned.append({"model": name, "priority": priority, "enabled": enabled})
+            item: dict[str, Any] = {"model": name, "priority": priority, "enabled": enabled}
+            if cid:
+                item["channel_id"] = cid
+            if src:
+                item["source"] = src
+            cleaned.append(item)
         if require_one_enabled and cleaned and not any(m["enabled"] for m in cleaned):
             raise AuditError("至少保留一个启用的模型")
         cleaned.sort(key=lambda m: (-int(m["priority"]), m["model"]))
+        return cleaned
+
+    @staticmethod
+    def _clean_channels(raw_channels: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_channels, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ch in raw_channels[:30]:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("channel_id") or "").strip()[:32]
+            endpoint = str(ch.get("endpoint") or "").strip()[:240]
+            if not cid or cid in seen or (endpoint and not endpoint.startswith(("http://", "https://"))):
+                continue
+            seen.add(cid)
+            cleaned.append({
+                "channel_id": cid,
+                "label": str(ch.get("label") or "")[:120],
+                "endpoint": endpoint,
+                "key_hint": str(ch.get("key_hint") or "***")[:32],
+                "provider": str(ch.get("provider") or "openai_compatible")[:40],
+            })
         return cleaned
 
     @classmethod
@@ -251,12 +282,14 @@ class TeamKbAuditStore:
         *,
         applied_version: int = 0,
         pools: Any = None,
+        channels: Any = None,
         embedding_model: str = "",
         now: Optional[int] = None,
     ) -> dict[str, Any]:
         ts = int(time.time()) if now is None else int(now)
         cleaned_pools = self._clean_model_pools(pools, fallback_items=items, require_one_enabled=False)
         cleaned_main = cleaned_pools["main"]
+        cleaned_channels = self._clean_channels(channels)
         clean_embed = str(embedding_model or "").strip()[:120]
         with closing(self._connect()) as conn, conn:
             ctrl = {
@@ -269,6 +302,7 @@ class TeamKbAuditStore:
             for key, value in (
                 ("reported_models", json.dumps(cleaned_main, ensure_ascii=False)),
                 ("reported_model_pools", json.dumps(cleaned_pools, ensure_ascii=False)),
+                ("reported_model_channels", json.dumps(cleaned_channels, ensure_ascii=False)),
                 ("reported_embedding_model", clean_embed),
                 ("reported_models_at", str(ts)),
             ):
@@ -315,7 +349,7 @@ class TeamKbAuditStore:
                 row["key"]: row["value"]
                 for row in conn.execute(
                     "SELECT key, value FROM team_kb_audit_control WHERE key IN "
-                    "('reported_models', 'reported_model_pools', 'reported_embedding_model', "
+                    "('reported_models', 'reported_model_pools', 'reported_model_channels', 'reported_embedding_model', "
                     "'reported_models_at', 'model_overrides', 'model_overrides_version', 'model_applied_version')"
                 )
             }
@@ -323,6 +357,10 @@ class TeamKbAuditStore:
             reported_pools_raw = json.loads(ctrl.get("reported_model_pools") or "null")
         except (ValueError, TypeError):
             reported_pools_raw = None
+        try:
+            reported_channels_raw = json.loads(ctrl.get("reported_model_channels") or "[]")
+        except (ValueError, TypeError):
+            reported_channels_raw = []
         try:
             reported_main_raw = json.loads(ctrl.get("reported_models") or "[]")
         except (ValueError, TypeError):
@@ -335,6 +373,7 @@ class TeamKbAuditStore:
         applied_version = int(ctrl.get("model_applied_version") or 0)
         reported_at = int(ctrl.get("reported_models_at") or 0)
         embedding_model = str(ctrl.get("reported_embedding_model") or "")
+        channels = reported_channels_raw if isinstance(reported_channels_raw, list) else []
         if isinstance(reported_pools_raw, dict):
             pools = {
                 name: [dict(m) for m in (reported_pools_raw.get(name) or []) if isinstance(m, dict)]
@@ -351,11 +390,15 @@ class TeamKbAuditStore:
                 pools["main"] = self._merge_override_list(pools["main"], overrides)
             elif isinstance(overrides, dict):
                 for name in ("main", "subagents", "nightly_audit"):
-                    if name in overrides:
-                        pools[name] = self._merge_override_list(pools[name], overrides[name])
+                    if name in overrides and isinstance(overrides[name], list):
+                        pools[name] = sorted(
+                            [dict(m) for m in overrides[name] if isinstance(m, dict)],
+                            key=lambda m: (-int(m.get("priority", 0)), str(m.get("model") or "")),
+                        )
         return {
             "pools": pools,
             "models": pools["main"],
+            "channels": channels,
             "embedding_model": embedding_model,
             "desired_version": desired_version,
             "applied_version": applied_version,

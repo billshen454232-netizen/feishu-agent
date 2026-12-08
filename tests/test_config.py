@@ -603,3 +603,32 @@ def test_describe_and_update_gateway_ai_preserves_secrets(tmp_path):
         })
     # Failed update leaves config.json untouched.
     assert load_config(path).ai_for("planning").models[0].model == "terra"
+
+    # Supports adding models via existing channel_id or new endpoint + removing omitted entries.
+    cid_luna = next(ch["channel_id"] for ch in initial["channels"] if ch["key_hint"].endswith("luna"))
+    added = update_gateway_ai(path, {
+        "pools": {
+            "fast": {
+                "strategy": "fallback",
+                "models": [
+                    {"model": "gpt-6.2-sol", "enabled": True, "priority": 200, "channel_id": cid_luna},
+                    {
+                        "model": "claude-sonnet-5-5",
+                        "enabled": True,
+                        "priority": 150,
+                        "base_url": "https://relay.example.com/v1",
+                        "api_key": "relay-secret-9999",
+                        "provider": "claude_messages",
+                    },
+                ],
+            },
+        },
+    })
+    assert [m["model"] for m in added["pools"]["fast"]["models"]] == ["gpt-6.2-sol", "claude-sonnet-5-5"]
+    assert "relay-secret-9999" not in json.dumps(added)
+    assert any(ch["endpoint"] == "https://relay.example.com/v1" for ch in added["channels"])
+    reloaded2 = load_config(path)
+    assert [m.model for m in reloaded2.ai_for("chat").models] == ["gpt-6.2-sol", "claude-sonnet-5-5"]
+    assert reloaded2.ai_for("chat").models[0].api_key == "secret-luna"
+    assert reloaded2.ai_for("chat").models[1].provider == "claude_messages"
+    assert reloaded2.ai_for("chat").models[1].api_key == "relay-secret-9999"

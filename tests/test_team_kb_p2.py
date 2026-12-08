@@ -482,3 +482,167 @@ def test_wiki_multi_pool_models_and_gateway_hot_reload(monkeypatch, tmp_path):
         assert gw_resp.status_code == 200
         assert gw_resp.json()["routing"]["planning"] == "strong"
         assert asyncio.run(planning_wrapper.generate([], "hi")) == "gpt-5.6-terra"
+
+
+def test_model_discovery_probing_and_cross_channel_pool_edits(monkeypatch, tmp_path):
+    import asyncio
+    import sqlite3
+    import httpx
+    from src.model_discovery import discover_models, probe_models_batch
+
+    requests_seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append((request.method, str(request.url), request.headers.get("user-agent")))
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "gpt-6.2-sol"}, {"id": "claude-sonnet-5-5"}]})
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            if body["model"] == "claude-sonnet-5-5":
+                return httpx.Response(400, json={"error": {"message": "use /v1/messages"}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"content": [{"text": "ok"}]})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    disc = asyncio.run(discover_models("https://cli.ttlink.asia/v1/models", "sk-demo-1234", transport=transport))
+    assert disc["endpoint"] == "https://cli.ttlink.asia/v1"
+    assert [m["id"] for m in disc["models"]] == ["claude-sonnet-5-5", "gpt-6.2-sol"]
+    assert all(ua == "curl/8.0" for _, _, ua in requests_seen)
+
+    probed = asyncio.run(probe_models_batch(
+        "https://cli.ttlink.asia/v1", "sk-demo-1234", ["gpt-6.2-sol", "claude-sonnet-5-5"], transport=transport,
+    ))
+    by_probe = {r["model"]: r for r in probed}
+    assert by_probe["gpt-6.2-sol"]["ok"] and by_probe["gpt-6.2-sol"]["provider"] == "openai_compatible"
+    assert by_probe["claude-sonnet-5-5"]["ok"] and by_probe["claude-sonnet-5-5"]["provider"] == "claude_messages"
+
+    # End-to-end Wiki discovery + new_channels transient relay (never persisted into SQLite).
+    ai_path = tmp_path / "team-kb.ai.json"
+    ai_path.write_text(json.dumps({
+        "wiki_engine": "pi",
+        "models": [
+            {"model": "gpt-6.2-sol", "base_url": "http://127.0.0.1:8317/v1", "api_key": "secret-intranet-1", "priority": 110},
+        ],
+        "pi": {
+            "subagents": {
+                "max_workers": 1,
+                "models": [
+                    {"model": "MiniMax-M3.1-Flash", "base_url": "https://api.minimax.chat/v1", "api_key": "sub-key-1"},
+                ],
+            },
+            "nightly_audit": {"models": []},
+        },
+    }), encoding="utf-8")
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root)
+    kb.index.load()
+    kb.ai_config_path = ai_path
+    import cards  # noqa: E402
+    kb.ai = cards.CardAI.from_file(str(ai_path))
+
+    gw_config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    gw_config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {
+            "pools": {
+                "fast": {"models": [{"provider": "openai_compatible", "base_url": "https://cli.ttlink.asia/v1", "api_key": "gw-k1", "model": "gpt-6-luna"}]},
+            },
+            "routing": {"planning": "fast", "chat": "fast", "interpretation": "fast"},
+        },
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: _SpyFeishuClient())
+
+    from src.app import _TeamKbModelBroker
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    qa_store = QaStore(db_path)
+    qa_store.initialize()
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+    broker = _TeamKbModelBroker()
+    admin = TestClient(
+        create_admin_app(
+            rep_store,
+            qa_service=QaService(answer_client=object(), store=qa_store),
+            team_kb_audit=audit_store,
+            team_kb_model_broker=broker,
+        ),
+        base_url="http://127.0.0.1:8901",
+    )
+    adm_hdr = {"X-Admin-Request": "1"}
+
+    with TestClient(create_app(gw_config_path)) as gw:
+        sync = server.GatewaySync(kb, "http://gw.test", "secret-token")
+        monkeypatch.setattr(
+            sync,
+            "_call",
+            lambda method, path, payload=None: (
+                gw.post(path, headers=gw_headers, json=payload).json()
+                if method == "POST"
+                else gw.get(path, headers=gw_headers).json()
+            ),
+        )
+        # Share the same broker instance cleanly via /api/team-kb/models + sync_once.
+        sync.sync_once()
+        summary = admin.get("/api/summary").json()
+        assert len(summary["team_kb_models"]["channels"]) == 2
+        assert "secret-intranet-1" not in json.dumps(summary)
+        cid_intranet = next(
+            ch["channel_id"] for ch in summary["team_kb_models"]["channels"] if "8317" in ch["endpoint"]
+        )
+
+        # JKS handles intranet discover task cleanly without exposing key.
+        poller = server.ModelTaskPoller(kb, "http://gw.test", "secret-token", sync=sync)
+        posted = []
+        monkeypatch.setattr(server, "gateway_request", lambda _u, _t, _m, p, payload=None, **_kw: posted.append((p, payload)) or {})
+        monkeypatch.setattr(
+            kb, "discover_models",
+            lambda **kw: {"endpoint": "http://127.0.0.1:8317/v1", "models": [{"id": "qwen4-max", "suggested_provider": "openai_compatible"}]},
+        )
+        poller.handle_task({"task_id": "t1", "kind": "discover", "payload": {"channel_id": cid_intranet}})
+        assert posted[0][1]["data"]["models"][0]["id"] == "qwen4-max"
+
+        # Save: add existing-channel qwen4-max to main + new external-channel model to subagents & nightly_audit, remove MiniMax from subagents.
+        resp = admin.put("/api/team-kb/models", headers=adm_hdr, json={
+            "pools": {
+                "main": [
+                    {"model": "qwen4-max", "priority": 120, "enabled": True, "channel_id": cid_intranet},
+                ],
+                "subagents": [
+                    {"model": "kimi-k3", "priority": 110, "enabled": True, "channel_id": "new_1"},
+                ],
+                "nightly_audit": [
+                    {"model": "qwen4-max", "priority": 100, "enabled": True, "channel_id": cid_intranet},
+                ],
+            },
+            "new_channels": {
+                "new_1": {"base_url": "http://llmapi.bilibili.co/v1", "api_key": "transient-new-key"},
+            },
+        })
+        assert resp.status_code == 200
+        # Secret must NEVER appear in SQLite.
+        with sqlite3.connect(db_path) as conn:
+            dump = "\n".join(row[0] for row in conn.execute("SELECT value FROM team_kb_audit_control").fetchall())
+        assert "transient-new-key" not in dump
+
+        # Sync via app's internal route using broker's remembered channel.
+        ver = resp.json()["desired_version"]
+        extra = broker.channels_for(ver, applied_version=0)
+        assert extra["new_1"]["api_key"] == "transient-new-key"
+        kb.apply_model_overrides(admin.get("/api/team-kb/models").json()["pools"], new_channels=extra)
+        # Verify JKS ai.json updated, ResearchPool updated, and transient channel purged after ACK.
+        assert [m["model"] for m in kb.ai.models] == ["qwen4-max"]
+        assert [m["model"] for m in kb.ai.pi_subagents._models] == ["kimi-k3"]
+        assert [m["model"] for m in kb.ai.pi_nightly_audit["models"]] == ["qwen4-max"]
+        reloaded = json.loads(ai_path.read_text(encoding="utf-8"))
+        assert reloaded["models"][0]["api_key"] == "secret-intranet-1"
+        assert reloaded["pi"]["subagents"]["models"][0]["api_key"] == "transient-new-key"
+        assert broker.channels_for(ver, applied_version=ver) == {}
