@@ -39,6 +39,7 @@ import pi_context  # noqa: E402
 import pi_qa  # noqa: E402
 import qa  # noqa: E402
 import qa_vector_store  # noqa: E402
+import snapshots  # noqa: E402
 import split_upload  # noqa: E402
 import table_qa  # noqa: E402
 
@@ -280,9 +281,17 @@ class SearchIndex:
 
 
 class KnowledgeBase:
-    def __init__(self, root: Path, public_url: str = "") -> None:
+    def __init__(
+        self,
+        root: Path,
+        public_url: str = "",
+        *,
+        require_review: bool = True,
+        backup_root: Optional[Path] = None,
+    ) -> None:
         self.root = root
         self.public_url = public_url.rstrip("/")
+        self.require_review = require_review
         self.index = SearchIndex(root)
         self.lock = threading.Lock()
         self.cards: Optional["CardWorker"] = None  # set when an AI is configured
@@ -295,6 +304,17 @@ class KnowledgeBase:
         self._wiki_index = None
         self._wiki_embedding = None
         self.qa_vectors: Optional[qa_vector_store.QaVectorStore] = None
+        self.snapshots = snapshots.SnapshotManager(
+            self.root,
+            backup_root=backup_root,
+            lock=self.lock,
+            reload_fn=self._reload_index,
+            post_restore_fn=self._after_restore,
+        )
+
+    def _after_restore(self) -> None:
+        if self.qa_vectors is not None:
+            self.qa_vectors.clear_failure_cache()
 
     def wiki_tools(self, embedding=None):
         from wiki_tools import WikiTools
@@ -799,6 +819,22 @@ class KnowledgeBase:
                     raise ValueError("总文档入库需要启用功能卡片生成。")
                 if normalize.masked_hits(text):
                     raise ValueError("总文档命中敏感信息检查。原件已留存，请处理敏感内容后重新上传。")
+                if self.require_review:
+                    dup_pending = self._find_pending_raw_duplicate(raw)
+                    if dup_pending:
+                        result["reasons"].append(f"相同总文档正在待审核队列中（编号 {dup_pending}），请勿重复提交")
+                        return result
+                    review_id = self._hold_import(raw, name, sections, uploader, group, owner)
+                    total_cases = sum(section.rows for section in sections)
+                    result.update(
+                        status="held",
+                        path=f"{group}/{name}",
+                        cases=total_cases,
+                        title=subpath.stem,
+                        review_id=review_id,
+                        warnings=[f"总文档已拆解预览（{len(sections)} 份文档 / {total_cases} 条用例），已进入待审核区，管理员在后台通过后开始入库"],
+                    )
+                    return result
                 identifier = self.stage_import(raw, sections, uploader, group, stamp)
                 return {**result, "status": "queued", "import_id": identifier,
                         "cases": sum(section.rows for section in sections)}
@@ -815,12 +851,24 @@ class KnowledgeBase:
         if existed and _same_content(target.read_text(encoding="utf-8"), stored):
             result.update(status="unchanged", path=rel.as_posix(), cases=summary["cases"], title=summary["title"])
             return result
+        dup_path = self._find_case_duplicate(rel, stored)
+        if dup_path:
+            result["reasons"].append(f"与现有文档内容完全相同（已存在于 {dup_path}），请勿重复上传；如需调整组别请先清理旧文件")
+            return result
+        dup_pending = self._find_pending_duplicate(stored)
+        if dup_pending:
+            result["reasons"].append(f"相同内容的文档已在待审核队列中（{dup_pending[1]}，编号 {dup_pending[0]}），请勿重复上传")
+            return result
         hits = normalize.masked_hits(text)
-        if hits:  # not a blanket rejection: the admin decides on the ops page (design §4.1)
+        if hits or self.require_review:
             review_id = self._hold(raw, name, rel, stored, summary, hits, uploader, group, owner)
-            where = "；".join("{} 第 {} 行".format(h["kind"], h["line"]) for h in hits[:5]) + ("…" if len(hits) > 5 else "")
+            if hits:
+                where = "；".join("{} 第 {} 行".format(h["kind"], h["line"]) for h in hits[:5]) + ("…" if len(hits) > 5 else "")
+                warning = "命中 IP / 密码等规则（{}），已提交管理员审核，通过后自动入库".format(where)
+            else:
+                warning = "已进入待审核区，管理员在后台通过后自动入库"
             result.update(status="held", path=rel.as_posix(), cases=summary["cases"], title=summary["title"], review_id=review_id,
-                          warnings=["命中 IP / 密码等规则（{}），已提交管理员审核，通过后自动入库".format(where)])
+                          warnings=[warning])
             return result
         result.update(path=rel.as_posix(), cases=summary["cases"], unrated=summary["unrated"], title=summary["title"],
                       **self._write_case(rel, stored, summary))
@@ -873,22 +921,123 @@ class KnowledgeBase:
             warnings.append("暂无摘要卡片")
         return {"status": "updated" if existed else "added", "warnings": warnings}
 
-    # ---- admin review of held files (design §4.1) -------------------------------------------------
+    # ---- admin review of held files (design §4.1 + full upload gate) ----------------------------
+    @staticmethod
+    def _canonical_body_digest(text: str) -> str:
+        _, body = build_site.parse_frontmatter(text)
+        return hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
+
+    def _find_case_duplicate(self, rel: Path, stored: str) -> Optional[str]:
+        cases_dir = self.root / "cases"
+        if not cases_dir.is_dir():
+            return None
+        needle = self._canonical_body_digest(stored)
+        rel_posix = rel.as_posix()
+        for path in sorted(cases_dir.rglob("*.md")):
+            if not path.is_file():
+                continue
+            existing_rel = path.relative_to(cases_dir).as_posix()
+            if existing_rel == rel_posix:
+                continue
+            try:
+                if self._canonical_body_digest(path.read_text(encoding="utf-8")) == needle:
+                    return existing_rel
+            except OSError:
+                continue
+        return None
+
+    def _find_pending_duplicate(self, stored: str) -> Optional[Tuple[str, str]]:
+        pending_dir = self.root / "pending"
+        if not pending_dir.is_dir():
+            return None
+        needle = self._canonical_body_digest(stored)
+        for meta_path in sorted(pending_dir.glob("*/meta.json")):
+            box = meta_path.parent
+            stored_path = box / "stored.md"
+            if not stored_path.is_file():
+                continue
+            try:
+                if self._canonical_body_digest(stored_path.read_text(encoding="utf-8")) == needle:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    return str(meta.get("id") or box.name), str(meta.get("path") or meta.get("name") or "")
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def _find_pending_raw_duplicate(self, raw: bytes) -> Optional[str]:
+        pending_dir = self.root / "pending"
+        if not pending_dir.is_dir():
+            return None
+        needle = hashlib.sha256(raw).hexdigest()
+        for meta_path in sorted(pending_dir.glob("*/meta.json")):
+            box = meta_path.parent
+            raw_path = box / "raw.md"
+            if not raw_path.is_file():
+                continue
+            try:
+                if hashlib.sha256(raw_path.read_bytes()).hexdigest() == needle:
+                    return box.name
+            except OSError:
+                continue
+        return None
+
+    def _next_review_id(self, raw: bytes) -> str:
+        base = "{}-{}".format(time.strftime("%Y%m%d-%H%M%S"), hashlib.sha1(raw).hexdigest()[:8])
+        pending = self.root / "pending"
+        candidate = base
+        suffix = 1
+        while any((pending / folder / candidate).exists() for folder in ("", "_done", "_rejected")):
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        return candidate
+
     def _hold(self, raw: bytes, name: str, rel: Path, stored: str, summary: Dict, hits: List[Dict],
               uploader: str, group: str, owner: str) -> str:
-        review_id = "{}-{}".format(time.strftime("%Y%m%d-%H%M%S"), hashlib.sha1(raw).hexdigest()[:8])
+        review_id = self._next_review_id(raw)
         box = self.root / "pending" / review_id
         box.mkdir(parents=True, exist_ok=True)
         (box / "raw.md").write_bytes(raw)
         build_site.write(box / "stored.md", stored)
+        preview = ""
+        if not hits:
+            _, body = build_site.parse_frontmatter(stored)
+            body_clean = body.strip()
+            preview = body_clean[:900] + ("\n…" if len(body_clean) > 900 else "")
+        kind = "sensitive" if hits else "routine"
         meta = {
             "id": review_id, "uploader": uploader, "group": group, "owner": owner, "name": name, "path": rel.as_posix(),
             "title": summary["title"], "cases": summary["cases"], "hits": hits, "uploaded_at": int(time.time()),
             "view_url": "{}/api/pending/{}".format(self.public_url, review_id) if self.public_url else "",
+            "kind": kind, "preview": preview,
             "summary": summary, "reported": False,
         }
         build_site.write(box / "meta.json", json.dumps(meta, ensure_ascii=False, indent=1))
-        logger.warning("upload held for review id=%s uploader=%s path=%s hits=%s", review_id, uploader, rel, len(hits))
+        logger.warning("upload held for review id=%s kind=%s uploader=%s path=%s hits=%s", review_id, kind, uploader, rel, len(hits))
+        return review_id
+
+    def _hold_import(self, raw: bytes, name: str, sections: List[split_upload.Section],
+                     uploader: str, group: str, owner: str) -> str:
+        review_id = self._next_review_id(raw)
+        box = self.root / "pending" / review_id
+        box.mkdir(parents=True, exist_ok=True)
+        (box / "raw.md").write_bytes(raw)
+        total_cases = sum(section.rows for section in sections)
+        section_lines = [
+            f"- {group}/{s.owner}/{s.filename}（{s.rows} 条）" for s in sections[:20]
+        ]
+        if len(sections) > 20:
+            section_lines.append(f"… 另有 {len(sections) - 20} 份子文档")
+        preview = f"总文档将拆分为 {len(sections)} 份子文档（共 {total_cases} 条用例）：\n" + "\n".join(section_lines)
+        meta = {
+            "id": review_id, "uploader": uploader, "group": group, "owner": owner, "name": name,
+            "path": f"{group}/{name}", "title": Path(name).stem, "cases": total_cases, "hits": [],
+            "uploaded_at": int(time.time()),
+            "view_url": "{}/api/pending/{}".format(self.public_url, review_id) if self.public_url else "",
+            "kind": "import", "preview": preview[:1200],
+            "summary": {"title": Path(name).stem, "cases": total_cases}, "reported": False,
+        }
+        build_site.write(box / "meta.json", json.dumps(meta, ensure_ascii=False, indent=1))
+        logger.warning("import held for review id=%s uploader=%s name=%s sections=%s cases=%s", review_id, uploader, name, len(sections), total_cases)
         return review_id
 
     def unreported(self) -> List[Dict]:
@@ -921,12 +1070,24 @@ class KnowledgeBase:
                 return False, "内网找不到这个待审核文件"
             meta = json.loads((box / "meta.json").read_text(encoding="utf-8"))
             if decision.get("action") == "approve":
-                rel = Path(meta["path"])
-                outcome = self._write_case(rel, (box / "stored.md").read_text(encoding="utf-8"), meta.get("summary") or {})
-                build_site.build(self.root)
-                self._git_commit(meta["uploader"], [meta["path"]], approved_by=str(decision.get("operator") or "管理员"))
-                self._reload_index()
-                destination, message = "_done", "已入库（{}）：{}".format("更新" if outcome["status"] == "updated" else "新增", meta["path"])
+                if meta.get("kind") == "import":
+                    raw = (box / "raw.md").read_bytes()
+                    text = raw.decode("utf-8-sig")
+                    sections = split_upload.split(text)
+                    if sections is None:
+                        return False, "总文档格式解析失败"
+                    if self.cards is None:
+                        return False, "总文档入库需要启用功能卡片生成"
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    identifier = self.stage_import(raw, sections, meta["uploader"], meta["group"], stamp)
+                    destination, message = "_done", f"已通过并开始导入（{len(sections)} 份文档 / {meta.get('cases', 0)} 条，批次 {identifier[:8]}）"
+                else:
+                    rel = Path(meta["path"])
+                    outcome = self._write_case(rel, (box / "stored.md").read_text(encoding="utf-8"), meta.get("summary") or {})
+                    build_site.build(self.root)
+                    self._git_commit(meta["uploader"], [meta["path"]], approved_by=str(decision.get("operator") or "管理员"))
+                    self._reload_index()
+                    destination, message = "_done", "已入库（{}）：{}".format("更新" if outcome["status"] == "updated" else "新增", meta["path"])
             else:
                 destination, message = "_rejected", "已拒绝，未入库"
             (pending / destination).mkdir(exist_ok=True)
@@ -1130,7 +1291,6 @@ class GatewaySync(threading.Thread):
 
     def run(self) -> None:
         while True:
-            self._wake.clear()
             try:
                 self.sync_once()
                 if self._last_error:
@@ -1142,6 +1302,7 @@ class GatewaySync(threading.Thread):
                     logger.error("gateway sync failed: %s", message)
                 self._last_error = message
             self._wake.wait(self.interval)
+            self._wake.clear()
 
     def sync_once(self) -> None:
         features = [{"path": f["path"], "title": f["title"], "updated_at": f.get("_updated_at", 0)}
@@ -1157,7 +1318,7 @@ class GatewaySync(threading.Thread):
                 self._features_warned = True
         unreported = self.kb.unreported()
         if unreported:
-            fields = ("id", "uploader", "group", "owner", "name", "path", "title", "cases", "hits", "uploaded_at", "view_url")
+            fields = ("id", "uploader", "group", "owner", "name", "path", "title", "cases", "hits", "uploaded_at", "view_url", "kind", "preview")
             self._call("POST", "/internal/team-kb/reviews", {"items": [{k: m.get(k) for k in fields} for m in unreported[:100]]})
             self.kb.mark_reported([m["id"] for m in unreported[:100]])
         for decision in self._call("GET", "/internal/team-kb/decisions").get("items", []):
@@ -1262,6 +1423,22 @@ class ModelTaskPoller(threading.Thread):
                 if self.sync is not None:
                     self.sync.wake()
                 result = {"ok": True, "data": {"woken": True}}
+            elif kind == "kb_backups_list":
+                data = self.kb.snapshots.list_history(commit_limit=int(payload.get("commit_limit") or 30))
+                result = {"ok": True, "data": data}
+            elif kind == "kb_backup_create":
+                data = self.kb.snapshots.create_snapshot(kind="manual", note=str(payload.get("note") or "管理员手动快照"))
+                result = {"ok": True, "data": data}
+            elif kind == "kb_restore_preview":
+                data = self.kb.snapshots.preview_restore(str(payload.get("mode") or ""), str(payload.get("target") or ""))
+                result = {"ok": True, "data": data}
+            elif kind == "kb_restore_apply":
+                data = self.kb.snapshots.apply_restore(
+                    str(payload.get("mode") or ""),
+                    str(payload.get("target") or ""),
+                    operator=str(payload.get("operator") or "管理员"),
+                )
+                result = {"ok": True, "data": data}
             else:
                 result = {"ok": False, "error": f"unknown task kind: {kind}"}
         except ValueError as exc:
@@ -1673,12 +1850,17 @@ def main() -> None:
     parser.add_argument("--root", required=True)
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--public-url", default="", help="intranet base URL of the site, for the admin's full-text links")
+    parser.add_argument("--backup-dir", default="", help="directory for daily snapshots (defaults to <root>-backups)")
     parser.add_argument("--agent-config", default="", help="feishu-agent Worker config.json (gateway_base_url, worker_token)")
     parser.add_argument("--ai-config", default="", help="ai.json with the card models (see cards.py); absent = no cards")
     parser.add_argument("--audit-now", action="store_true", help="run one nightly gap audit against Gateway immediately and exit")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    kb = KnowledgeBase(Path(args.root), public_url=args.public_url)
+    kb = KnowledgeBase(
+        Path(args.root),
+        public_url=args.public_url,
+        backup_root=Path(args.backup_dir) if args.backup_dir else None,
+    )
     kb.index.load()
     Handler.kb = kb
     gateway = _gateway_settings(args.agent_config)
@@ -1747,11 +1929,17 @@ def main() -> None:
         logger.warning("card generation enabled: %s", ", ".join(m["model"] for m in ai.models))
     else:
         logger.warning("card generation disabled: no usable --ai-config")
+    snapshot_scheduler = None
+    if not args.audit_now:
+        snapshot_scheduler = snapshots.SnapshotScheduler(kb.snapshots)
+        snapshot_scheduler.start()
     try:
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             logger.warning("team-kb service listening on 127.0.0.1:%s", args.port)
             server.serve_forever()
     finally:
+        if snapshot_scheduler is not None:
+            snapshot_scheduler.stop()
         if agent_pool is not None:
             agent_pool.close()
         if ai is not None and ai.pi_subagents is not None:

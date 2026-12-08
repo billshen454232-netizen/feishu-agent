@@ -43,7 +43,7 @@ def test_report_is_idempotent_and_decisions_flow_back_once(tmp_path):
     assert store.list_reviews("approved")[0][0]["apply_message"] == "已入库"
 
 
-@pytest.mark.parametrize("bad", [{**ITEM, "id": "../x"}, {**ITEM, "hits": []}, {**ITEM, "view_url": "javascript:alert(1)"}, "x"])
+@pytest.mark.parametrize("bad", [{**ITEM, "id": "../x"}, {**ITEM, "hits": "bad"}, {**ITEM, "view_url": "javascript:alert(1)"}, "x"])
 def test_parse_rejects_bad_items(bad):
     with pytest.raises(ReviewError):
         parse_review_item(bad)

@@ -71,7 +71,7 @@ def test_card_ai_generate_prose_uses_prose_prompt_and_worker_processes_prose_upl
     (tmp_path / "groups.json").write_text(json.dumps(["SDK组", "其他"], ensure_ascii=False), encoding="utf-8")
     (tmp_path / "cases").mkdir()
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    kb = server.KnowledgeBase(tmp_path)
+    kb = server.KnowledgeBase(tmp_path, require_review=False)
     kb.cards = server.CardWorker(kb, ai)
     queued = []
     kb.cards.enqueue = queued.append

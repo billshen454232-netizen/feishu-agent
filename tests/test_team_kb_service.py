@@ -210,11 +210,11 @@ def test_spilled_multiline_cells_are_warned():
     assert any("单元格内换行" in w for w in summary["warnings"])
 
 
-def _kb(tmp_path):
+def _kb(tmp_path, *, require_review: bool = False):
     for name in ("cases", "cards", "site"):
         (tmp_path / name).mkdir()
     (tmp_path / "site/index.html").write_text("keep", encoding="utf-8")
-    kb = server.KnowledgeBase(tmp_path)
+    kb = server.KnowledgeBase(tmp_path, require_review=require_review)
     kb.index.load()
     return kb
 
@@ -1141,4 +1141,129 @@ def test_search_indexes_non_case_markdown_headings_prose_and_tables_without_dupl
 
     _, qa_candidates = kb.index.qa.initial_candidates("陆抗的自带战法是什么")
     assert "战斗组/全量知识库.md" in qa_candidates
+
+
+def test_default_kb_holds_all_uploads_until_admin_approves_and_prevents_cross_group_duplicates(tmp_path):
+    for name in ("cases", "cards", "site"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "groups.json").write_text(json.dumps(["系统组", "赛季组", "战斗组"], ensure_ascii=False), encoding="utf-8")
+    kb = server.KnowledgeBase(tmp_path)  # default require_review=True
+    kb.index.load()
+
+    res = kb.upload({"uploader": "滕景霖", "group": "战斗组", "owner": "滕景霖",
+                     "files": [{"name": "全量.md", "content": _b64(TABLE)}]})
+    assert res["ok"] and res["files"][0]["status"] == "held"
+    review_id = res["files"][0]["review_id"]
+    assert list((tmp_path / "cases").rglob("*.md")) == []
+    assert kb.index.search("提示需要同盟")["rows"] == []
+
+    meta = kb.unreported()[0]
+    assert meta["id"] == review_id and meta["kind"] == "routine" and meta["hits"] == []
+    assert "点击建造浮桥" in meta["preview"]
+
+    dup_pending = kb.upload({"uploader": "滕景霖", "group": "系统组", "owner": "滕景霖",
+                             "files": [{"name": "全量.md", "content": _b64(TABLE)}]})
+    assert dup_pending["files"][0]["status"] == "rejected"
+    assert "待审核队列" in dup_pending["files"][0]["reasons"][0]
+
+    ok, msg = kb.apply_decision({"id": review_id, "action": "approve", "operator": "admin"})
+    assert ok and "已入库" in msg
+    assert (tmp_path / "cases/战斗组/全量.md").is_file()
+    assert kb.index.search("提示需要同盟")["row_total"] == 1
+
+    dup_cross = kb.upload({"uploader": "滕景霖", "group": "系统组", "owner": "滕景霖",
+                           "files": [{"name": "全量副本.md", "content": _b64(TABLE)}]})
+    assert dup_cross["files"][0]["status"] == "rejected"
+    assert "战斗组/全量.md" in dup_cross["files"][0]["reasons"][0]
+
+
+def test_default_kb_holds_total_import_until_approved(tmp_path):
+    for name in ("cases", "cards", "site"):
+        (tmp_path / name).mkdir()
+    kb = server.KnowledgeBase(tmp_path)
+    kb.index.load()
+    kb.cards = server.CardWorker(kb, FakeAI())
+    queued = []
+    kb.cards.enqueue = queued.append
+
+    document = (
+        "# 战斗组总文档\n\n## 赛季导航\n说明\n## 来源编号\nB01 示例\n## S6/W3 赛季示例\n"
+        "### S6/W3 赛季示例｜存盘｜测试员｜历史用例\n来源：示例。本组 1 条。\n"
+        "- **S6｜测试员｜存盘｜B01 第2行**　模块：存盘；测试项：保存战报；预期结果：保存成功\n"
+    )
+    held = kb.upload({"uploader": "tester", "group": "赛季组", "files": [{"name": "总文档.md", "content": _b64(document)}]})["files"][0]
+    assert held["status"] == "held" and held["cases"] == 1
+    assert queued == [] and list((tmp_path / "cases").rglob("*.md")) == []
+
+    meta = kb.unreported()[0]
+    assert meta["kind"] == "import" and "S6-存盘-测试员.md" in meta["preview"]
+
+    ok, _ = kb.apply_decision({"id": held["review_id"], "action": "approve", "operator": "admin"})
+    assert ok and len(queued) == 1 and queued[0].startswith("@import:")
+    kb.cards.process_import(queued[0].split(":", 1)[1])
+    assert (tmp_path / "cases/赛季组/测试员/S6-存盘-测试员.md").is_file()
+
+
+def test_snapshots_daily_retention_preview_restore_and_commit_revert(tmp_path):
+    import subprocess
+
+    kb_dir = tmp_path / "kb"
+    backup_dir = tmp_path / "kb-backups"
+    for name in ("cases", "cards", "site"):
+        (kb_dir / name).mkdir(parents=True)
+    subprocess.run(["git", "-C", str(kb_dir), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(kb_dir), "config", "user.name", "test"], check=True)
+    subprocess.run(["git", "-C", str(kb_dir), "config", "user.email", "test@example.invalid"], check=True)
+
+    kb = server.KnowledgeBase(kb_dir, require_review=False, backup_root=backup_dir)
+    kb.index.load()
+    assert kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "唐黎艳",
+                      "files": [{"name": "浮桥.md", "content": _b64(TABLE)}]})["files"][0]["status"] == "added"
+    head_1 = kb.snapshots.list_history()["current_head"]
+    assert head_1
+
+    # Daily scheduler skips before 03:00, runs once per day >= 03:00
+    from datetime import datetime
+    ts_02 = datetime(2026, 12, 1, 2, 30).timestamp()
+    ts_04 = datetime(2026, 12, 1, 4, 0).timestamp()
+    assert kb.snapshots.maybe_run_daily(now=ts_02) is None
+    first_snap = kb.snapshots.maybe_run_daily(now=ts_04)
+    assert first_snap is not None and first_snap["kind"] == "daily" and first_snap["feature_count"] == 1
+    assert kb.snapshots.maybe_run_daily(now=ts_04 + 60) is None
+
+    # Retention keeps at most 7 daily snapshots; snap_1 stays as latest kept daily snapshot
+    snap_1 = first_snap
+    for day in range(2, 11):
+        snap_1 = kb.snapshots.maybe_run_daily(now=datetime(2026, 12, day, 4, 0).timestamp())
+        assert snap_1 is not None
+    assert sum(1 for s in kb.snapshots.list_history()["snapshots"] if s["kind"] == "daily") == 7
+
+    # Commit 2 adds a second doc; Commit 3 modifies doc 1
+    doc_b = "# 亲卫队\n| 模块 | 二级 | 分级 | 测试项 | 预期结果 |\n|---|---|---|---|---|\n| 亲卫队 | 补兵 | P0 | 补兵额度用完 | 显示今日补兵额度已全部消耗 |\n"
+    assert kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "张宇杰",
+                      "files": [{"name": "亲卫队.md", "content": _b64(doc_b)}]})["files"][0]["status"] == "added"
+    commit_2 = kb.snapshots.list_commits()[0]["sha"]
+    assert kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "唐黎艳",
+                      "files": [{"name": "浮桥.md", "content": _b64(TABLE + "| 浮桥 | 新增 | P2 | x | s | y |  |  |\n")}]})["files"][0]["status"] == "updated"
+
+    # Commit 1 is blocked from single revert because Commit 3 modified the same file
+    conflict_preview = kb.snapshots.preview_restore("commit", head_1)
+    assert conflict_preview["can_apply"] is False and "赛季组/唐黎艳/浮桥.md" in conflict_preview["conflicts"]
+
+    # Commit 2 (亲卫队) can be safely reverted without losing Commit 3's update to 浮桥
+    p2 = kb.snapshots.preview_restore("commit", commit_2)
+    assert p2["can_apply"] is True and p2["delete"] == ["赛季组/张宇杰/亲卫队.md"]
+    rev = kb.snapshots.apply_restore("commit", commit_2, operator="tester")
+    assert rev["ok"] and rev["pre_restore_id"]
+    assert not (kb_dir / "cases/赛季组/张宇杰/亲卫队.md").exists()
+    assert (kb_dir / "cases/赛季组/唐黎艳/浮桥.md").is_file()
+    assert kb.index.search("新增")["row_total"] == 1
+
+    # Full snapshot restore back to snap_1 removes Commit 3 update and creates another pre-restore snapshot
+    ps = kb.snapshots.preview_restore("snapshot", snap_1["id"])
+    assert ps["can_apply"] is True and "赛季组/唐黎艳/浮桥.md" in ps["overwrite"]
+    res = kb.snapshots.apply_restore("snapshot", snap_1["id"], operator="tester")
+    assert res["ok"] and kb.index.search("新增")["row_total"] == 0
+    assert kb.index.search("提示需要同盟")["row_total"] == 1
+
 

@@ -325,8 +325,64 @@ def create_admin_app(
                                             note=str(payload.get("note") or ""))
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if team_kb_model_broker is not None:
+            team_kb_model_broker.wake_sync()
         logger.info("team kb review decided id=%s status=%s operator=%s", review_id, result["status"], request.state.operator)
         return result
+
+    @app.get("/api/team-kb/backups")
+    async def list_team_kb_backups() -> dict[str, Any]:
+        if team_kb_model_broker is None:
+            raise HTTPException(status_code=404, detail="team kb backup service unavailable")
+        try:
+            res = await team_kb_model_broker.run_task("kb_backups_list", {"commit_limit": 30}, timeout=20.0)
+        except ConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        snapshots = res.get("snapshots") or []
+        commits = res.get("commits") or []
+        return {**res, "snapshots": snapshots, "commits": commits, "total": len(snapshots) + len(commits)}
+
+    @app.post("/api/team-kb/backups")
+    async def create_team_kb_backup(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if team_kb_model_broker is None:
+            raise HTTPException(status_code=404, detail="team kb backup service unavailable")
+        note = str((payload or {}).get("note") or "").strip() or f"由 {request.state.operator} 手动创建"
+        try:
+            res = await team_kb_model_broker.run_task("kb_backup_create", {"note": note}, timeout=45.0)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("team kb manual backup created id=%s operator=%s", res.get("id"), request.state.operator)
+        return res
+
+    @app.post("/api/team-kb/backups/preview")
+    async def preview_team_kb_restore(payload: dict[str, Any]) -> dict[str, Any]:
+        if team_kb_model_broker is None:
+            raise HTTPException(status_code=404, detail="team kb backup service unavailable")
+        try:
+            return await team_kb_model_broker.run_task(
+                "kb_restore_preview",
+                {"mode": str(payload.get("mode") or ""), "target": str(payload.get("target") or "")},
+                timeout=20.0,
+            )
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/team-kb/backups/restore")
+    async def apply_team_kb_restore(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if team_kb_model_broker is None:
+            raise HTTPException(status_code=404, detail="team kb backup service unavailable")
+        mode = str(payload.get("mode") or "")
+        target = str(payload.get("target") or "")
+        try:
+            res = await team_kb_model_broker.run_task(
+                "kb_restore_apply",
+                {"mode": mode, "target": target, "operator": request.state.operator},
+                timeout=45.0,
+            )
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("team kb restored mode=%s target=%s operator=%s pre=%s", mode, target, request.state.operator, res.get("pre_restore_id"))
+        return res
 
     @app.get("/api/team-kb/audit/latest")
     async def get_team_kb_audit_latest(status: str = "open", page: int = 1, page_size: int = 20) -> dict[str, Any]:
@@ -1244,6 +1300,7 @@ _INDEX_HTML = r"""<!doctype html>
       <a href="#tab=docfix" data-tab="docfix">文档修正 <span class="count" id="n-docfix">–</span></a>
       <a href="#tab=teamkb" data-tab="teamkb">知识库审核 <span class="count" id="n-teamkb">–</span></a>
       <a href="#tab=audit" data-tab="audit">夜间巡检 <span class="count" id="n-audit">–</span></a>
+      <a href="#tab=kbbackup" data-tab="kbbackup">备份还原</a>
     </nav>
   </div>
 </header>
@@ -1297,9 +1354,11 @@ const EMPTY = {
   "docfix:accepted": ["没有已采纳、待回写的建议。", "采纳的建议由开发机回写到仓库，见下方说明。"],
   "docfix:applied": ["还没有已回写的建议。", ""],
   "docfix:ignored": ["没有已忽略的建议。", ""],
-  "teamkb:pending": ["没有待审核的上传。", "组内知识库上传的文件命中 IP、密码等规则时会在这里等你审核；全文只在内网可看。"],
+  "teamkb:pending": ["没有待审核的上传。", "组内知识库所有新上传和更新都会先进入待审核区，通过后才真正放行入库。"],
   "teamkb:approved": ["还没有通过的上传。", ""],
   "teamkb:rejected": ["还没有拒绝的上传。", ""],
+  "kbbackup:snapshots": ["还没有快照记录。", "每天凌晨 03:00 会自动创建完整快照，也可点击上方按钮立即备份。"],
+  "kbbackup:commits": ["暂无原文库上传提交记录。", ""],
   "audit:open": ["没有待处理的夜间巡检缺口。", "每天 20:00 会自动扫描当日超时失败和 👎 问答；也可点上方「立即巡检」触发。"],
   "audit:resolved": ["还没有已处理的巡检项。", ""],
   "audit:dismissed": ["没有已忽略的巡检项。", ""],
@@ -1307,11 +1366,12 @@ const EMPTY = {
 const QA_FILTERS = [["pending", "待评审"], ["unsatisfied", "不满意"], ["imported", "待确认"], ["correcting", "纠正中"], ["archive", "归档库"], ["retired", "已下线"], ["dismissed", "不归档"], ["reused", "直接复用"]];
 const FIX_FILTERS = [["pending", "待处理"], ["accepted", "已采纳"], ["applied", "已回写"], ["ignored", "已忽略"]];
 const KB_FILTERS = [["pending", "待审核"], ["approved", "已通过"], ["rejected", "已拒绝"]];
+const KB_BACKUP_FILTERS = [["snapshots", "每日与应急快照"], ["commits", "单次上传撤回"]];
 const AUDIT_FILTERS = [["open", "待处理"], ["resolved", "已处理"], ["dismissed", "已忽略"]];
 const CATEGORIES = ["开服", "关服", "清档", "合服", "热更", "配置", "查询", "通用", "知识库"];
-const TABS = ["candidate", "verified", "executions", "qa", "docfix", "teamkb", "audit"];
-const DEFAULT_FILTER = { qa: "pending", docfix: "pending", teamkb: "pending", audit: "open" };
-const filtersFor = (tab) => tab === "qa" ? QA_FILTERS : tab === "docfix" ? FIX_FILTERS : tab === "teamkb" ? KB_FILTERS : tab === "audit" ? AUDIT_FILTERS : null;
+const TABS = ["candidate", "verified", "executions", "qa", "docfix", "teamkb", "audit", "kbbackup"];
+const DEFAULT_FILTER = { qa: "pending", docfix: "pending", teamkb: "pending", audit: "open", kbbackup: "snapshots" };
+const filtersFor = (tab) => tab === "qa" ? QA_FILTERS : tab === "docfix" ? FIX_FILTERS : tab === "teamkb" ? KB_FILTERS : tab === "audit" ? AUDIT_FILTERS : tab === "kbbackup" ? KB_BACKUP_FILTERS : null;
 
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1467,6 +1527,11 @@ async function load({ force = false } = {}) {
     } else if (state.tab === "teamkb") {
       renderTeamKb(entry.data.items);
       $("#summary").textContent = `知识库审核：${KB_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
+    } else if (state.tab === "kbbackup") {
+      renderKbBackup(entry.data);
+      const snaps = (entry.data.snapshots || []).length;
+      const commits = (entry.data.commits || []).length;
+      $("#summary").textContent = state.filter === "commits" ? `上传提交记录 ${commits} 条` : `知识库快照 ${snaps} 份`;
     } else if (state.tab === "audit") {
       renderAudit(entry.data);
       $("#summary").textContent = `夜间巡检：${AUDIT_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
@@ -1503,6 +1568,7 @@ function listUrl() {
     return `/api/qa?status=${state.filter}&${paging}`;
   }
   if (state.tab === "teamkb") return `/api/team-kb/reviews?status=${state.filter}&${paging}`;
+  if (state.tab === "kbbackup") return `/api/team-kb/backups`;
   if (state.tab === "audit") return `/api/team-kb/audit/latest?status=${state.filter}&${paging}`;
   return `/api/doc-fixes?status=${state.filter}&${paging}`;
 }
@@ -1695,26 +1761,38 @@ function renderDocFixes(items) {
 function renderTeamKb(items) {
   if (!items.length) { $("#content").innerHTML = emptyFor(`teamkb:${state.filter}`); return; }
   $("#content").innerHTML = items.map((r) => {
-    const hits = r.hits.map((h) => `<li><b>${esc(h.kind)}</b> 第 ${h.line} 行：<code>${esc(h.context)}</code></li>`).join("");
+    const hasHits = Array.isArray(r.hits) && r.hits.length > 0;
+    const hits = hasHits
+      ? `<div class="label">命中的规则（命中值已部分打码）</div><ul class="lines">${r.hits.map((h) => `<li><b>${esc(h.kind)}</b> 第 ${h.line} 行：<code>${esc(h.context)}</code></li>`).join("")}</ul>`
+      : "";
+    const kindBadge = hasHits
+      ? '<span class="tag" style="background:#fff0f0;color:#b42318">命中敏感规则</span>'
+      : r.review_kind === "import"
+        ? '<span class="tag">总文档导入</span>'
+        : '<span class="tag">常规上传待审</span>';
+    const preview = !hasHits && r.preview
+      ? `<div class="label">${r.review_kind === "import" ? "拆分与导入预览" : "内容预览"}</div><pre style="white-space:pre-wrap;max-height:180px;overflow:auto;background:var(--paper);border:1px solid var(--line);border-radius:4px;padding:8px;font-size:12px;margin:4px 0 8px">${esc(r.preview)}</pre>`
+      : "";
     const applied = r.status === "pending" ? "" : r.applied_at
       ? `<p class="hint">${r.apply_ok ? "已在内网处理" : "内网处理失败"}（${fmt(r.applied_at)}）${r.apply_message ? "：" + esc(r.apply_message) : ""}</p>`
-      : '<p class="hint">已决定，等待内网知识库同步（约 15 秒）</p>';
+      : '<p class="hint">已决定，等待内网知识库同步（数秒内自动生效）</p>';
     const decided = r.status === "pending" ? "" :
       `<div><dt>审核</dt><dd>${esc(r.decided_by)} · ${fmt(r.decided_at)}${r.note ? " · " + esc(r.note) : ""}</dd></div>`;
     const actions = r.status !== "pending" ? "" : `
       <input class="kb-note" placeholder="备注（可选）" style="width:40%">
-      <button class="btn primary" data-kb="approve">通过并入库</button><button class="btn" data-kb="reject">拒绝</button>`;
+      <button class="btn primary" data-kb="approve">通过并放行入库</button><button class="btn" data-kb="reject">拒绝</button>`;
     return `
-    <article class="tpl" data-rid="${esc(r.review_id)}">
+    <article class="tpl" data-rid="${esc(r.review_id)}" data-has-hits="${hasHits ? "1" : "0"}">
       <div class="tpl-head">
         <span class="script">${esc(r.target_path || r.file_name)}</span>
         <span class="tag">${esc(r.group_name)}${r.owner ? " · " + esc(r.owner) : ""}</span>
+        ${kindBadge}
         <dl class="facts"><div><dt>上传人</dt><dd>${esc(r.uploader)}</dd></div>
           <div><dt>上传于</dt><dd>${fmt(r.uploaded_at || r.received_at)}</dd></div>
           <div><dt>用例</dt><dd>${r.cases} 条</dd></div>${decided}</dl>
       </div>
-      <div class="label">命中的规则（命中值已部分打码）</div>
-      <ul class="lines">${hits}</ul>
+      ${hits}
+      ${preview}
       ${r.view_url ? `<p><a href="${esc(r.view_url)}" target="_blank" rel="noopener noreferrer">内网查看全文 ↗</a>
         <span class="hint">（只有连着公司内网才能打开）</span></p>` : ""}
       ${applied}
@@ -1726,14 +1804,143 @@ function renderTeamKb(items) {
 async function teamKbAction(button) {
   const card = button.closest("article");
   const action = button.dataset.kb;
-  if (action === "approve" && !confirm("确认这些命中内容可以入库？入库后组内所有人都能在知识库里看到。")) return;
+  const hasHits = card.dataset.hasHits === "1";
+  const prompt = hasHits
+    ? "确认这些敏感命中内容可以入库？入库后组内所有人都能在知识库里看到。"
+    : "确认通过审核并将该文档放行入库？";
+  if (action === "approve" && !confirm(prompt)) return;
   button.disabled = true;
   try {
     await api("POST", `/api/team-kb/reviews/${encodeURIComponent(card.dataset.rid)}/decision`,
       { action, note: card.querySelector(".kb-note").value.trim() });
-    toast(action === "approve" ? "已通过，内网知识库约 15 秒内入库" : "已拒绝");
+    toast(action === "approve" ? "已通过，正在同步内网知识库放行入库" : "已拒绝");
     invalidateAll(); return load();
   } catch (err) { toast(`操作失败：${err.message}`, true); button.disabled = false; }
+}
+
+const SNAPSHOT_KIND = { daily: "每日自动", manual: "手动备份", "pre-restore": "还原前应急" };
+const formatBytes = (n) => {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / 1024 / 1024).toFixed(1)} MB`;
+};
+
+function renderKbBackup(data) {
+  const banner = `<div class="row-actions qa-tools" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+    <span class="hint">每天 ${pad(data.daily_hour ?? 3)}:00 自动创建完整快照（各类保留最近 ${data.keep_per_kind ?? 7} 份）；执行还原前会自动打一份应急快照，备份目录：<code>${esc(data.backup_dir || "")}</code></span>
+    <button class="btn primary" data-kb-backup="create">立即创建手动快照</button>
+  </div>`;
+  if (state.filter === "commits") {
+    const commits = data.commits || [];
+    if (!commits.length) { $("#content").innerHTML = banner + emptyFor("kbbackup:commits"); return; }
+    $("#content").innerHTML = banner + commits.map((c) => {
+      const files = (c.files || []).slice(0, 8).map((f) =>
+        `<li><code>${esc(f.status)}</code> ${esc(f.path)}</li>`
+      ).join("") + ((c.files || []).length > 8 ? `<li class="hint">… 另有 ${c.files.length - 8} 个文件</li>` : "");
+      return `<article class="tpl" data-mode="commit" data-target="${esc(c.sha)}">
+        <div class="tpl-head">
+          <span class="script">${esc(c.short_sha)} · ${esc(c.subject)}</span>
+          <dl class="facts">
+            <div><dt>作者</dt><dd>${esc(c.author || "–")}</dd></div>
+            <div><dt>时间</dt><dd>${fmt(c.timestamp)}</dd></div>
+            <div><dt>涉及文件</dt><dd>${(c.files || []).length} 个</dd></div>
+          </dl>
+        </div>
+        ${files ? `<ul class="lines">${files}</ul>` : ""}
+        <div class="kb-restore-preview" hidden></div>
+        <div class="row-actions"><button class="btn" data-kb-backup="preview">预览并撤回此次上传</button></div>
+      </article>`;
+    }).join("");
+    return;
+  }
+  const snapshots = data.snapshots || [];
+  if (!snapshots.length) { $("#content").innerHTML = banner + emptyFor("kbbackup:snapshots"); return; }
+  $("#content").innerHTML = banner + snapshots.map((s) => `
+    <article class="tpl" data-mode="snapshot" data-target="${esc(s.id)}">
+      <div class="tpl-head">
+        <span class="script">${esc(s.id)}</span>
+        <span class="tag">${esc(SNAPSHOT_KIND[s.kind] || s.kind)}</span>
+        <dl class="facts">
+          <div><dt>创建时间</dt><dd>${fmt(s.created_at)}</dd></div>
+          <div><dt>文档</dt><dd>${s.feature_count ?? 0} 篇 / ${s.case_count ?? 0} 条用例</dd></div>
+          <div><dt>大小</dt><dd>${formatBytes(s.size_bytes)}</dd></div>
+          <div><dt>Git</dt><dd><code>${esc((s.git_head || "").slice(0, 7) || "–")}</code></dd></div>
+        </dl>
+      </div>
+      ${s.note ? `<p class="hint">${esc(s.note)}</p>` : ""}
+      <div class="kb-restore-preview" hidden></div>
+      <div class="row-actions"><button class="btn" data-kb-backup="preview">预览差异并还原</button></div>
+    </article>`).join("");
+}
+
+function renderRestorePreviewBox(box, preview) {
+  const listHtml = (label, items, color) => !items.length ? "" :
+    `<p style="margin:6px 0 2px;color:${color};font-weight:600">${label}（${items.length}）：</p><ul class="lines">${
+      items.slice(0, 20).map((p) => `<li><code>${esc(p)}</code></li>`).join("") +
+      (items.length > 20 ? `<li class="hint">… 另有 ${items.length - 20} 个</li>` : "")
+    }</ul>`;
+  const conflicts = preview.conflicts || [];
+  const totalChanges = (preview.restore?.length || 0) + (preview.overwrite?.length || 0) + (preview.delete?.length || 0);
+  const conflictHtml = conflicts.length
+    ? `<p style="color:#b42318;font-weight:600">存在后续修改冲突（无法安全单独撤回，请改用快照还原）：${conflicts.map(esc).join("、")}</p>` : "";
+  const noDiff = totalChanges === 0 && !conflicts.length ? '<p class="hint">当前原文库与目标状态完全一致，无需改动。</p>' : "";
+  box.innerHTML = `<div style="padding:10px;margin:8px 0;background:var(--paper);border:1px solid var(--line);border-radius:4px">
+    ${conflictHtml}
+    ${listHtml("将恢复（当前缺失）", preview.restore || [], "#166534")}
+    ${listHtml("将覆盖（回退内容）", preview.overwrite || [], "#9a3412")}
+    ${listHtml("将移除（目标之后新增）", preview.delete || [], "#b42318")}
+    ${noDiff}
+    <div class="row-actions" style="margin-top:8px">
+      ${preview.can_apply && totalChanges > 0 ? `<button class="btn danger" data-kb-backup="apply">${preview.mode === "commit" ? "确认撤回此次提交" : "确认还原到此快照"}</button>` : ""}
+      <button class="btn" data-kb-backup="cancel">收起</button>
+    </div>
+  </div>`;
+  box.hidden = false;
+}
+
+async function kbBackupAction(button) {
+  const act = button.dataset.kbBackup;
+  if (act === "create") {
+    button.disabled = true;
+    const orig = button.textContent;
+    button.textContent = "正在创建快照…";
+    try {
+      const res = await api("POST", "/api/team-kb/backups", {});
+      toast(`已创建快照 ${res.id}`);
+      invalidateAll(); return load({ force: true });
+    } catch (err) { toast(`创建失败：${err.message}`, true); button.disabled = false; button.textContent = orig; }
+    return;
+  }
+  const card = button.closest("article");
+  if (!card) return;
+  const previewBox = card.querySelector(".kb-restore-preview");
+  if (act === "cancel") { if (previewBox) { previewBox.hidden = true; previewBox.innerHTML = ""; } return; }
+  const mode = card.dataset.mode;
+  const target = card.dataset.target;
+  if (act === "preview") {
+    button.disabled = true;
+    try {
+      const res = await api("POST", "/api/team-kb/backups/preview", { mode, target });
+      renderRestorePreviewBox(previewBox, res);
+    } catch (err) { toast(`预览失败：${err.message}`, true); }
+    finally { button.disabled = false; }
+    return;
+  }
+  if (act === "apply") {
+    const msg = mode === "commit"
+      ? "确认撤回此次上传提交？系统会先自动备份当前状态，再恢复涉及文件并重建索引。"
+      : `确认将原文库还原到快照 ${target}？系统会先自动创建一个还原前应急快照。`;
+    if (!confirm(msg)) return;
+    button.disabled = true;
+    const orig = button.textContent;
+    button.textContent = "正在还原并重建索引…";
+    try {
+      const res = await api("POST", "/api/team-kb/backups/restore", { mode, target });
+      toast(`还原完成（已保存应急点 ${res.pre_restore_id}）`);
+      invalidateAll(); return load({ force: true });
+    } catch (err) { toast(`还原失败：${err.message}`, true); button.disabled = false; button.textContent = orig; }
+  }
 }
 
 const AUDIT_CAT = { gap: "缺失资料", retrieved: "已找到 · 已补卡提权", ambiguous: "问法残缺" };
@@ -1934,6 +2141,8 @@ $("#content").addEventListener("click", (e) => {
   if (button) qaAction(button);
   const kb = e.target.closest("button[data-kb]");
   if (kb) teamKbAction(kb);
+  const backupBtn = e.target.closest("button[data-kb-backup]");
+  if (backupBtn) kbBackupAction(backupBtn);
   const auditBtn = e.target.closest("button[data-audit], button[data-audit-run], button[data-audit-save-chats]");
   if (auditBtn) auditAction(auditBtn);
 });
@@ -2279,7 +2488,7 @@ function emptyBox(kind) {
 
 function renderPager() {
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  $("#pager").hidden = total <= PAGE_SIZE;
+  $("#pager").hidden = state.tab === "kbbackup" || total <= PAGE_SIZE;
   $("#page-info").textContent = `第 ${state.page} / ${pages} 页，共 ${total} 条`;
   $("#prev").disabled = state.page <= 1;
   $("#next").disabled = state.page >= pages;

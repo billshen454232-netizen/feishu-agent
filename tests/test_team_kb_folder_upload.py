@@ -18,7 +18,7 @@ def _kb(tmp_path: Path):
     (tmp_path / "groups.json").write_text(json.dumps(["系统组", "赛季组", "SDK组", "其他"], ensure_ascii=False), encoding="utf-8")
     (tmp_path / "cases").mkdir(exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    return server.KnowledgeBase(tmp_path)
+    return server.KnowledgeBase(tmp_path, require_review=False)
 
 
 def test_folder_upload_nested_subpaths_review_and_security_rejections(tmp_path):

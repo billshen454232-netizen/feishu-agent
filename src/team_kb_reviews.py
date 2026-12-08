@@ -20,8 +20,10 @@ REVIEW_APPROVED = "approved"
 REVIEW_REJECTED = "rejected"
 REVIEW_STATUSES = (REVIEW_PENDING, REVIEW_APPROVED, REVIEW_REJECTED)
 
+REVIEW_KINDS = ("routine", "sensitive", "import")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _MAX_HITS = 50
+_MAX_PREVIEW = 1200
 _TEXT_LIMITS = {"uploader": 40, "group_name": 20, "owner": 40, "file_name": 120, "target_path": 300, "view_url": 300, "title": 200}
 
 
@@ -42,13 +44,20 @@ def parse_review_item(raw: Any) -> dict[str, Any]:
         item[key] = str(raw.get(source) or "")[:limit]
     if item["view_url"] and not item["view_url"].startswith(("http://", "https://")):
         raise ReviewError("invalid view_url")
-    hits = raw.get("hits") or []
-    if not isinstance(hits, list) or not hits:
-        raise ReviewError("hits required")
+    hits = raw.get("hits")
+    if hits is None:
+        hits = []
+    if not isinstance(hits, list):
+        raise ReviewError("hits must be a list")
     item["hits"] = [
         {"kind": str(h.get("kind") or "")[:20], "line": int(h.get("line") or 0), "context": str(h.get("context") or "")[:300]}
         for h in hits[:_MAX_HITS] if isinstance(h, dict)
     ]
+    raw_kind = str(raw.get("kind") or ("sensitive" if item["hits"] else "routine"))
+    if raw_kind not in REVIEW_KINDS:
+        raw_kind = "sensitive" if item["hits"] else "routine"
+    item["review_kind"] = "sensitive" if item["hits"] else raw_kind
+    item["preview"] = "" if item["hits"] else str(raw.get("preview") or "")[:_MAX_PREVIEW]
     try:
         item["cases"] = max(0, int(raw.get("cases") or 0))
         item["uploaded_at"] = max(0, int(raw.get("uploaded_at") or 0))
@@ -80,6 +89,8 @@ class TeamKbReviewStore:
                     uploaded_at INTEGER NOT NULL DEFAULT 0,
                     received_at INTEGER NOT NULL,
                     status TEXT NOT NULL,
+                    review_kind TEXT NOT NULL DEFAULT 'sensitive',
+                    preview TEXT NOT NULL DEFAULT '',
                     note TEXT NOT NULL DEFAULT '',
                     decided_by TEXT NOT NULL DEFAULT '',
                     decided_at INTEGER NOT NULL DEFAULT 0,
@@ -90,6 +101,11 @@ class TeamKbReviewStore:
                 CREATE INDEX IF NOT EXISTS idx_team_kb_reviews_status ON team_kb_reviews (status, received_at);
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_reviews)").fetchall()}
+            if "review_kind" not in cols:
+                conn.execute("ALTER TABLE team_kb_reviews ADD COLUMN review_kind TEXT NOT NULL DEFAULT 'sensitive'")
+            if "preview" not in cols:
+                conn.execute("ALTER TABLE team_kb_reviews ADD COLUMN preview TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def report(self, items: list[dict[str, Any]], now: Optional[int] = None) -> int:
@@ -101,12 +117,14 @@ class TeamKbReviewStore:
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO team_kb_reviews (review_id, uploader, group_name, owner, file_name, target_path,
-                        title, cases, hits_json, view_url, uploaded_at, received_at, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        title, cases, hits_json, view_url, uploaded_at, received_at, status, review_kind, preview)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (item["review_id"], item["uploader"], item["group_name"], item["owner"], item["file_name"],
                      item["target_path"], item["title"], item["cases"], json.dumps(item["hits"], ensure_ascii=False),
-                     item["view_url"], item["uploaded_at"], timestamp, REVIEW_PENDING),
+                     item["view_url"], item["uploaded_at"], timestamp, REVIEW_PENDING,
+                     item.get("review_kind") or ("sensitive" if item["hits"] else "routine"),
+                     item.get("preview") or ""),
                 )
                 inserted += cursor.rowcount
             conn.commit()

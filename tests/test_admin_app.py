@@ -511,3 +511,90 @@ def test_qa_record_can_be_deleted_from_review_queue(tmp_path):
     assert client.delete("/api/qa/om_q", headers=HEADERS).json() == {"status": "deleted"}
     assert qa_store.get_record("om_q") is None
     assert client.get("/api/qa?status=pending").json()["total"] == 0
+
+
+def test_team_kb_reviews_accept_routine_uploads_without_hits_and_wake_sync(tmp_path):
+    from src.team_kb_reviews import TeamKbReviewStore, parse_review_item
+
+    store = _store(tmp_path)
+    reviews = TeamKbReviewStore(tmp_path / "db.sqlite3")
+    reviews.initialize()
+    routine = parse_review_item({
+        "id": "20261208-120000-abcdef01",
+        "uploader": "滕景霖",
+        "group": "战斗组",
+        "owner": "滕景霖",
+        "name": "全量.md",
+        "path": "战斗组/全量.md",
+        "title": "全量知识库",
+        "cases": 0,
+        "hits": [],
+        "kind": "routine",
+        "preview": "### 武将：陆抗\n自带战法：文武兼资",
+        "uploaded_at": 1000,
+    })
+    assert routine["review_kind"] == "routine" and "文武兼资" in routine["preview"]
+    sensitive = parse_review_item({
+        "id": "20261208-120001-abcdef02",
+        "uploader": "沈涛",
+        "group": "系统组",
+        "owner": "沈涛",
+        "name": "pw.md",
+        "path": "系统组/沈涛/pw.md",
+        "title": "pw",
+        "cases": 0,
+        "hits": [{"kind": "密码", "line": 2, "context": "密码：***22"}],
+        "preview": "SHOULD BE STRIPPED",
+        "uploaded_at": 1001,
+    })
+    assert sensitive["review_kind"] == "sensitive" and sensitive["preview"] == ""
+    assert reviews.report([routine, sensitive]) == 2
+
+    woken = []
+
+    class FakeBroker:
+        def wake_sync(self):
+            woken.append(True)
+
+    client = TestClient(
+        create_admin_app(store, team_kb_reviews=reviews, team_kb_model_broker=FakeBroker()),
+        base_url="http://127.0.0.1:8901",
+    )
+    listed = client.get("/api/team-kb/reviews?status=pending").json()
+    assert listed["total"] == 2
+    assert client.post("/api/team-kb/reviews/20261208-120000-abcdef01/decision", headers=HEADERS, json={"action": "approve"}).status_code == 200
+    assert woken == [True]
+
+
+def test_admin_team_kb_backups_endpoints_and_ui_tab(tmp_path):
+    store = _store(tmp_path)
+    calls = []
+
+    class FakeBroker:
+        async def run_task(self, kind, payload, *, timeout=20.0):
+            calls.append((kind, payload))
+            if kind == "kb_backups_list":
+                return {
+                    "snapshots": [{"id": "20261208-030000-daily", "kind": "daily", "created_at": 1700000000, "feature_count": 2, "case_count": 5, "size_bytes": 1024}],
+                    "commits": [{"sha": "1234567abcdef", "short_sha": "1234567", "timestamp": 1700000100, "author": "沈涛", "subject": "upload", "files": [{"status": "A", "path": "a.md"}]}],
+                    "backup_dir": "/opt/team-kb-backups",
+                    "keep_per_kind": 7,
+                    "daily_hour": 3,
+                }
+            if kind == "kb_backup_create":
+                return {"id": "20261208-163000-manual", "kind": "manual"}
+            if kind == "kb_restore_preview":
+                return {"mode": payload["mode"], "target": payload["target"], "restore": [], "overwrite": ["a.md"], "delete": [], "conflicts": [], "can_apply": True}
+            if kind == "kb_restore_apply":
+                return {"ok": True, "pre_restore_id": "20261208-163100-pre-restore"}
+            raise AssertionError(kind)
+
+    client = TestClient(create_admin_app(store, team_kb_model_broker=FakeBroker()), base_url="http://127.0.0.1:8901")
+    html = client.get("/").text
+    assert 'data-tab="kbbackup"' in html and "通过并放行入库" in html
+    assert client.get("/api/team-kb/backups").json()["total"] == 2
+    assert client.post("/api/team-kb/backups", headers=HEADERS, json={"note": "手工备份"}).json()["id"] == "20261208-163000-manual"
+    assert client.post("/api/team-kb/backups/preview", headers=HEADERS, json={"mode": "snapshot", "target": "20261208-030000-daily"}).json()["can_apply"] is True
+    assert client.post("/api/team-kb/backups/restore", headers=HEADERS, json={"mode": "snapshot", "target": "20261208-030000-daily"}).json()["pre_restore_id"] == "20261208-163100-pre-restore"
+    assert [c[0] for c in calls] == ["kb_backups_list", "kb_backup_create", "kb_restore_preview", "kb_restore_apply"]
+
