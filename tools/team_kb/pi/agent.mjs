@@ -168,7 +168,9 @@ async function run(config) {
       older_summary: history.summary || undefined, recent_turns: history.turns?.length ? history.turns : undefined,
       initial_wiki_evidence: initial.length ? initial : undefined,
       earlier_tool_results: evidence.length ? evidence : undefined, task_timing: staticTiming });
-    for (const entry of config.models) {
+    for (let modelIndex = 0; modelIndex < config.models.length; modelIndex++) {
+      const entry = config.models[modelIndex];
+      const hasFallback = modelIndex < config.models.length - 1;
       if (Date.now() >= deadline) break;
       const window = Math.min(settings.context_window, entry.context_window ?? settings.context_window);
       const reserve = Math.min(settings.reserve_tokens, Math.floor(window / 2));
@@ -263,10 +265,14 @@ async function run(config) {
           modelStarted = Date.now();
           event('model_start', { round: requestCount, final: finalTurn });
           let sawStreamEvent = false;
+          const remaining = Math.max(1, deadline - Date.now());
+          const turnTimeoutMs = hasFallback
+            ? Math.min(25000, Math.max(1000, Math.floor(remaining * 0.5)), remaining)
+            : remaining;
           return streamSimple(model, transcript, {
             ...opts, maxTokens: reserve, maxRetries: 0,
             ...(finalTurn ? { toolChoice: 'none' } : {}),
-            timeoutMs: Math.max(1, deadline - Date.now()),
+            timeoutMs: turnTimeoutMs,
             onPayload(payload) {
               if (!trace) return;
               const names = Array.isArray(payload.tools) ? payload.tools.map((tool) => tool.function?.name) : [];

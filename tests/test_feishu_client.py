@@ -133,3 +133,21 @@ async def test_list_chat_member_names_follows_pages():
     assert names == {"ou_1": "沈涛", "ou_2": "王一啸"}
     assert member_requests[0]["member_id_type"] == "open_id"
     assert member_requests[1]["page_token"] == "p2"
+
+
+@pytest.mark.asyncio
+async def test_reply_text_logs_feishu_error_body_on_http_400(caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "t", "expire": 7200})
+        return httpx.Response(400, json={"code": 230011, "msg": "message withdrawn"})
+
+    client = FeishuClient(
+        FeishuConfig(app_id="app", app_secret="secret", base_url="https://open.feishu.cn"),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.reply_text("om_withdrawn", "hello")
+
+    assert "HTTP 400" in caplog.text and "230011" in caplog.text

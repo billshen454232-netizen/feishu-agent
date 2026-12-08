@@ -303,3 +303,55 @@ def test_parallel_tool_execution_runs_same_turn_tools_concurrently(monkeypatch):
     assert (text, model) == ("并发工具已完成", "fixture")
     tool_msgs = [m for m in requests[1]["messages"] if m["role"] == "tool"]
     assert [json.loads(m["content"])["query"] for m in tool_msgs] == ["q0", "q1"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_pi_agent_fails_over_when_primary_model_stalls(monkeypatch):
+    import time
+
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    seen_models = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen_models.append(req["model"])
+            if req["model"] == "stalling-primary":
+                time.sleep(5.0)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", "content": "备用模型已接管"}, None), ({}, "stop")]:
+                chunk = {"id": "p", "object": "chat.completion.chunk", "created": 0, "model": "fast-backup",
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            text, model = pi_qa.run_agent(
+                [
+                    {"model": "stalling-primary", "base_url": endpoint, "api_key": "fixture"},
+                    {"model": "fast-backup", "base_url": endpoint, "api_key": "fixture"},
+                ],
+                4.0,
+                "Wiki",
+                "主模型卡死时是否自动切换",
+                lambda name, args: {"ok": True},
+                tool_names=("search_wiki",),
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert (text, model) == ("备用模型已接管", "fast-backup")
+    assert seen_models == ["stalling-primary", "fast-backup"]

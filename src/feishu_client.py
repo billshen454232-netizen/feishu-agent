@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 import httpx
 
 from .config import FeishuConfig
+
+logger = logging.getLogger(__name__)
+
+
+def _raise_for_status(response: httpx.Response, action: str) -> None:
+    if response.is_error:
+        logger.warning("Feishu API HTTP %s during %s: %s", response.status_code, action, response.text[:300])
+    response.raise_for_status()
 
 
 class FeishuAPIError(RuntimeError):
@@ -122,7 +131,7 @@ class FeishuClient:
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json={"receive_id": receive_id, "msg_type": msg_type, "content": json.dumps(content, ensure_ascii=False)},
         )
-        response.raise_for_status()
+        _raise_for_status(response, f"send_message:{receive_id}")
         data = response.json()
         if data.get("code") != 0:
             raise FeishuAPIError(f"Failed to send message: {data}")
@@ -135,7 +144,7 @@ class FeishuClient:
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json={"msg_type": msg_type, "content": json.dumps(content, ensure_ascii=False)},
         )
-        response.raise_for_status()
+        _raise_for_status(response, f"reply_message:{message_id}")
         data = response.json()
         if data.get("code") != 0:
             raise FeishuAPIError(f"Failed to reply message: {data}")
