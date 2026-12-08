@@ -13,7 +13,7 @@ import normalize
 
 DEFAULTS = {"context_window": 32000, "reserve_tokens": 2048, "compact_ratio": 0.9,
             "keep_recent_turns": 4, "max_tool_calls": None, "import_reserve_tokens": 4096,
-            "trace_retrieval_decisions": False}
+            "trace_retrieval_decisions": False, "output_judge": False}
 
 
 def settings_from_config(config):
@@ -26,6 +26,8 @@ def settings_from_config(config):
             raise ValueError(f"ai.json 的 pi.{key} 须为 {minimum}–{maximum} 的整数")
     if type(settings["trace_retrieval_decisions"]) is not bool:
         raise ValueError("ai.json 的 pi.trace_retrieval_decisions 须为布尔值")
+    if type(settings["output_judge"]) is not bool:
+        raise ValueError("ai.json 的 pi.output_judge 须为布尔值")
     limit = settings["max_tool_calls"]
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("ai.json 的 pi.max_tool_calls 须为正整数或 null")
@@ -169,3 +171,85 @@ class SessionStore:
         items.extend({"text": f"问 {question[:150]}\n答 {answer[:240]}", "source_question": question_id}
                      for question_id, question, answer in old_turns[:4 - len(items)])
         return {"items": items}
+
+
+class EvidenceStore:
+    """Host-side SQLite store for raw retrieved document facts outside model context."""
+
+    RETENTION_SECONDS = 7 * 86400
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.initialize(self.path)
+
+    @staticmethod
+    def initialize(path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        SessionStore.initialize(path)
+        with closing(sqlite3.connect(path, timeout=4)) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS wiki_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    question_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL DEFAULT '',
+                    group_name TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    line_range TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS wiki_evidence_qid ON wiki_evidence(question_id, seq);
+            """)
+
+    def record(self, question_id: str, entries: list[dict], tool_name: str, *, now: int | None = None) -> int:
+        if not question_id or not entries:
+            return 0
+        ts = int(time.time()) if now is None else int(now)
+        inserted = 0
+        with closing(sqlite3.connect(self.path, timeout=4)) as db, db:
+            cur_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM wiki_evidence WHERE question_id=?",
+                                 (question_id,)).fetchone()[0]
+            existing = {
+                (r[0], r[1], r[2])
+                for r in db.execute("SELECT doc_id, line_range, content FROM wiki_evidence WHERE question_id=?",
+                                    (question_id,)).fetchall()
+            }
+            for item in entries:
+                doc_id = str(item.get("doc_id") or "")
+                line_range = str(item.get("line_range") or "")[:40]
+                content = safe(str(item.get("content") or ""), 6000)
+                if not doc_id or not content or (doc_id, line_range, content) in existing:
+                    continue
+                cur_seq += 1
+                existing.add((doc_id, line_range, content))
+                db.execute(
+                    "INSERT INTO wiki_evidence(question_id, seq, doc_id, title, path, group_name, owner, "
+                    "tool_name, line_range, content, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (question_id, cur_seq, doc_id, str(item.get("title") or "")[:200],
+                     str(item.get("path") or "")[:300], str(item.get("group") or "")[:60],
+                     str(item.get("owner") or "")[:60], tool_name[:40], line_range, content, ts),
+                )
+                inserted += 1
+            db.execute("DELETE FROM wiki_evidence WHERE created_at < ?", (ts - self.RETENTION_SECONDS,))
+        return inserted
+
+    def list_for(self, question_id: str) -> list[dict]:
+        if not question_id:
+            return []
+        with closing(sqlite3.connect(self.path, timeout=4)) as db:
+            rows = db.execute(
+                "SELECT doc_id, title, path, group_name, owner, tool_name, line_range, content "
+                "FROM wiki_evidence WHERE question_id=? ORDER BY seq ASC",
+                (question_id,),
+            ).fetchall()
+        return [
+            {
+                "doc_id": r[0], "title": r[1], "path": r[2], "group": r[3],
+                "owner": r[4], "tool_name": r[5], "line_range": r[6], "content": r[7],
+            }
+            for r in rows
+        ]

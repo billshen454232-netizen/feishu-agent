@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1625,10 +1626,16 @@ class QuestionPoller(threading.Thread):
                 if session is not None:
                     session.append(question_id, clean_question, result["text"])
                 return result
+        evidence_store = pi_context.EvidenceStore(self.kb.root / "registry" / "pi-sessions.sqlite3")
+        extra_kwargs = {"pool": self._agent_pool}
+        if "evidence_store" in inspect.signature(qa.answer_with_agent).parameters:
+            extra_kwargs["evidence_store"] = evidence_store
         if session is None:
-            result = qa.answer_with_agent(question, ai, references, tools, pool=self._agent_pool)
+            if "question_id" in inspect.signature(qa.answer_with_agent).parameters:
+                extra_kwargs["question_id"] = question_id
+            result = qa.answer_with_agent(question, ai, references, tools, **extra_kwargs)
         else:
-            result = qa.answer_with_agent(question, ai, references, tools, session, question_id, pool=self._agent_pool)
+            result = qa.answer_with_agent(question, ai, references, tools, session, question_id, **extra_kwargs)
         if standalone and self.kb.qa_vectors is not None:
             self.kb.qa_vectors.record_fast(clean_question, result, kb_version, qa_index=index)
         return result

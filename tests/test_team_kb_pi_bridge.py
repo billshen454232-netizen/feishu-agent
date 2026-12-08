@@ -355,3 +355,76 @@ def test_pi_agent_fails_over_when_primary_model_stalls(monkeypatch):
 
     assert (text, model) == ("备用模型已接管", "fast-backup")
     assert seen_models == ["stalling-primary", "fast-backup"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
+def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(req)
+            idx = len(requests)
+            if idx == 1:
+                delta = {"tool_calls": [{"index": 0, "id": "r1", "type": "function",
+                                         "function": {"name": "read_wiki_doc", "arguments": json.dumps({"doc_id": "a" * 32})}}]}
+                finish = "tool_calls"
+            elif idx == 2:
+                delta = {"tool_calls": [{"index": 0, "id": "r2", "type": "function",
+                                         "function": {"name": "read_wiki_doc", "arguments": json.dumps({"doc_id": "b" * 32})}}]}
+                finish = "tool_calls"
+            elif req["model"] == "primary":
+                delta = {"content": "<｜DSML｜calls>\n<｜DSML｜invoke name=\"read_wiki_doc\">\n</｜DSML｜calls>"}
+                finish = "stop"
+            else:
+                delta = {"content": "备用模型给出干净回答"}
+                finish = "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": f"c-{idx}", "object": "chat.completion.chunk", "created": 0, "model": req["model"],
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def tool(name, args):
+        doc_id = args["doc_id"]
+        label = "第一轮超长正文" if doc_id == "a" * 32 else "第二轮最新正文"
+        return {
+            "document": {"doc_id": doc_id, "title": f"文档-{doc_id[:4]}"},
+            "start_line": 1,
+            "end_line": 50,
+            "text": label + ("细节" * 200),
+            "_evidence_index": [{"doc_id": doc_id, "title": f"文档-{doc_id[:4]}", "lines": "L1-L50"}],
+        }
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+        t = Thread(target=srv.serve_forever)
+        t.start()
+        try:
+            endpoint = f"http://127.0.0.1:{srv.server_port}/v1"
+            text, model = pi_qa.run_agent(
+                [{"model": m, "base_url": endpoint, "api_key": "fixture"} for m in ("primary", "backup")],
+                15, "Wiki", "测试短上下文折叠", tool, tool_names=("read_wiki_doc",),
+            )
+        finally:
+            srv.shutdown()
+            t.join()
+
+    assert (text, model) == ("备用模型给出干净回答", "backup")
+    # Round 2 sees full Round 1 text; Round 3 folds Round 1 to index stub while keeping Round 2 full!
+    r2_tools = [m["content"] for m in requests[1]["messages"] if m["role"] == "tool"]
+    assert len(r2_tools) == 1 and "第一轮超长正文" in r2_tools[0]
+    r3_tools = [m["content"] for m in requests[2]["messages"] if m["role"] == "tool"]
+    assert len(r3_tools) == 2
+    assert '"_archived":true' in r3_tools[0] and "第一轮超长正文" not in r3_tools[0] and ("a" * 32) in r3_tools[0]
+    assert "第二轮最新正文" in r3_tools[1]
+

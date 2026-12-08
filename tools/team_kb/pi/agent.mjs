@@ -107,6 +107,77 @@ const definitions = {
   }],
 };
 
+const RAW_MARKUP_RE = /<[｜|]\s*DSML\s*[｜|][^]*?(?:<\/[｜|]\s*DSML\s*[｜|]\s*calls>|$)|<function_calls>[\s\S]*?(?:<\/function_calls>|$)|<tool_call>[\s\S]*?(?:<\/tool_call>|$)|<invoke\b[\s\S]*?(?:<\/invoke>|$)/gi;
+
+function sanitizeAnswerText(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { text: '', hadMarkup: false };
+  RAW_MARKUP_RE.lastIndex = 0;
+  const hadMarkup = RAW_MARKUP_RE.test(text);
+  RAW_MARKUP_RE.lastIndex = 0;
+  const cleaned = text.replace(RAW_MARKUP_RE, '').trim();
+  return { text: cleaned, hadMarkup };
+}
+
+function compactIndexForToolResult(toolName, rawText) {
+  if (!rawText || rawText.length < 320) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed._archived || parsed.error) return null;
+  let index = Array.isArray(parsed._evidence_index) ? parsed._evidence_index : null;
+  if (!index && Array.isArray(parsed.results)) {
+    index = parsed.results.slice(0, 8).map((r) => ({
+      doc_id: r?.doc_id, title: r?.title, line: r?.line,
+    })).filter((r) => r.doc_id || r.title);
+  }
+  if (!index && parsed.document) {
+    index = [{
+      doc_id: parsed.document.doc_id,
+      title: parsed.document.title,
+      lines: parsed.start_line ? `${parsed.start_line}-${parsed.end_line || ''}` : undefined,
+    }];
+  }
+  if (!index || !index.length) return null;
+  const stub = JSON.stringify({
+    _archived: true,
+    tool: toolName,
+    index: index.slice(0, 10),
+    note: '完整原文已存入宿主证据库，此轮仅保留索引',
+  });
+  return stub.length < rawText.length ? stub : null;
+}
+
+function foldEarlierToolResults(messages) {
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx <= 0) return messages;
+  return messages.map((msg, idx) => {
+    if (idx >= lastAssistantIdx || msg.role !== 'toolResult' || !retrievalTools.has(msg.toolName)) return msg;
+    const rawText = msg.content?.[0]?.type === 'text' ? msg.content[0].text : '';
+    const folded = compactIndexForToolResult(msg.toolName, rawText);
+    if (!folded) return msg;
+    return { ...msg, content: [{ type: 'text', text: folded }] };
+  });
+}
+
+function compactCarryResult(result) {
+  if (!result || typeof result !== 'object') return result;
+  const copy = { ...result };
+  if (typeof copy.text === 'string' && copy.text.length > 400) {
+    copy.text = copy.text.slice(0, 400) + '…（完整正文已存入宿主证据库）';
+  }
+  return copy;
+}
+
 function modelFor(entry, contextWindow, maxTokens) {
   const url = new URL(entry.base_url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -186,7 +257,7 @@ async function run(config) {
     };
     const staticTiming = taskTiming();
     const attempts = [];
-    const knownStops = new Set(['stop', 'length', 'toolUse', 'error', 'aborted', 'deferred']);
+    const knownStops = new Set(['stop', 'length', 'toolUse', 'error', 'aborted', 'deferred', 'malformed_tool_markup']);
     const event = (stage, fields = {}) => send({ type: 'progress', stage, ...fields });
     const priorEvidence = [];
     const messageText = (evidence = [], initial = []) => JSON.stringify({ question: config.question, reviewed_answers: config.references,
@@ -238,7 +309,7 @@ async function run(config) {
           const result = await callHost(name, hostArgs);
           event('tool_end', { name, elapsed_ms: Date.now() - started });
           if (name === 'submit_import_card') importComplete ||= result?.complete === true;
-          else if (name !== 'save_memory' && result && !result.error) thisAttempt.push({ tool: name, result });
+          else if (name !== 'save_memory' && result && !result.error) thisAttempt.push({ tool: name, result: compactCarryResult(result) });
           return toolResult(result, retrievalTools.has(name) ? taskTiming() : null);
         } };
       });
@@ -250,7 +321,7 @@ async function run(config) {
         async prepareRequest({ context }) {
           const applyInput = (item) => item.role === 'user'
             ? { ...item, content: messageText(carriedEvidence, initialEvidence) } : item;
-          let messages = context.messages.map(applyInput);
+          let messages = foldEarlierToolResults(context.messages.map(applyInput));
           if (!compacted && config.scoped && (history.more || estimate(messages) >= usable) &&
               (history.more || history.turns?.length > settings.keep_recent_turns)) {
             const next = await callHost('compact_history', { keep: settings.keep_recent_turns });
@@ -335,18 +406,21 @@ async function run(config) {
         }
         const last = agent.state.messages.at(-1);
         const assistant = agent.state.messages.findLast((item) => item.role === 'assistant');
-        const reason = knownStops.has(assistant?.stopReason) ? assistant.stopReason : 'no_reply';
+        let reason = knownStops.has(assistant?.stopReason) ? assistant.stopReason : 'no_reply';
         const status = typeof assistant?.errorMessage === 'string'
           ? Number(assistant.errorMessage.match(/(?:HTTP[^0-9\n]*|^)([45][0-9]{2})\b/)?.[1]) || undefined
           : undefined;
-        attempts.push({ reason, ...(status ? { status } : {}) });
         if (last?.role === 'assistant' && last.stopReason === 'stop') {
-          const text = last.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n').trim();
-          if (text) {
+          const rawText = last.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n').trim();
+          const { text, hadMarkup } = sanitizeAnswerText(rawText);
+          if (hadMarkup && !text) {
+            reason = 'malformed_tool_markup';
+          } else if (text) {
             send({ type: 'answer', text, model: entry.model });
             return;
           }
         }
+        attempts.push({ reason, ...(status ? { status } : {}) });
       } catch (error) {
         const message = String(error?.message || error || 'agent request failed');
         const reason = message === 'Context budget exceeded' ? 'context_budget' : 'agent_runtime';

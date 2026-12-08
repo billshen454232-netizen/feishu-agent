@@ -277,7 +277,7 @@ def _agent_exchange(child, payload, tool):
                                 continue
                             stop, status = attempt.get("reason"), attempt.get("status")
                             if stop in ("stop", "length", "toolUse", "error", "aborted", "deferred", "no_reply",
-                                        "context_budget", "agent_runtime"):
+                                        "malformed_tool_markup", "context_budget", "agent_runtime"):
                                 attempts.append(f"{stop}/HTTP {status}" if type(status) is int and 400 <= status <= 599 else stop)
                     detail = "；模型终态 " + "、".join(attempts) if attempts else ""
                     raise _AgentTerminalError(f"Pi 问答失败（{reason}{detail}）")

@@ -1352,4 +1352,72 @@ def test_ad_auth_login_group_resolution_cookie_and_upload_identity_lock(tmp_path
         thread.join()
 
 
+def test_evidence_store_and_output_judge_rescue_malformed_or_incomplete_stage1(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    db_path = tmp_path / "registry/pi-sessions.sqlite3"
+    evidence_store = server.pi_context.EvidenceStore(db_path)
+    doc_a = {"doc_id": "a" * 32, "path": "国服/S12.md", "title": "S12 弈定江淮", "group": "国服", "owner": "王良振"}
+    doc_b = {"doc_id": "b" * 32, "path": "国服/S15.md", "title": "S15 赤壁惊涛", "group": "国服", "owner": "王良振"}
+
+    class Wiki:
+        def call(self, name, args):
+            if name == "search_wiki":
+                return {"results": [{**doc_a, "line": 12, "snippet": "S12 剧本开启武卫营玩法"}]}
+            if name == "read_wiki_doc":
+                return {"document": doc_b, "start_line": 1, "end_line": 40, "text": "S15 剧本同样开启武卫营，前置条件为霸业三阶段"}
+            return {"results": []}
+
+    judge_calls = []
+
+    class JudgeAI:
+        models = [{"model": "judge-model"}]
+        timeout = 20
+        pi_embedding = None
+        pi_system_prompt = None
+        pi_subagents = None
+        pi_settings = {"output_judge": True}
+
+        def complete(self, system, user, max_tokens=2048):
+            judge_calls.append((system, user))
+            return f"武卫营在以下剧本开启：[wiki:{doc_a['doc_id']}][wiki:{doc_b['doc_id']}]\n- S12《弈定江淮》\n- S15《赤壁惊涛》", "judge-model"
+
+    def stage1_sloppy(models, timeout, system, question, tool, **options):
+        r1 = tool("search_wiki", {"query": "武卫营"})
+        assert r1["_evidence_index"][0]["doc_id"] == doc_a["doc_id"]
+        r2 = tool("read_wiki_doc", {"doc_id": doc_b["doc_id"]})
+        assert r2["_evidence_index"][0]["lines"] == "L1-L40"
+        return "我先查一下 S12。", "draft-model"
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", stage1_sloppy)
+    res1 = qa.answer_with_agent(
+        "武卫营在哪些剧本开启", JudgeAI(), [], Wiki(),
+        question_id="om_q1", evidence_store=evidence_store,
+    )
+    assert res1["ok"] is True and res1["model"] == "judge-model"
+    assert "S12" in res1["text"] and "S15" in res1["text"] and "[wiki:" not in res1["text"]
+    assert {s["title"] for s in res1["sources"]} == {"S12 弈定江淮", "S15 赤壁惊涛"}
+    persisted = evidence_store.list_for("om_q1")
+    assert len(persisted) == 2 and "武卫营" in persisted[0]["content"]
+    assert "S12 剧本开启武卫营玩法" in judge_calls[0][1] and "S15 剧本同样开启武卫营" in judge_calls[0][1]
+
+    # Case B: Stage 1 throws malformed_tool_markup after gathering evidence -> Stage 2 rescues cleanly
+    def stage1_dsml_crash(models, timeout, system, question, tool, **options):
+        tool("search_wiki", {"query": "武卫营"})
+        raise server.cards.CardError("Pi 问答失败（no_valid_answer；模型终态 malformed_tool_markup）")
+
+    monkeypatch.setattr(qa.pi_qa, "run_agent", stage1_dsml_crash)
+    ai_no_flag = SimpleNamespace(
+        models=[{"model": "judge-model"}], timeout=20, pi_embedding=None,
+        pi_system_prompt=None, pi_subagents=None, pi_settings={},
+        complete=JudgeAI().complete,
+    )
+    res2 = qa.answer_with_agent(
+        "武卫营在哪些剧本开启", ai_no_flag, [], Wiki(),
+        question_id="om_q2", evidence_store=evidence_store,
+    )
+    assert res2["ok"] is True and res2["model"] == "judge-model" and "S12" in res2["text"]
+
+
+
 
