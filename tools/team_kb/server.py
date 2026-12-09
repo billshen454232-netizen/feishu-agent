@@ -1675,7 +1675,13 @@ class GatewaySync(threading.Thread):
             fields = ("id", "uploader", "group", "owner", "name", "path", "title", "cases", "hits", "uploaded_at", "view_url", "kind", "preview")
             self._call("POST", "/internal/team-kb/reviews", {"items": [{k: m.get(k) for k in fields} for m in unreported[:100]]})
             self.kb.mark_reported([m["id"] for m in unreported[:100]])
-        for decision in self._call("GET", "/internal/team-kb/decisions").get("items", []):
+        decisions_resp = self._call("GET", "/internal/team-kb/decisions")
+        if "require_review" in decisions_resp:
+            desired_review = bool(decisions_resp["require_review"])
+            if self.kb.require_review != desired_review:
+                self.kb.require_review = desired_review
+                logger.warning("team kb require_review synced from gateway: %s", desired_review)
+        for decision in decisions_resp.get("items", []):
             ok, message = self.kb.apply_decision(decision)
             self._call("POST", "/internal/team-kb/reviews/{}/applied".format(decision.get("id")), {"ok": ok, "message": message})
         if self.kb.qa_vectors is not None:

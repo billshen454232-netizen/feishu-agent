@@ -99,6 +99,10 @@ class TeamKbReviewStore:
                     apply_message TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_team_kb_reviews_status ON team_kb_reviews (status, received_at);
+                CREATE TABLE IF NOT EXISTS team_kb_review_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_reviews)").fetchall()}
@@ -144,6 +148,26 @@ class TeamKbReviewStore:
     def count_pending(self) -> int:
         with self._connect() as conn:
             return conn.execute("SELECT COUNT(*) FROM team_kb_reviews WHERE status = ?", (REVIEW_PENDING,)).fetchone()[0]
+
+    def get_require_review(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM team_kb_review_settings WHERE key = 'require_review'"
+            ).fetchone()
+        if row is None:
+            return True
+        return str(row["value"]).strip().lower() not in ("0", "false", "no", "off")
+
+    def set_require_review(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO team_kb_review_settings (key, value) VALUES ('require_review', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("1" if flag else "0",),
+            )
+            conn.commit()
+        return flag
 
     def decide(self, review_id: str, action: str, *, operator: str, note: str = "", now: Optional[int] = None) -> dict[str, Any]:
         status = {"approve": REVIEW_APPROVED, "reject": REVIEW_REJECTED}.get(action)

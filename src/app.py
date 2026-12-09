@@ -679,7 +679,11 @@ def _add_gateway_worker_routes(
         authorization: Optional[str] = Header(default=None),
         x_feishu_worker_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
-        return {"items": require_team_kb(authorization, x_feishu_worker_id).decisions_to_apply()}
+        store = require_team_kb(authorization, x_feishu_worker_id)
+        return {
+            "items": store.decisions_to_apply(),
+            "require_review": store.get_require_review(),
+        }
 
     @app.post("/internal/team-kb/reviews/{review_id}/applied", include_in_schema=False)
     async def team_kb_applied(

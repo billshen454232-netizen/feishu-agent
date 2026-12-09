@@ -150,6 +150,7 @@ def create_admin_app(
             result["doc_fixes"] = qa_service.store.count_doc_fixes()
         if team_kb_reviews is not None:
             result["team_kb_pending"] = team_kb_reviews.count_pending()
+            result["team_kb_require_review"] = team_kb_reviews.get_require_review()
         if team_kb_audit is not None:
             result["team_kb_audit_open"] = team_kb_audit.count_open()
             result["team_kb_audit_notify_chats"] = team_kb_audit.get_notify_chats()
@@ -340,7 +341,25 @@ def create_admin_app(
             raise HTTPException(status_code=400, detail="unknown status")
         page, page_size = _paging(page, page_size)
         items, total = team_kb_reviews.list_reviews(status, limit=page_size, offset=(page - 1) * page_size)
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "require_review": team_kb_reviews.get_require_review(),
+        }
+
+    @app.put("/api/team-kb/reviews/settings")
+    async def set_team_kb_review_settings(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        if team_kb_reviews is None:
+            raise HTTPException(status_code=404, detail="team kb reviews unavailable")
+        if "require_review" not in payload or not isinstance(payload.get("require_review"), bool):
+            raise HTTPException(status_code=400, detail="require_review must be a boolean")
+        enabled = team_kb_reviews.set_require_review(bool(payload["require_review"]))
+        if team_kb_model_broker is not None:
+            team_kb_model_broker.wake_sync()
+        logger.info("team kb review setting updated require_review=%s operator=%s", enabled, request.state.operator)
+        return {"require_review": enabled}
 
     @app.post("/api/team-kb/reviews/{review_id}/decision")
     async def decide_team_kb_review(review_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -1573,7 +1592,7 @@ async function load({ force = false } = {}) {
       if (state.filter === "archive" || state.filter === "retired") renderArchive(entry.data.items); else renderQa(entry.data.items);
       $("#summary").textContent = `问答：${QA_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
     } else if (state.tab === "teamkb") {
-      renderTeamKb(entry.data.items);
+      renderTeamKb(entry.data);
       $("#summary").textContent = `知识库审核：${KB_FILTERS.find(([k]) => k === state.filter)[1]} ${total} 条`;
     } else if (state.tab === "kbbackup") {
       renderKbBackup(entry.data);
@@ -1826,9 +1845,19 @@ function renderDocFixes(items) {
   }).join("");
 }
 
-function renderTeamKb(items) {
-  if (!items.length) { $("#content").innerHTML = emptyFor(`teamkb:${state.filter}`); return; }
-  $("#content").innerHTML = items.map((r) => {
+function renderTeamKb(data) {
+  const items = Array.isArray(data) ? data : (data?.items || []);
+  const requireReview = data && typeof data.require_review === "boolean" ? data.require_review : true;
+  const banner = `<div class="row-actions qa-tools" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+    <span class="hint">
+      <strong>常规上传审核开关：</strong>
+      <span class="tag" style="${requireReview ? "background:#eefcf4;color:#1e6e46" : "background:#fff3d6;color:#946200"}">${requireReview ? "已开启 · 上传先待审核" : "已关闭 · 常规上传直接入库"}</span>
+      （${requireReview ? "所有上传文件先进入待审核队列，管理员点通过后再写入 Git" : "普通 .md 上传直接入库并提交 Git；命中 IP/密码等敏感规则仍会拦截审核"}）
+    </span>
+    <button class="btn ${requireReview ? "" : "primary"}" data-kb-toggle-review="${requireReview ? "0" : "1"}">${requireReview ? "关闭上传审核" : "开启上传审核"}</button>
+  </div>`;
+  if (!items.length) { $("#content").innerHTML = banner + emptyFor(`teamkb:${state.filter}`); return; }
+  $("#content").innerHTML = banner + items.map((r) => {
     const hasHits = Array.isArray(r.hits) && r.hits.length > 0;
     const hits = hasHits
       ? `<div class="label">命中的规则（命中值已部分打码）</div><ul class="lines">${r.hits.map((h) => `<li><b>${esc(h.kind)}</b> 第 ${h.line} 行：<code>${esc(h.context)}</code></li>`).join("")}</ul>`
@@ -1870,6 +1899,15 @@ function renderTeamKb(items) {
 }
 
 async function teamKbAction(button) {
+  if (button.dataset.kbToggleReview !== undefined) {
+    const target = button.dataset.kbToggleReview === "1";
+    button.disabled = true;
+    try {
+      const res = await api("PUT", "/api/team-kb/reviews/settings", { require_review: target });
+      toast(res.require_review ? "已开启上传审核，正在同步至内网知识库" : "已关闭常规上传审核，普通上传将直接入库");
+      invalidateAll(); return load();
+    } catch (err) { toast(`切换失败：${err.message}`, true); button.disabled = false; return; }
+  }
   const card = button.closest("article");
   const action = button.dataset.kb;
   const hasHits = card.dataset.hasHits === "1";
@@ -2213,7 +2251,7 @@ $("#content").addEventListener("click", (e) => {
   if (tool) { qaTool(tool); return; }
   const button = e.target.closest("button[data-qa]");
   if (button) qaAction(button);
-  const kb = e.target.closest("button[data-kb]");
+  const kb = e.target.closest("button[data-kb], button[data-kb-toggle-review]");
   if (kb) teamKbAction(kb);
   const backupBtn = e.target.closest("button[data-kb-backup]");
   if (backupBtn) kbBackupAction(backupBtn);

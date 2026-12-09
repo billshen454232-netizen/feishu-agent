@@ -784,3 +784,86 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+def test_admin_review_toggle_syncs_to_jks_and_allows_direct_upload(monkeypatch, tmp_path):
+    import base64
+    from src.team_kb_reviews import TeamKbReviewStore
+
+    config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: FakeFeishuClient())
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    review_store = TeamKbReviewStore(db_path)
+    review_store.initialize()
+    admin = TestClient(
+        create_admin_app(rep_store, team_kb_reviews=review_store),
+        base_url="http://127.0.0.1:8901",
+    )
+    adm_hdr = {"X-Admin-Request": "1"}
+
+    # Default is require_review=True
+    assert admin.get("/api/summary").json()["team_kb_require_review"] is True
+    assert admin.get("/api/team-kb/reviews?status=pending").json()["require_review"] is True
+    assert admin.put("/api/team-kb/reviews/settings", headers=adm_hdr, json={"require_review": "yes"}).status_code == 400
+
+    # Turn off review gate on Admin
+    toggled = admin.put("/api/team-kb/reviews/settings", headers=adm_hdr, json={"require_review": False})
+    assert toggled.status_code == 200 and toggled.json()["require_review"] is False
+    assert admin.get("/api/summary").json()["team_kb_require_review"] is False
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases" / "系统组").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root, require_review=True)
+    monkeypatch.setattr(server.KnowledgeBase, "_git_commit", lambda self, *a, **kw: None)
+
+    with TestClient(create_app(config_path)) as gw_client:
+        sync = server.GatewaySync(kb, "http://gw.invalid", "secret-token")
+
+        def fake_call(method, path, payload=None):
+            if method == "GET":
+                r = gw_client.get(path, headers=gw_headers)
+            else:
+                r = gw_client.post(path, headers=gw_headers, json=payload or {})
+            assert r.status_code < 400, r.text
+            return r.json()
+
+        monkeypatch.setattr(sync, "_call", fake_call)
+        sync.sync_once()
+        assert kb.require_review is False
+
+        # Routine clean .md upload now writes directly to cases/ without holding in pending/
+        clean_md = "# 测试功能\n\n## 规则\n- 常规说明内容\n".encode("utf-8")
+        res = kb.upload({
+            "uploader": "沈涛",
+            "group": "系统组",
+            "owner": "沈涛",
+            "files": [{"name": "常规说明.md", "content": base64.b64encode(clean_md).decode("ascii")}],
+        })
+        assert res["ok"] is True and res["files"][0]["status"] == "added"
+        assert (kb_root / "cases" / "系统组" / "沈涛" / "常规说明.md").is_file()
+
+        # Sensitive hit (IP/password) is STILL held even when routine review is off
+        secret_md = "# 危险文档\n\n数据库地址 10.27.0.99 密码 password=12345678\n".encode("utf-8")
+        res_hit = kb.upload({
+            "uploader": "沈涛",
+            "group": "系统组",
+            "owner": "沈涛",
+            "files": [{"name": "含敏感词.md", "content": base64.b64encode(secret_md).decode("ascii")}],
+        })
+        assert res_hit["ok"] is True and res_hit["files"][0]["status"] == "held"
+
+        # Turning review back on syncs back to require_review=True
+        assert admin.put("/api/team-kb/reviews/settings", headers=adm_hdr, json={"require_review": True}).status_code == 200
+        sync.sync_once()
+        assert kb.require_review is True
