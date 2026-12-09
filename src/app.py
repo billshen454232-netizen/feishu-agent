@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from .conversation import ConversationStore
 from .conversation_log import ConversationLog
 from .access_auth import CloudflareAccessVerifier
 from .admin_app import AdminServer, create_admin_app
+from .ops_config_drafts import OpsConfigDraftStore
 from .clear_notifier import ClearNotifier
 from .plan_board import PlanStore
 from .hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
@@ -206,6 +208,18 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             )
             plan_store = PlanStore(config.job_queue.database_path)
             plan_store.initialize()
+            ops_config_drafts = None
+            if config.runtime.role == "gateway" and config.admin.ops_config_editor_email:
+                try:
+                    drafts = OpsConfigDraftStore(
+                        config.job_queue.database_path,
+                        Path(config.execution_interpretation.server_environments_path).read_text(encoding="utf-8"),
+                        Path(config.muliu.script_catalog_path).read_text(encoding="utf-8"),
+                    )
+                    drafts.initialize()
+                    ops_config_drafts = drafts
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    logger.error("ops configuration drafts disabled; initialization failed (%s)", type(exc).__name__)
             admin_server = AdminServer(
                 create_admin_app(
                     report_store,
@@ -219,6 +233,8 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     team_kb_reviews=team_kb_reviews,
                     team_kb_audit=team_kb_audit,
                     wiki_chat_routing_available=config.runtime.role == "gateway",
+                    ops_config_drafts=ops_config_drafts,
+                    ops_config_editor_email=config.admin.ops_config_editor_email,
                 ),
                 port=config.admin.port,
             )

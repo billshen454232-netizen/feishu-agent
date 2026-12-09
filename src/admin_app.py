@@ -25,6 +25,8 @@ from .plan_board import PlanError, PlanStore
 from .plan_page import PLAN_HTML
 from .threshold_page import THRESHOLDS_HTML
 from .routes_page import ROUTES_HTML
+from .ops_config_admin import create_ops_config_router
+from .ops_config_drafts import OpsConfigDraftStore
 from .execution_routes import ExecutionRouteStore, RouteError
 from . import qa_excel
 from .team_kb_reviews import REVIEW_PENDING, REVIEW_STATUSES, ReviewError, TeamKbReviewStore
@@ -88,14 +90,20 @@ def create_admin_app(
     team_kb_reviews: TeamKbReviewStore | None = None,
     team_kb_audit: TeamKbAuditStore | None = None,
     wiki_chat_routing_available: bool = False,
+    ops_config_drafts: OpsConfigDraftStore | None = None,
+    ops_config_editor_email: str = "",
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
+    if ops_config_drafts is not None:
+        app.include_router(create_ops_config_router(ops_config_drafts, ops_config_editor_email))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Any:
         if _request_host(request) not in _LOOPBACK_HOSTS:
             return PlainTextResponse("forbidden host", status_code=403)
         request.state.operator = "ssh-tunnel"
+        request.state.access_user_email = ""
+        request.state.access_user_subject = ""
         self_reported = request.headers.get("x-admin-operator", "")
         if request.headers.get(PROXY_HEADER) is None and re.fullmatch(r"[\w.@-]{1,40}", self_reported):
             # Loopback callers (SSH tunnel, Claude Code via MCP) may name themselves for the audit trail.
@@ -110,6 +118,10 @@ def create_admin_app(
                 logger.warning("review page access denied reason=%s", exc)
                 return PlainTextResponse("access denied", status_code=403)
             request.state.operator = str(claims.get("email") or claims.get("sub") or "cloudflare-access")
+            email, subject = claims.get("email"), claims.get("sub")
+            if isinstance(email, str) and isinstance(subject, str) and subject.strip() and not claims.get("common_name"):
+                request.state.access_user_email = email.strip().casefold()
+                request.state.access_user_subject = subject
         if request.method not in {"GET", "HEAD"} and request.headers.get("x-admin-request") != "1":
             return PlainTextResponse("missing admin header", status_code=403)
         return await call_next(request)
@@ -117,7 +129,8 @@ def create_admin_app(
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         # no-cache: after a Gateway update the browser must not keep the old page script (2026-11-11 stale-tab issue).
-        return HTMLResponse(_INDEX_HTML, headers={"Cache-Control": "no-cache"})
+        ops_link = '<a class="plan-link" href="/ops-config" target="_blank" rel="noopener">运维配置</a>' if ops_config_drafts is not None else ""
+        return HTMLResponse(_INDEX_HTML.replace("<!-- OPS_CONFIG_LINK -->", ops_link), headers={"Cache-Control": "no-cache"})
 
     @app.get("/plan", response_class=HTMLResponse)
     async def plan_board() -> HTMLResponse:
@@ -1000,7 +1013,7 @@ _INDEX_HTML = r"""<!doctype html>
 <header class="masthead">
   <div class="masthead-inner">
     <div>
-      <h1>执行结果审批台 <a class="plan-link" href="/plan" target="_blank" rel="noopener">项目计划</a><a class="plan-link" href="/thresholds" target="_blank" rel="noopener">热更阈值</a><a class="plan-link" href="/routes" target="_blank" rel="noopener">执行路线</a></h1>
+      <h1>执行结果审批台 <a class="plan-link" href="/plan" target="_blank" rel="noopener">项目计划</a><a class="plan-link" href="/thresholds" target="_blank" rel="noopener">热更阈值</a><a class="plan-link" href="/routes" target="_blank" rel="noopener">执行路线</a><!-- OPS_CONFIG_LINK --></h1>
       <p class="lede">失败经 AI 分析后会收进「待审核」。通过的模板会被同类错误直接复用，不再调用 AI；改错了可以退回或删除。</p>
       <div id="routing-control" hidden>
         <p>

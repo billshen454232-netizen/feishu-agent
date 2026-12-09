@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .server_environments import ServerEnvironments
 from .utils.time_text import BEIJING
@@ -45,6 +45,13 @@ class WeeklyGvgScope:
     def load(cls, path: str | Path) -> WeeklyGvgScope:
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise GvgQueryError("国服 Weekly GVG 资产配置不可用。") from exc
+        return cls.from_data(raw)
+
+    @classmethod
+    def from_data(cls, raw: Any) -> WeeklyGvgScope:
+        try:
             assets = ServerEnvironments.from_data(raw)
             entry = raw["gvg_clusters"][WEEKLY_GVG_SCOPE]
             cluster, nodes = entry["number"], entry["nodes"]

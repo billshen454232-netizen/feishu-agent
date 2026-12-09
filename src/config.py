@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -265,6 +266,8 @@ class AdminConfig:
     # Cloudflare Access: team domain (xxx.cloudflareaccess.com) and the application's AUD tag.
     access_team_domain: str = ""
     access_aud: str = ""
+    # Opt-in. The single editor must authenticate through Cloudflare Access.
+    ops_config_editor_email: str = ""
 
 
 @dataclass(frozen=True)
@@ -450,11 +453,18 @@ def _load_admin(raw: dict[str, Any]) -> AdminConfig:
         raise ConfigError("admin.access_team_domain 与 admin.access_aud 必须同时填写或同时留空")
     if team_domain and not team_domain.removeprefix("https://").endswith(".cloudflareaccess.com"):
         raise ConfigError("admin.access_team_domain 应形如 xxx.cloudflareaccess.com")
+    editor = raw.get("ops_config_editor_email", "")
+    if not isinstance(editor, str):
+        raise ConfigError("admin.ops_config_editor_email 必须是单个邮箱")
+    editor = editor.strip().casefold()
+    if editor and (len(editor) > 254 or not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+", editor) or not team_domain):
+        raise ConfigError("运维配置编辑人必须是单个 Cloudflare Access 登录邮箱，且需配置 Access 验证")
     return AdminConfig(
         enabled=bool(raw.get("enabled", False)),
         port=_require_positive_integer(int(raw.get("port", 8901)), "admin.port"),
         access_team_domain=team_domain,
         access_aud=aud,
+        ops_config_editor_email=editor,
     )
 
 
