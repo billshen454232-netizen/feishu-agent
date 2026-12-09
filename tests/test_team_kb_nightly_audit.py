@@ -310,3 +310,304 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
 
     # Running again same calendar day without force/request skips cleanly.
     assert nightly_audit.run_once(kb, fake_gw, now=ts_2001 + 120) is None
+
+
+def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
+    config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+        "team_kb": {
+            "enabled": True,
+            "wiki_group_hints": {"oc_season": "赛季组", "oc_battle": "战斗组"},
+        },
+    }), encoding="utf-8")
+
+    sent_cards = []
+
+    class SpyFeishu(FakeFeishuClient):
+        async def send_card(self, chat_id: str, card: dict) -> str:
+            sent_cards.append((chat_id, card))
+            return f"om_card_{len(sent_cards)}"
+
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: SpyFeishu())
+    headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+
+    rep_store = ExecutionReportStore(db_path)
+    rep_store.initialize()
+    rep_store.set_wiki_group_hints({"oc_season": "赛季组", "oc_battle": "战斗组"})
+    qa_store = QaStore(db_path)
+    audit_store = TeamKbAuditStore(db_path)
+    audit_store.initialize()
+    audit_store.set_notify_chats(["oc_admin"])
+
+    with TestClient(create_app(config_path)) as client:
+        posted = client.post("/internal/team-kb/nightly-report", headers=headers, json={
+            "report_id": "audit-export-1",
+            "window_start": 100,
+            "window_end": 200,
+            "model": "deepseek-v4.1-flash",
+            "public_url": "http://10.27.0.36:8090",
+            "raw_count": 3,
+            "items": [
+                {
+                    "norm_question": "中兴活动什么霸业阶段开启",
+                    "question": "中兴活动什么霸业阶段开启",
+                    "hit_count": 2,
+                    "failure_types": "点踩 1 / 超时 1",
+                    "category": "gap",
+                    "diagnosis": "全库未命中",
+                    "suggested_group": "赛季组",
+                    "suggested_owner": "金阳",
+                },
+                {
+                    "norm_question": "震怖机制触发条件",
+                    "question": "震怖机制触发条件",
+                    "hit_count": 1,
+                    "failure_types": "超时 1",
+                    "category": "gap",
+                    "diagnosis": "全库未命中",
+                    "suggested_group": "战斗组",
+                    "suggested_owner": "",
+                },
+                {
+                    "norm_question": "网页端充值返利",
+                    "question": "网页端充值返利",
+                    "hit_count": 1,
+                    "failure_types": "点踩 1",
+                    "category": "retrieved",
+                    "diagnosis": "已补充卡片",
+                    "matched_paths": ["SDK组/网页支付.md"],
+                    "draft_answer": "赠送 1.7%-2% 黄金。",
+                    "card_updated": True,
+                },
+            ],
+        })
+        assert posted.status_code == 200
+
+        # Group cards + summary card pushed with unmasked intranet links.
+        by_chat = {cid: json.dumps(card, ensure_ascii=False) for cid, card in sent_cards}
+        assert set(by_chat) == {"oc_season", "oc_battle", "oc_admin"}
+        assert "http://10.27.0.36:8090/audit-confirm.html#group=%E8%B5%9B%E5%AD%A3%E7%BB%84" in by_chat["oc_season"]
+        assert "[内部IP]" not in by_chat["oc_season"]
+        assert "中兴活动什么霸业阶段开启" in by_chat["oc_season"]
+        assert "震怖机制触发条件" not in by_chat["oc_season"]
+        assert "http://10.27.0.36:8090/audit-confirm.html#group=%E6%88%98%E6%96%97%E7%BB%84" in by_chat["oc_battle"]
+        assert "http://10.27.0.36:8090/audit-confirm.html" in by_chat["oc_admin"]
+
+        # Admin CSV & Markdown export.
+        from src.team_kb_reviews import TeamKbReviewStore
+        review_store = TeamKbReviewStore(db_path)
+        review_store.initialize()
+        admin = TestClient(
+            create_admin_app(
+                rep_store,
+                qa_service=QaService(answer_client=FakeAIClient(), store=qa_store),
+                team_kb_reviews=review_store,
+                team_kb_audit=audit_store,
+            ),
+            base_url="http://127.0.0.1:8901",
+        )
+        adm_hdr = {"X-Admin-Request": "1"}
+        csv_resp = admin.get("/api/team-kb/audit/export?format=csv")
+        assert csv_resp.status_code == 200
+        assert "text/csv" in csv_resp.headers["content-type"]
+        assert "中兴活动什么霸业阶段开启" in csv_resp.text and "震怖机制触发条件" in csv_resp.text
+        md_resp = admin.get("/api/team-kb/audit/export?format=md&status=open")
+        assert md_resp.status_code == 200
+        assert "audit-export-1" in md_resp.text and "中兴活动什么霸业阶段开启" in md_resp.text
+
+        items = client.get("/internal/team-kb/audit/items", headers=headers).json()["items"]
+        season_item = next(it for it in items if it["question"] == "中兴活动什么霸业阶段开启")
+        battle_item = next(it for it in items if it["question"] == "震怖机制触发条件")
+
+        # 1) Text answer -> qa_archive (resolves immediately).
+        c1 = client.post(
+            f"/internal/team-kb/audit/items/{battle_item['item_id']}/confirm",
+            headers=headers,
+            json={"mode": "text_archive", "answer": "处于控制状态下无法行动并触发震怖。", "operator": "滕景霖"},
+        )
+        assert c1.status_code == 200 and c1.json()["item"]["status"] == "resolved"
+        assert any("无法行动" in row["answer"] for row in qa_store.team_kb_sync_items())
+
+        # 2) Upload review -> reviewing -> approve closes / reject reopens.
+        assert client.post("/internal/team-kb/reviews", headers=headers, json={"items": [{
+            "id": "rev-audit-1",
+            "path": "赛季组/金阳/中兴活动.md",
+            "name": "中兴活动.md",
+            "group": "赛季组",
+            "uploader": "金阳",
+            "owner": "金阳",
+            "cases": 1,
+            "uploaded_at": 1000,
+        }]}).status_code == 200
+        c2 = client.post(
+            f"/internal/team-kb/audit/items/{season_item['item_id']}/confirm",
+            headers=headers,
+            json={"mode": "upload_review", "review_id": "rev-audit-1", "operator": "金阳"},
+        )
+        assert c2.status_code == 200 and c2.json()["item"]["status"] == "reviewing"
+
+        assert admin.post("/api/team-kb/reviews/rev-audit-1/decision", headers=adm_hdr, json={"action": "reject", "note": "缺阶段条件"}).status_code == 200
+        assert client.post("/internal/team-kb/reviews/rev-audit-1/applied", headers=headers, json={"ok": True}).status_code == 200
+        reopened = next(it for it in client.get("/internal/team-kb/audit/items", headers=headers).json()["items"] if it["item_id"] == season_item["item_id"])
+        assert reopened["status"] == "open" and reopened["review_id"] == ""
+
+        # Resubmit and approve -> auto-resolves audit item.
+        assert client.post("/internal/team-kb/reviews", headers=headers, json={"items": [{
+            "id": "rev-audit-2",
+            "path": "赛季组/金阳/中兴活动.md",
+            "name": "中兴活动.md",
+            "group": "赛季组",
+            "uploader": "金阳",
+            "owner": "金阳",
+            "cases": 1,
+            "uploaded_at": 1005,
+        }]}).status_code == 200
+        assert client.post(
+            f"/internal/team-kb/audit/items/{season_item['item_id']}/confirm",
+            headers=headers,
+            json={"mode": "upload_review", "review_id": "rev-audit-2", "operator": "金阳"},
+        ).status_code == 200
+        assert admin.post("/api/team-kb/reviews/rev-audit-2/decision", headers=adm_hdr, json={"action": "approve"}).status_code == 200
+        assert client.post("/internal/team-kb/reviews/rev-audit-2/applied", headers=headers, json={"ok": True}).status_code == 200
+        resolved = next(it for it in client.get("/internal/team-kb/audit/items", headers=headers).json()["items"] if it["item_id"] == season_item["item_id"])
+        assert resolved["status"] == "resolved"
+
+
+def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, tmp_path):
+    import base64
+    import http.cookiejar
+    import threading
+    import urllib.error
+    import urllib.request
+
+    assert nightly_audit._normalize_suggested_group("国服", ["系统组", "赛季组", "战斗组", "SDK组"]) == "赛季组"
+
+    config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: FakeFeishuClient())
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases" / "系统组").mkdir(parents=True)
+    (kb_root / "cases" / "赛季组").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root, public_url="http://10.27.0.36:8090")
+    server._sync_entry_pages(kb_root / "site")
+    assert (kb_root / "site" / "audit-confirm.html").is_file()
+
+    def fake_ldap(**kwargs):
+        assert kwargs.get("password") == "ok"
+        return {"username": "shentao", "display_name": "沈涛(shentao)", "cn": "沈涛", "department": "测试"}
+
+    auth = server.ad_auth.AuthManager(tmp_path / "auth", groups_fn=kb.groups, ldap_fn=fake_ldap)
+
+    with TestClient(create_app(config_path)) as gw_client:
+        gw_client.post("/internal/team-kb/nightly-report", headers=gw_headers, json={
+            "report_id": "audit-jks-1",
+            "window_start": 100,
+            "window_end": 200,
+            "model": "m",
+            "raw_count": 3,
+            "items": [
+                {"norm_question": "q1", "question": "问题一", "hit_count": 1, "category": "gap", "suggested_group": "系统组"},
+                {"norm_question": "q2", "question": "问题二", "hit_count": 1, "category": "gap", "suggested_group": "系统组"},
+                {"norm_question": "q3", "question": "问题三", "hit_count": 1, "category": "gap", "suggested_group": "赛季组"},
+            ],
+        })
+
+        def gw_bridge(method, path, payload=None):
+            if method == "GET":
+                r = gw_client.get(path, headers=gw_headers)
+            else:
+                r = gw_client.post(path, headers=gw_headers, json=payload or {})
+            assert r.status_code < 400, r.text
+            return r.json()
+
+        class FakeSync:
+            def __init__(self):
+                self.woken = 0
+            def wake(self):
+                self.woken += 1
+
+        sync_spy = FakeSync()
+        monkeypatch.setattr(server.Handler, "kb", kb)
+        monkeypatch.setattr(server.Handler, "auth", auth)
+        monkeypatch.setattr(server.Handler, "gateway_call", staticmethod(gw_bridge))
+        monkeypatch.setattr(server.Handler, "sync", sync_spy)
+        monkeypatch.setattr(server.KnowledgeBase, "_git_commit", lambda self, *a, **kw: None)
+
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+        def call(method, path, payload=None):
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read())
+
+        try:
+            with urllib.request.urlopen(base + "/audit-confirm.html", timeout=5) as resp:
+                assert resp.status == 200 and "夜间巡检人工确认与补充" in resp.read().decode("utf-8")
+
+            st, denied = call("GET", "/api/audit/items")
+            assert st == 401
+
+            st, login = call("POST", "/api/auth/login", {"username": "shentao", "password": "ok", "group": "系统组"})
+            assert st == 200 and login["user"]["name"] == "沈涛"
+
+            st, data = call("GET", "/api/audit/items")
+            assert st == 200 and data["ok"] is True and len(data["items"]) == 3
+            items_by_q = {it["question"]: it for it in data["items"]}
+
+            # Mode 1: text_archive -> directly resolved, zero files in cases/ or pending/.
+            st, res1 = call("POST", f"/api/audit/items/{items_by_q['问题一']['item_id']}/confirm", {
+                "mode": "text_archive",
+                "canonical_question": "问题一标准问法",
+                "answer": "直接归档标准答案",
+            })
+            assert st == 200 and res1["ok"] is True and res1["item"]["status"] == "resolved"
+            assert not list((kb_root / "cases").rglob("*.md"))
+
+            # Mode 2: doc_draft -> held in pending/, item status becomes reviewing, NOT committed to cases/.
+            st, res2 = call("POST", f"/api/audit/items/{items_by_q['问题二']['item_id']}/confirm", {
+                "mode": "doc_draft",
+                "canonical_question": "问题二标准问法",
+                "answer": "需要管理员审核进库的规则说明。",
+            })
+            assert st == 200 and res2["ok"] is True and res2["item"]["status"] == "reviewing"
+            assert res2["upload"]["files"][0]["status"] == "held"
+            assert res2["item"]["review_id"] == res2["upload"]["files"][0]["review_id"]
+            assert not list((kb_root / "cases").rglob("*.md"))
+
+            # Mode 3: upload_review -> real .md upload held in pending/, item status becomes reviewing.
+            md_body = "# 问题三补充\n\n## 开启条件\n- 霸业阶段三开启\n".encode("utf-8")
+            st, res3 = call("POST", f"/api/audit/items/{items_by_q['问题三']['item_id']}/confirm", {
+                "mode": "upload_review",
+                "allow_cross_group": True,
+                "group": "赛季组",
+                "files": [{"name": "问题三.md", "content": base64.b64encode(md_body).decode("ascii")}],
+            })
+            assert st == 200 and res3["ok"] is True and res3["item"]["status"] == "reviewing"
+            assert res3["item"]["submitted_by"] == "沈涛"
+            assert sync_spy.woken >= 3
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

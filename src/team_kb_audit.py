@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+import csv
+import io
 import json
 from pathlib import Path
 import re
@@ -13,7 +15,8 @@ from .operation_message import _lark_md_safe, mask_sensitive_operation_data
 from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
 
 AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous"})
-AUDIT_ITEM_STATUSES = frozenset({"open", "resolved", "dismissed"})
+AUDIT_ITEM_STATUSES = frozenset({"open", "reviewing", "resolved", "dismissed"})
+_CONFIRM_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+(?:/[^\s<>\"']*)?$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 CHAT_SPLIT_RE = re.compile(r"[\s,，;；]+")
 
@@ -39,21 +42,31 @@ def parse_chat_ids(raw: Any) -> list[str]:
     return deduped
 
 
-def build_nightly_report_card(saved: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, object]:
+def build_nightly_report_card(
+    saved: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    group_name: str = "",
+    confirm_url: str = "",
+) -> dict[str, object]:
     """Build a concise Feishu interactive card summarizing a nightly Team KB gap audit."""
     summary = saved.get("summary") or {}
-    gap_count = int(summary.get("gap") or 0)
-    retrieved_count = int(summary.get("retrieved") or 0)
-    ambiguous_count = int(summary.get("ambiguous") or 0)
-    total_hits = int(summary.get("total_hits") or 0)
     report_id = str(saved.get("report_id") or "")
+
+    scoped = [
+        it for it in items
+        if it.get("category") in ("gap", "retrieved")
+        and (not group_name or str(it.get("suggested_group") or "") == group_name)
+    ]
+    scoped.sort(key=lambda it: (-int(it.get("hit_count") or 1), 0 if it.get("category") == "gap" else 1))
+    gap_count = sum(1 for it in scoped if it.get("category") == "gap") if group_name else int(summary.get("gap") or 0)
+    retrieved_count = sum(1 for it in scoped if it.get("category") == "retrieved") if group_name else int(summary.get("retrieved") or 0)
+    ambiguous_count = 0 if group_name else int(summary.get("ambiguous") or 0)
+    total_hits = sum(int(it.get("hit_count") or 1) for it in scoped) if group_name else int(summary.get("total_hits") or 0)
     template = "orange" if gap_count > 0 else "turquoise"
 
-    actionable = [it for it in items if it.get("category") in ("gap", "retrieved")]
-    actionable.sort(key=lambda it: (-int(it.get("hit_count") or 1), 0 if it.get("category") == "gap" else 1))
-
     lines: list[str] = []
-    for it in actionable[:6]:
+    for it in scoped[:6]:
         cat = it.get("category")
         label = "缺失资料" if cat == "gap" else ("已补卡提权" if it.get("card_updated") else "已找到")
         hits = int(it.get("hit_count") or 1)
@@ -65,24 +78,46 @@ def build_nightly_report_card(saved: dict[str, Any], items: list[dict[str, Any]]
         elif it.get("matched_paths"):
             extra = f"（命中：{it['matched_paths'][0]}）"
         lines.append(f"- **[{label}]** {question}（触发 {hits} 次）{extra}")
-    if len(actionable) > 6:
-        lines.append(f"- ……其余 {len(actionable) - 6} 项请到管理后台查看")
+    if len(scoped) > 6:
+        lines.append(f"- ……其余 {len(scoped) - 6} 项请点击下方按钮前往确认页查看")
 
     detail = "\n".join(lines) if lines else "暂无待处理项。"
-    summary_line = (
-        f"巡检报告 {report_id}：缺失 {gap_count} 项 · 已找到/补卡 {retrieved_count} 项"
-        f" · 残缺问法 {ambiguous_count} 项（累计触发 {total_hits} 次）"
-    )
+    if group_name:
+        summary_line = f"{group_name} 巡检报告 {report_id}：待确认缺失 {gap_count} 项（累计触发 {total_hits} 次）"
+        title = f"🌙 知识库夜间巡检 · {group_name}"
+        note_text = "请仅在公司内网点击按钮直达对应条目，可上传事实文档或直接填写标准答案。"
+    else:
+        summary_line = (
+            f"巡检报告 {report_id}：缺失 {gap_count} 项 · 已找到/补卡 {retrieved_count} 项"
+            f" · 残缺问法 {ambiguous_count} 项（累计触发 {total_hits} 次）"
+        )
+        title = "🌙 知识库夜间巡检日报"
+        note_text = "可在 Gateway 后台「夜间巡检」审核，或点击内网按钮由各组直接补充文档/文本答案。"
+
+    elements: list[dict[str, object]] = [
+        {"tag": "div", "text": {"tag": "plain_text", "content": mask_sensitive_operation_data(summary_line)}},
+        {"tag": "hr"},
+        {"tag": "div", "text": {"tag": "lark_md", "content": _lark_md_safe(mask_sensitive_operation_data(detail))}},
+    ]
+    clean_url = str(confirm_url or "").strip()
+    if clean_url and _CONFIRM_URL_RE.fullmatch(clean_url):
+        elements.append({
+            "tag": "action",
+            "actions": [{
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": f"打开内网确认页（{group_name or '全部'}）"},
+                "type": "primary",
+                "url": clean_url,
+            }],
+        })
+    elements.extend([
+        {"tag": "hr"},
+        {"tag": "note", "elements": [{"tag": "plain_text", "content": note_text}]},
+    ])
     return {
         "config": {"wide_screen_mode": True},
-        "header": {"template": template, "title": {"tag": "plain_text", "content": "🌙 知识库夜间巡检日报"}},
-        "elements": [
-            {"tag": "div", "text": {"tag": "plain_text", "content": mask_sensitive_operation_data(summary_line)}},
-            {"tag": "hr"},
-            {"tag": "div", "text": {"tag": "lark_md", "content": _lark_md_safe(mask_sensitive_operation_data(detail))}},
-            {"tag": "hr"},
-            {"tag": "note", "elements": [{"tag": "plain_text", "content": "请前往 Gateway 管理后台「夜间巡检」标签页审核采纳候选回答或补充缺失文档。"}]},
-        ],
+        "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
+        "elements": elements,
     }
 
 
@@ -125,6 +160,9 @@ class TeamKbAuditStore:
                     card_updated INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'open',
                     archive_id INTEGER NOT NULL DEFAULT 0,
+                    review_id TEXT NOT NULL DEFAULT '',
+                    submitted_by TEXT NOT NULL DEFAULT '',
+                    submitted_mode TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
@@ -136,6 +174,14 @@ class TeamKbAuditStore:
                 );
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_audit_items)")}
+            for col, col_def in (
+                ("review_id", "TEXT NOT NULL DEFAULT ''"),
+                ("submitted_by", "TEXT NOT NULL DEFAULT ''"),
+                ("submitted_mode", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE team_kb_audit_items ADD COLUMN {col} {col_def}")
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -769,6 +815,148 @@ class TeamKbAuditStore:
                 )
         return {"item_id": int(item_id), "status": new_status, "archive_id": archive_id}
 
+    def list_for_confirm(self, *, limit: int = 200) -> dict[str, Any]:
+        """Return latest report summary plus all latest-report and still-active items for intranet triage."""
+        with closing(self._connect()) as conn:
+            rep = conn.execute("SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC LIMIT 1").fetchone()
+            if rep is None:
+                return {"report": None, "items": []}
+            report = {
+                "report_id": rep["report_id"],
+                "run_at": int(rep["run_at"]),
+                "window_start": int(rep["window_start"]),
+                "window_end": int(rep["window_end"]),
+                "model": rep["model"],
+                "raw_count": int(rep["raw_count"]),
+                "cluster_count": int(rep["cluster_count"]),
+                "summary": json.loads(rep["summary_json"] or "{}"),
+            }
+            rows = conn.execute(
+                "SELECT * FROM team_kb_audit_items "
+                "WHERE report_id = ? OR status IN ('open', 'reviewing') "
+                "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewing' THEN 1 ELSE 2 END, "
+                "hit_count DESC, item_id DESC LIMIT ?",
+                (rep["report_id"], max(1, min(int(limit), 500))),
+            ).fetchall()
+            items = [self._row_to_item(row) for row in rows]
+        return {"report": report, "items": items}
+
+    def confirm_item(
+        self,
+        item_id: int,
+        *,
+        mode: str,
+        qa_store: Optional[QaStore] = None,
+        answer: str = "",
+        canonical_question: str = "",
+        review_id: str = "",
+        operator: str = "",
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Record an intranet confirmation (text_archive or upload_review) against one audit item."""
+        ts = int(time.time()) if now is None else int(now)
+        clean_op = str(operator or "").strip()[:100]
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM team_kb_audit_items WHERE item_id = ?", (int(item_id),)).fetchone()
+            if row is None:
+                raise AuditError("audit item not found")
+            item = self._row_to_item(row)
+            archive_id = int(item["archive_id"] or 0)
+            clean_rev = str(review_id or "").strip()[:80]
+            if mode == "text_archive":
+                if qa_store is None:
+                    raise AuditError("qa_store unavailable")
+                clean_answer = str(answer or "").strip()[:3000]
+                if not clean_answer:
+                    raise AuditError("文本答案不能为空")
+                q_text = (str(canonical_question or "").strip() or item["question"])[:300]
+                scripts = ", ".join(Path(p).stem for p in item["matched_paths"])[:300]
+                archive_id = qa_store.add_archive(
+                    source_message_id="",
+                    canonical_question=q_text,
+                    answer=clean_answer,
+                    category=TEAM_KB_CATEGORY,
+                    keywords="",
+                    scripts=scripts,
+                    catalog_digest="",
+                    operator=clean_op or "intranet-audit",
+                    domain=DOMAIN_TEAM_KB,
+                    now=ts,
+                )
+                new_status = "resolved"
+                clean_rev = ""
+            elif mode == "upload_review":
+                new_status = "reviewing" if clean_rev else "resolved"
+            else:
+                raise AuditError("unknown confirm mode")
+            with conn:
+                conn.execute(
+                    "UPDATE team_kb_audit_items SET status = ?, archive_id = ?, review_id = ?, "
+                    "submitted_by = ?, submitted_mode = ?, updated_at = ? WHERE item_id = ?",
+                    (new_status, archive_id, clean_rev, clean_op, mode, ts, int(item_id)),
+                )
+            updated = conn.execute("SELECT * FROM team_kb_audit_items WHERE item_id = ?", (int(item_id),)).fetchone()
+        return self._row_to_item(updated)
+
+    def on_review_applied(self, review_id: str, *, action: str, ok: bool, now: Optional[int] = None) -> int:
+        """Close or reopen linked audit items once an uploaded supplement is approved or rejected."""
+        clean_id = str(review_id or "").strip()
+        if not clean_id or not ok:
+            return 0
+        ts = int(time.time()) if now is None else int(now)
+        with closing(self._connect()) as conn, conn:
+            if action == "approve":
+                cur = conn.execute(
+                    "UPDATE team_kb_audit_items SET status = 'resolved', updated_at = ? "
+                    "WHERE review_id = ? AND status = 'reviewing'",
+                    (ts, clean_id),
+                )
+                return cur.rowcount
+            if action == "reject":
+                cur = conn.execute(
+                    "UPDATE team_kb_audit_items SET status = 'open', review_id = '', submitted_by = '', "
+                    "submitted_mode = '', updated_at = ? WHERE review_id = ? AND status = 'reviewing'",
+                    (ts, clean_id),
+                )
+                return cur.rowcount
+        return 0
+
+    def export_report(self, *, status: Optional[str] = None, fmt: str = "csv") -> tuple[str, str, str]:
+        data = self.latest_report(status=status if status in AUDIT_ITEM_STATUSES else None, limit=500, offset=0)
+        report = data.get("report")
+        report_id = (report or {}).get("report_id") or "empty"
+        items = data.get("items") or []
+        if fmt == "md":
+            lines = [f"# 知识库夜间巡检结果（{report_id}）", ""]
+            if report:
+                s = report.get("summary") or {}
+                lines.append(f"模型：`{report.get('model') or '-'}` ｜ 缺失 {s.get('gap', 0)} · 补卡 {s.get('retrieved', 0)} · 残缺 {s.get('ambiguous', 0)}")
+                lines.append("")
+            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | AI 诊断 | 提交人 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for it in items:
+                row_cells = [
+                    str(it["item_id"]), it["status"], it["category"], str(it["hit_count"]),
+                    it["suggested_group"] or "-", it["suggested_owner"] or "-",
+                    it["question"].replace("|", "/").replace("\n", " "),
+                    it["diagnosis"].replace("|", "/").replace("\n", " "),
+                    it["submitted_by"] or "-",
+                ]
+                lines.append("| " + " | ".join(row_cells) + " |")
+            return "\n".join(lines) + "\n", "text/markdown; charset=utf-8", f"nightly-audit-{report_id}.md"
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "建议分组", "建议负责人", "问题", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID"])
+        for it in items:
+            writer.writerow([
+                it["item_id"], it["report_id"], it["status"], it["category"], it["hit_count"],
+                it["failure_types"], it["suggested_group"], it["suggested_owner"],
+                it["question"], it["diagnosis"], ", ".join(it["matched_paths"]),
+                it["draft_answer"], it["submitted_by"], it["submitted_mode"], it["review_id"],
+            ])
+        return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"nightly-audit-{report_id}.csv"
+
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -787,6 +975,9 @@ class TeamKbAuditStore:
             "card_updated": bool(row["card_updated"]),
             "status": row["status"],
             "archive_id": int(row["archive_id"] or 0),
+            "review_id": str(row["review_id"] or "") if "review_id" in row.keys() else "",
+            "submitted_by": str(row["submitted_by"] or "") if "submitted_by" in row.keys() else "",
+            "submitted_mode": str(row["submitted_mode"] or "") if "submitted_mode" in row.keys() else "",
             "created_at": int(row["created_at"]),
             "updated_at": int(row["updated_at"]),
         }

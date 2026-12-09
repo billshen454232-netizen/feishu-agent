@@ -170,6 +170,11 @@ class TeamKbReviewStore:
         return [{"id": row["review_id"], "action": "approve" if row["status"] == REVIEW_APPROVED else "reject",
                  "operator": row["decided_by"], "note": row["note"]} for row in rows]
 
+    def review_status(self, review_id: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT status FROM team_kb_reviews WHERE review_id = ?", (review_id,)).fetchone()
+        return str(row["status"]) if row else ""
+
     def mark_applied(self, review_id: str, *, ok: bool, message: str, now: Optional[int] = None) -> bool:
         timestamp = int(time.time()) if now is None else now
         with self._connect() as conn:

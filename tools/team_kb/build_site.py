@@ -18,9 +18,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-GROUP_ORDER = ["系统组", "赛季组", "国服"]
+GROUP_ORDER = ["系统组", "赛季组", "战斗组", "SDK组", "运维/开服组"]
 CARD_FIELDS = ("功能名", "一句话", "简介", "测试关注点", "关键词", "典型问题")
-KEEP_IN_SITE = {"_assets", "index.html", "upload.html", ".nojekyll"}
+KEEP_IN_SITE = {"_assets", "index.html", "upload.html", "audit-confirm.html", ".nojekyll"}
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]")  # Obsidian [[page#heading|label]]
 
 

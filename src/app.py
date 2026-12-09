@@ -12,6 +12,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, Header, HTTPException, Response
 
@@ -275,7 +276,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             app, config, job_store, job_processor, route_store, executable_contracts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
             team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
-            team_kb_model_broker=team_kb_model_broker,
+            team_kb_model_broker=team_kb_model_broker, report_store=report_store,
         )
         if duty_queries is not None:
             _add_duty_routes(app, duty_queries)
@@ -505,6 +506,7 @@ def _add_gateway_worker_routes(
     qa_store: Optional[QaStore] = None,
     team_kb_audit: Optional[TeamKbAuditStore] = None,
     team_kb_model_broker: Optional[_TeamKbModelBroker] = None,
+    report_store: Optional[ExecutionReportStore] = None,
 ) -> None:
     """Expose a minimal authenticated pull protocol for the intranet worker."""
     delivered_followups: set[str] = set()
@@ -687,9 +689,14 @@ def _add_gateway_worker_routes(
         x_feishu_worker_id: Optional[str] = Header(default=None),
     ) -> dict[str, str]:
         store = require_team_kb(authorization, x_feishu_worker_id)
-        if not store.mark_applied(review_id, ok=bool(payload.get("ok")), message=str(payload.get("message") or "")):
+        ok = bool(payload.get("ok"))
+        status_before = store.review_status(review_id)
+        if not store.mark_applied(review_id, ok=ok, message=str(payload.get("message") or "")):
             raise HTTPException(status_code=404, detail="review not found or not decided")
-        logger.warning("team kb review applied id=%s ok=%s", review_id, bool(payload.get("ok")))
+        if team_kb_audit is not None and status_before in ("approved", "rejected"):
+            action = "approve" if status_before == "approved" else "reject"
+            team_kb_audit.on_review_applied(review_id, action=action, ok=ok)
+        logger.warning("team kb review applied id=%s ok=%s", review_id, ok)
         return {"status": "ok"}
 
     # Feishu questions for the team knowledge base: the team-kb service long-polls and answers (design §5).
@@ -872,8 +879,13 @@ def _add_gateway_worker_routes(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         logger.warning("team kb nightly report saved id=%s summary=%s", saved["report_id"], saved["summary"])
         summary = saved.get("summary") or {}
+        public_url = str(payload.get("public_url") or "").strip().rstrip("/")
+        if public_url and not public_url.startswith(("http://", "https://")):
+            public_url = ""
+        base_confirm = f"{public_url}/audit-confirm.html" if public_url else ""
         send_card = getattr(feishu_client, "send_card", None)
         if send_card is not None and (int(summary.get("gap") or 0) > 0 or int(summary.get("retrieved") or 0) > 0):
+            report_items = team_kb_audit.report_items(saved["report_id"], limit=200)
             chat_ids = list(team_kb_audit.get_notify_chats())
             env_raw = os.getenv("FEISHU_TEAM_KB_AUDIT_CHAT_IDS", "").strip()
             if env_raw:
@@ -883,18 +895,80 @@ def _add_gateway_worker_routes(
                             chat_ids.append(cid)
                 except AuditError as exc:
                     logger.warning("invalid FEISHU_TEAM_KB_AUDIT_CHAT_IDS: %s", exc)
+            notified: list[str] = []
+            # 1) Send group-targeted cards with deep links to configured wiki_group_hints chats.
+            rstore = report_store if report_store is not None else getattr(job_processor, "_report_store", None)
+            group_hints = rstore.wiki_group_hints() if rstore is not None else {}
+            chats_by_group: dict[str, list[str]] = {}
+            for cid, grp in group_hints.items():
+                if grp:
+                    chats_by_group.setdefault(grp, []).append(cid)
+            for grp, grp_cids in chats_by_group.items():
+                grp_items = [
+                    it for it in report_items
+                    if it.get("category") in ("gap", "retrieved") and str(it.get("suggested_group") or "") == grp
+                ]
+                if not grp_items:
+                    continue
+                grp_url = f"{base_confirm}#group={quote(grp)}" if base_confirm else ""
+                grp_card = build_nightly_report_card(saved, report_items, group_name=grp, confirm_url=grp_url)
+                for cid in grp_cids:
+                    try:
+                        await send_card(cid, grp_card)
+                        if cid not in notified:
+                            notified.append(cid)
+                    except Exception as exc:
+                        logger.warning("failed to push group audit card to chat=%s group=%s: %s", cid, grp, exc)
+            # 2) Send overall summary card to configured notify_chats.
             if chat_ids:
-                report_items = team_kb_audit.report_items(saved["report_id"], limit=20)
-                card = build_nightly_report_card(saved, report_items)
-                notified: list[str] = []
+                card = build_nightly_report_card(saved, report_items, confirm_url=base_confirm)
                 for cid in chat_ids:
                     try:
                         await send_card(cid, card)
-                        notified.append(cid)
+                        if cid not in notified:
+                            notified.append(cid)
                     except Exception as exc:
                         logger.warning("failed to push nightly audit card to chat=%s: %s", cid, exc)
+            if notified:
                 saved["notified_chats"] = notified
         return saved
+
+    @app.get("/internal/team-kb/audit/items", include_in_schema=False)
+    async def get_internal_audit_items(
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Allow the intranet JKS confirmation page to display current audit items."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"report": None, "items": []}
+        return team_kb_audit.list_for_confirm()
+
+    @app.post("/internal/team-kb/audit/items/{item_id}/confirm", include_in_schema=False)
+    async def confirm_internal_audit_item(
+        item_id: int,
+        payload: dict[str, Any],
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Record an intranet text answer (qa_archive) or pending review upload for one audit item."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        try:
+            item = team_kb_audit.confirm_item(
+                item_id,
+                mode=str(payload.get("mode") or ""),
+                qa_store=qa_store,
+                answer=str(payload.get("answer") or ""),
+                canonical_question=str(payload.get("canonical_question") or ""),
+                review_id=str(payload.get("review_id") or ""),
+                operator=str(payload.get("operator") or ""),
+            )
+        except AuditError as exc:
+            detail = str(exc)
+            raise HTTPException(status_code=404 if detail == "audit item not found" else 400, detail=detail) from exc
+        return {"ok": True, "item": item}
 
     @app.post("/internal/team-kb/questions/{question_id}/answer", include_in_schema=False)
     async def answer_team_kb_question(

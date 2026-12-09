@@ -419,6 +419,18 @@ def create_admin_app(
         page, page_size = _paging(page, page_size)
         return team_kb_audit.latest_report(status=status, limit=page_size, offset=(page - 1) * page_size)
 
+    @app.get("/api/team-kb/audit/export")
+    async def export_team_kb_audit(status: Optional[str] = None, format: str = "csv") -> Response:
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        fmt = "md" if format == "md" else "csv"
+        content, media_type, filename = team_kb_audit.export_report(status=status, fmt=fmt)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     @app.post("/api/team-kb/audit/run-now")
     async def request_team_kb_audit_run(request: Request) -> dict[str, Any]:
         if team_kb_audit is None:
@@ -1391,6 +1403,7 @@ const EMPTY = {
   "kbbackup:snapshots": ["还没有快照记录。", "每天凌晨 03:00 会自动创建完整快照，也可点击上方按钮立即备份。"],
   "kbbackup:commits": ["暂无原文库上传提交记录。", ""],
   "audit:open": ["没有待处理的夜间巡检缺口。", "每天 20:00 会自动扫描当日超时失败和 👎 问答；也可点上方「立即巡检」触发。"],
+  "audit:reviewing": ["没有待审核的巡检补充文档。", "组员在内网确认页上传补充文档后，条目会暂时停在这里等待放行。"],
   "audit:resolved": ["还没有已处理的巡检项。", ""],
   "audit:dismissed": ["没有已忽略的巡检项。", ""],
 };
@@ -1398,7 +1411,7 @@ const QA_FILTERS = [["pending", "待评审"], ["unsatisfied", "不满意"], ["im
 const FIX_FILTERS = [["pending", "待处理"], ["accepted", "已采纳"], ["applied", "已回写"], ["ignored", "已忽略"]];
 const KB_FILTERS = [["pending", "待审核"], ["approved", "已通过"], ["rejected", "已拒绝"]];
 const KB_BACKUP_FILTERS = [["snapshots", "每日与应急快照"], ["commits", "单次上传撤回"]];
-const AUDIT_FILTERS = [["open", "待处理"], ["resolved", "已处理"], ["dismissed", "已忽略"]];
+const AUDIT_FILTERS = [["open", "待处理"], ["reviewing", "待审核"], ["resolved", "已处理"], ["dismissed", "已忽略"]];
 const CATEGORIES = ["开服", "关服", "清档", "合服", "热更", "配置", "查询", "通用", "知识库"];
 const TABS = ["candidate", "verified", "executions", "qa", "docfix", "teamkb", "audit", "kbbackup"];
 const DEFAULT_FILTER = { qa: "pending", docfix: "pending", teamkb: "pending", audit: "open", kbbackup: "snapshots" };
@@ -2003,7 +2016,11 @@ function renderAudit(data) {
     <span class="hint">${rep
       ? `最近巡检：${fmt(rep.run_at)} · 模型 ${esc(rep.model || "–")} · 缺失 ${s.gap || 0} / 补卡 ${s.retrieved || 0} / 残缺 ${s.ambiguous || 0}`
       : "尚未产生巡检报告。"}${data.run_requested ? "（已排队等待内网执行…）" : ""}</span>
-    <button class="btn primary" data-audit-run="1" ${data.run_requested ? "disabled" : ""}>${data.run_requested ? "已请求巡检…" : "立即执行一次巡检"}</button>
+    <span style="display:flex;gap:6px;flex-wrap:wrap">
+      <a class="btn" href="/api/team-kb/audit/export?status=${encodeURIComponent(state.filter)}&format=csv">导出 CSV</a>
+      <a class="btn" href="/api/team-kb/audit/export?status=${encodeURIComponent(state.filter)}&format=md">导出 MD</a>
+      <button class="btn primary" data-audit-run="1" ${data.run_requested ? "disabled" : ""}>${data.run_requested ? "已请求巡检…" : "立即执行一次巡检"}</button>
+    </span>
   </div>
   <div class="row-actions" style="align-items:center;gap:8px;margin-bottom:12px">
     <span class="hint">日报飞书推送群 ID：</span>
@@ -2030,6 +2047,7 @@ function renderAudit(data) {
           <div><dt>累计触发</dt><dd>${it.hit_count} 次</dd></div>
           <div><dt>类型</dt><dd>${esc(it.failure_types || "–")}</dd></div>
           ${it.suggested_group ? `<div><dt>建议归属</dt><dd>${esc(it.suggested_group)}${it.suggested_owner ? " · " + esc(it.suggested_owner) : ""}</dd></div>` : ""}
+          ${it.submitted_by ? `<div><dt>内网提交</dt><dd>${esc(it.submitted_by)}${it.review_id ? ` · ${esc(it.review_id)}` : ""}</dd></div>` : ""}
         </dl>
       </div>
       ${it.diagnosis ? `<p class="reason">${esc(it.diagnosis)}</p>` : ""}

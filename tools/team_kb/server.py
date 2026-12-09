@@ -27,7 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlparse, urlsplit
 from urllib.request import Request, urlopen
@@ -48,7 +48,26 @@ import table_qa  # noqa: E402
 
 logger = logging.getLogger("team-kb")
 
-ENTRY_PAGES = {"/": "index.html", "/index.html": "index.html", "/upload.html": "upload.html"}
+ENTRY_PAGES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/upload.html": "upload.html",
+    "/audit-confirm.html": "audit-confirm.html",
+}
+
+
+def _sync_entry_pages(site: Path) -> None:
+    """Keep static entry HTML pages inside <kb_root>/site synchronized for nginx static serving."""
+    site.mkdir(parents=True, exist_ok=True)
+    src_dir = Path(__file__).resolve().parent
+    for filename in sorted(set(ENTRY_PAGES.values())):
+        src = src_dir / filename
+        if not src.is_file():
+            continue
+        dst = site / filename
+        data = src.read_bytes()
+        if not dst.is_file() or dst.read_bytes() != data:
+            dst.write_bytes(data)
 DEFAULT_GROUPS = ("系统组", "赛季组", "国服", "其他")
 GROUP_NAME = re.compile(r"[0-9A-Za-z_·一-龥][0-9A-Za-z_·一-龥 -]{0,19}")
 NAME = re.compile(r"^[0-9A-Za-z_·一-龥]{1,20}$")
@@ -1204,6 +1223,8 @@ def _save_import_state(folder: Path, state: Dict) -> None:
 class Handler(BaseHTTPRequestHandler):
     kb: Optional[KnowledgeBase] = None
     auth: Optional[ad_auth.AuthManager] = None
+    gateway_call: Optional[Callable[..., Any]] = None
+    sync: Optional["GatewaySync"] = None
 
     def log_message(self, fmt: str, *args) -> None:  # one line per request in journald
         logger.info("%s %s", self.address_string(), fmt % args)
@@ -1284,6 +1305,26 @@ class Handler(BaseHTTPRequestHandler):
             result = self.kb.index.search(query)
             result["ms"] = round((time.perf_counter() - started) * 1000, 1)
             return self._json(200, result)
+        if url.path == "/api/audit/items":
+            if self.auth is not None:
+                session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+                if session is None:
+                    return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录后再查看夜间巡检待确认"})
+            if self.gateway_call is None:
+                return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法读取夜间巡检条目"})
+            try:
+                data = dict(self.gateway_call("GET", "/internal/team-kb/audit/items") or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("fetch audit items failed: %s", exc)
+                return self._json(502, {"ok": False, "error": f"读取网关巡检条目失败：{exc}"})
+            try:
+                groups = list(self.kb.groups())
+            except ValueError:
+                groups = []
+            data["ok"] = True
+            data["groups"] = groups
+            data["public_url"] = self.kb.public_url
+            return self._json(200, data)
         return self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -1317,6 +1358,9 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True},
                 headers={"Set-Cookie": f"{ad_auth.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
             )
+        audit_confirm = re.fullmatch(r"/api/audit/items/([0-9]+)/confirm", path)
+        if audit_confirm:
+            return self._confirm_audit_item(int(audit_confirm[1]))
         if path != "/api/upload":
             return self._json(404, {"error": "not found"})
         session = None
@@ -1327,12 +1371,7 @@ class Handler(BaseHTTPRequestHandler):
         payload, err = self._read_json_body(MAX_BODY_BYTES)
         if err is not None:
             return self._json(err[0], {"ok": False, "errors": err[1]["errors"]})
-        if session is not None:
-            payload["uploader"] = session["name"]
-            if session.get("group") and not payload.get("allow_cross_group"):
-                payload["group"] = session["group"]
-            if not str(payload.get("owner") or "").strip():
-                payload["owner"] = session["name"]
+        self._apply_upload_session(payload, session)
         try:
             result = self.kb.upload(payload)
         except Exception:  # noqa: BLE001
@@ -1341,6 +1380,137 @@ class Handler(BaseHTTPRequestHandler):
         logger.warning("upload uploader=%s files=%s", payload.get("uploader"),
                        [(f["name"], f["status"]) for f in result.get("files", [])])
         return self._json(200, result)
+
+    @staticmethod
+    def _apply_upload_session(payload: Dict, session: Optional[Dict]) -> None:
+        if session is not None:
+            payload["uploader"] = session["name"]
+            if session.get("group") and not payload.get("allow_cross_group"):
+                payload["group"] = session["group"]
+            if not str(payload.get("owner") or "").strip():
+                payload["owner"] = session["name"]
+
+    def _confirm_audit_item(self, item_id: int) -> None:
+        session = None
+        if self.auth is not None:
+            session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+            if session is None:
+                return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录后再提交确认"})
+        if self.gateway_call is None:
+            return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法保存巡检确认"})
+        payload, err = self._read_json_body(MAX_BODY_BYTES)
+        if err is not None:
+            return self._json(err[0], {"ok": False, "error": err[1]["error"]})
+
+        mode = str(payload.get("mode") or "").strip()
+        operator = (session["name"] if session else str(payload.get("operator") or "").strip()) or "管理员"
+
+        if mode == "text_archive":
+            answer = str(payload.get("answer") or "").strip()
+            if not answer:
+                return self._json(400, {"ok": False, "error": "请填写标准答案后再提交归档"})
+            try:
+                res = self.gateway_call(
+                    "POST",
+                    f"/internal/team-kb/audit/items/{item_id}/confirm",
+                    {
+                        "mode": "text_archive",
+                        "answer": answer,
+                        "canonical_question": str(payload.get("canonical_question") or "").strip(),
+                        "operator": operator,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("audit confirm text_archive failed item=%s: %s", item_id, exc)
+                return self._json(502, {"ok": False, "error": f"提交网关归档失败：{exc}"})
+            if self.sync is not None:
+                self.sync.wake()
+            return self._json(200, res)
+
+        if mode not in ("doc_draft", "upload_review"):
+            return self._json(400, {"ok": False, "error": "不支持的确认模式"})
+
+        if mode == "doc_draft":
+            answer = str(payload.get("answer") or "").strip()
+            if not answer:
+                return self._json(400, {"ok": False, "error": "请填写事实说明或答案后再生成文档"})
+            title = str(payload.get("title") or payload.get("canonical_question") or f"巡检补充_{item_id}").strip()
+            title_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip(" .")[:40] or f"巡检补充_{item_id}"
+            canonical_q = str(payload.get("canonical_question") or title).strip()
+            group_label = str(payload.get("group") or (session.get("group") if session else "") or "").strip()
+            draft_md = (
+                f"# {title}\n\n"
+                f"## 对应问题\n{canonical_q}\n\n"
+                f"## 事实结论（夜间巡检人工确认）\n{answer}\n"
+            )
+            upload_payload: Dict[str, Any] = {
+                "uploader": operator,
+                "group": group_label,
+                "owner": str(payload.get("owner") or "").strip() or operator,
+                "allow_cross_group": bool(payload.get("allow_cross_group")),
+                "files": [{
+                    "name": f"{title_stem}.md",
+                    "content": base64.b64encode(draft_md.encode("utf-8")).decode("ascii"),
+                }],
+            }
+        else:
+            upload_payload = dict(payload)
+            upload_payload.pop("mode", None)
+
+        self._apply_upload_session(upload_payload, session)
+        try:
+            upload_res = self.kb.upload(upload_payload)
+        except Exception:  # noqa: BLE001
+            logger.exception("audit confirm upload failed item=%s", item_id)
+            return self._json(500, {"ok": False, "error": "文档上传处理失败，请联系管理员"})
+
+        if not upload_res.get("ok"):
+            return self._json(400, {
+                "ok": False,
+                "error": "；".join(upload_res.get("errors") or ["文档校验未通过"]),
+                "upload": upload_res,
+            })
+
+        files_out = upload_res.get("files") or []
+        accepted = [f for f in files_out if f.get("status") in ("held", "added", "updated")]
+        if not accepted:
+            details: List[str] = []
+            for f in files_out:
+                details.extend(f.get("reasons") or f.get("warnings") or [f"{f.get('name', '文件')}: {f.get('status', '未入库')}"])
+            return self._json(400, {
+                "ok": False,
+                "error": "；".join(details) or "上传文档未通过入库校验",
+                "upload": upload_res,
+            })
+
+        held_review_id = next((str(f.get("review_id") or "") for f in accepted if f.get("status") == "held" and f.get("review_id")), "")
+        if any(f.get("status") == "held" for f in accepted) and not held_review_id:
+            return self._json(500, {"ok": False, "error": "待审核记录缺少 review_id", "upload": upload_res})
+
+        try:
+            confirm_res = self.gateway_call(
+                "POST",
+                f"/internal/team-kb/audit/items/{item_id}/confirm",
+                {
+                    "mode": "upload_review",
+                    "review_id": held_review_id,
+                    "operator": upload_payload.get("uploader") or operator,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit confirm upload_review gateway call failed item=%s: %s", item_id, exc)
+            return self._json(502, {
+                "ok": False,
+                "error": f"文档已提交审核，但同步巡检状态失败：{exc}",
+                "upload": upload_res,
+            })
+        if self.sync is not None:
+            self.sync.wake()
+        return self._json(200, {
+            "ok": True,
+            "item": confirm_res.get("item"),
+            "upload": upload_res,
+        })
 
     def _advise(self) -> None:
         """Test advice for a TAPD requirement row (excel_to_tapd on this host). nginx only forwards /api/, so
@@ -2124,6 +2294,8 @@ def main() -> None:
         return
     if gateway:
         sync_thread = GatewaySync(kb, *gateway)
+        Handler.gateway_call = lambda method, path, payload=None: gateway_request(*gateway, method, path, payload)
+        Handler.sync = sync_thread
         sync_thread.start()
         ModelTaskPoller(kb, *gateway, sync=sync_thread).start()
         QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()
@@ -2148,6 +2320,7 @@ def main() -> None:
         logger.warning("card generation disabled: no usable --ai-config")
     snapshot_scheduler = None
     if not args.audit_now:
+        _sync_entry_pages(kb.root / "site")
         snapshot_scheduler = snapshots.SnapshotScheduler(kb.snapshots)
         snapshot_scheduler.start()
     try:
