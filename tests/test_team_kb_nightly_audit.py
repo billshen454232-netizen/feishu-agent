@@ -505,7 +505,7 @@ def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, t
     (kb_root / "cases" / "赛季组").mkdir(parents=True)
     kb = server.KnowledgeBase(kb_root, public_url="http://10.27.0.36:8090")
     server._sync_entry_pages(kb_root / "site")
-    assert (kb_root / "site" / "audit-confirm.html").is_file()
+    assert not (kb_root / "site" / "audit-confirm.html").exists()
 
     def fake_ldap(**kwargs):
         assert kwargs.get("password") == "ok"
@@ -564,6 +564,17 @@ def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, t
                 return exc.code, json.loads(exc.read())
 
         try:
+            # Hidden by default when audit_confirm_enabled=False.
+            st, hidden_page = call("GET", "/audit-confirm.html")
+            assert st == 404
+            st, hidden_api = call("GET", "/api/audit/items")
+            assert st == 404
+
+            # Enable explicitly to verify full workflow while feature flag is off in prod.
+            monkeypatch.setattr(server.Handler, "audit_confirm_enabled", True)
+            server._sync_entry_pages(kb_root / "site", include_audit_confirm=True)
+            assert (kb_root / "site" / "audit-confirm.html").is_file()
+
             with urllib.request.urlopen(base + "/audit-confirm.html", timeout=5) as resp:
                 assert resp.status == 200 and "夜间巡检人工确认与补充" in resp.read().decode("utf-8")
 

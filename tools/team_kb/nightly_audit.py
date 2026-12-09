@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -571,12 +572,17 @@ def run_once(
         qa_vectors.clear_failure_cache()
 
     model_label = ", ".join(dict.fromkeys(used_models)) or (model_pool[0]["model"] if model_pool else "")
+    audit_confirm_public = (
+        str(getattr(kb, "public_url", "") or "").rstrip("/")
+        if os.getenv("TEAM_KB_AUDIT_CONFIRM", "").strip() == "1"
+        else ""
+    )
     report_payload = {
         "report_id": f"audit-{datetime.fromtimestamp(ts).strftime('%Y%m%d-%H%M%S')}",
         "window_start": int(queue_data.get("window_start") or 0),
         "window_end": int(queue_data.get("window_end") or ts),
         "model": model_label,
-        "public_url": str(getattr(kb, "public_url", "") or "").rstrip("/"),
+        "public_url": audit_confirm_public,
         "raw_count": len(raw_items),
         "items": report_items,
     }

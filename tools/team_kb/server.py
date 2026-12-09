@@ -56,15 +56,19 @@ ENTRY_PAGES = {
 }
 
 
-def _sync_entry_pages(site: Path) -> None:
+def _sync_entry_pages(site: Path, include_audit_confirm: bool = False) -> None:
     """Keep static entry HTML pages inside <kb_root>/site synchronized for nginx static serving."""
     site.mkdir(parents=True, exist_ok=True)
     src_dir = Path(__file__).resolve().parent
     for filename in sorted(set(ENTRY_PAGES.values())):
+        dst = site / filename
+        if filename == "audit-confirm.html" and not include_audit_confirm:
+            if dst.exists():
+                dst.unlink()
+            continue
         src = src_dir / filename
         if not src.is_file():
             continue
-        dst = site / filename
         data = src.read_bytes()
         if not dst.is_file() or dst.read_bytes() != data:
             dst.write_bytes(data)
@@ -1225,6 +1229,7 @@ class Handler(BaseHTTPRequestHandler):
     auth: Optional[ad_auth.AuthManager] = None
     gateway_call: Optional[Callable[..., Any]] = None
     sync: Optional["GatewaySync"] = None
+    audit_confirm_enabled: bool = False
 
     def _call_gateway(self, method: str, path: str, payload: Optional[Dict] = None) -> Any:
         fn = type(self).__dict__.get("gateway_call")
@@ -1261,6 +1266,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         url = urlparse(self.path)
         if url.path in ENTRY_PAGES:
+            if url.path == "/audit-confirm.html" and not self.audit_confirm_enabled:
+                return self._json(404, {"error": "not found"})
             body = Path(__file__).with_name(ENTRY_PAGES[url.path]).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1314,6 +1321,8 @@ class Handler(BaseHTTPRequestHandler):
             result["ms"] = round((time.perf_counter() - started) * 1000, 1)
             return self._json(200, result)
         if url.path == "/api/audit/items":
+            if not self.audit_confirm_enabled:
+                return self._json(404, {"error": "not found"})
             if self.auth is not None:
                 session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
                 if session is None:
@@ -1368,6 +1377,8 @@ class Handler(BaseHTTPRequestHandler):
             )
         audit_confirm = re.fullmatch(r"/api/audit/items/([0-9]+)/confirm", path)
         if audit_confirm:
+            if not self.audit_confirm_enabled:
+                return self._json(404, {"error": "not found"})
             return self._confirm_audit_item(int(audit_confirm[1]))
         if path != "/api/upload":
             return self._json(404, {"error": "not found"})
@@ -2248,6 +2259,7 @@ def main() -> None:
     parser.add_argument("--ai-config", default="", help="ai.json with the card models (see cards.py); absent = no cards")
     parser.add_argument("--audit-now", action="store_true", help="run one nightly gap audit against Gateway immediately and exit")
     parser.add_argument("--no-auth", action="store_true", help="disable AD login requirement on /api/upload")
+    parser.add_argument("--enable-audit-confirm", action="store_true", help="expose intranet /audit-confirm.html confirmation workflow")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     kb = KnowledgeBase(
@@ -2257,6 +2269,7 @@ def main() -> None:
     )
     kb.index.load()
     Handler.kb = kb
+    Handler.audit_confirm_enabled = bool(args.enable_audit_confirm or os.getenv("TEAM_KB_AUDIT_CONFIRM", "").strip() == "1")
     Handler.auth = None if (args.no_auth or args.audit_now) else ad_auth.AuthManager(kb.root, groups_fn=kb.groups)
     gateway = _gateway_settings(args.agent_config)
     ai = cards.CardAI.from_file(args.ai_config)
@@ -2328,7 +2341,7 @@ def main() -> None:
         logger.warning("card generation disabled: no usable --ai-config")
     snapshot_scheduler = None
     if not args.audit_now:
-        _sync_entry_pages(kb.root / "site")
+        _sync_entry_pages(kb.root / "site", include_audit_confirm=Handler.audit_confirm_enabled)
         snapshot_scheduler = snapshots.SnapshotScheduler(kb.snapshots)
         snapshot_scheduler.start()
     try:

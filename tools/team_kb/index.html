@@ -47,10 +47,7 @@
         upload.className = 'kb-upload'; upload.href = 'upload.html'; upload.textContent = '上传 / 更新资料';
         var anchor = sidebar.querySelector('.app-name');
         sidebar.insertBefore(upload, anchor ? anchor.nextSibling : sidebar.firstChild);
-        var audit = document.createElement('a');
-        audit.className = 'kb-upload'; audit.href = 'audit-confirm.html'; audit.textContent = '夜间巡检待确认';
-        sidebar.insertBefore(audit, upload.nextSibling);
-        sidebar.insertBefore(box, audit.nextSibling);
+        sidebar.insertBefore(box, upload.nextSibling);
         var input = box.querySelector('input'), meta = box.querySelector('.kb-meta'), results = box.querySelector('.kb-results');
         function nav(show) { var n = sidebar.querySelector('.sidebar-nav'); if (n) n.style.display = show ? '' : 'none'; }
         function run() {
