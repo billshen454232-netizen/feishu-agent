@@ -344,6 +344,9 @@
         state.groups.forEach(function (g) { if (ordered.indexOf(g) < 0) ordered.push(g); });
         Object.keys(counts).forEach(function (g) { if (g !== '未分组' && ordered.indexOf(g) < 0) ordered.push(g); });
         if (hasUngrouped) ordered.push('未分组');
+        if (state.selectedGroup !== 'all' && ordered.indexOf(state.selectedGroup) < 0) {
+          state.selectedGroup = 'all';
+        }
 
         var html = '<button type="button" class="pill' + (state.selectedGroup === 'all' ? ' active' : '') + '" data-g="all">全部 (' + items.length + ')</button>';
         ordered.forEach(function (g) {
@@ -376,16 +379,18 @@
         var items = (state.overview && state.overview.feedback_items) || [];
         var openCount = items.filter(function (x) { return x.status !== 'archived'; }).length;
         $('cnt-feedback').textContent = openCount;
-
-        renderGroupPills('fb-group-pills', items, function (x) { return (x.group || '').trim() || '未分组'; });
         $('fb-status').value = state.fbStatus;
 
-        var list = items.filter(function (x) {
-          var g = (x.group || '').trim() || '未分组';
-          if (state.selectedGroup !== 'all' && g !== state.selectedGroup) return false;
+        var statusFiltered = items.filter(function (x) {
           if (state.fbStatus === 'open' && x.status === 'archived') return false;
           if (state.fbStatus === 'archived' && x.status !== 'archived') return false;
           return true;
+        });
+        renderGroupPills('fb-group-pills', statusFiltered, function (x) { return (x.group || '').trim() || '未分组'; });
+
+        var list = statusFiltered.filter(function (x) {
+          var g = (x.group || '').trim() || '未分组';
+          return state.selectedGroup === 'all' || g === state.selectedGroup;
         });
 
         var wrap = $('fb-list');
@@ -433,22 +438,31 @@
         var items = audit.items || [];
         var rep = audit.report;
         var openCount = items.filter(function (x) { return (x.status || 'open') === 'open'; }).length;
-        $('cnt-audit').textContent = openCount;
-
         var revCount = items.filter(function (x) { return x.status === 'reviewing'; }).length;
         var resCount = items.filter(function (x) { return x.status === 'resolved'; }).length;
-        $('audit-summary').innerHTML = [
+        var disCount = items.filter(function (x) { return x.status === 'dismissed'; }).length;
+        var activeCount = openCount + revCount + resCount;
+        $('cnt-audit').textContent = openCount;
+
+        var summaryCards = [
           {k: '巡检批次', v: rep ? rep.report_id : '暂无'},
-          {k: '巡检总数', v: items.length},
+          {k: '有效总数', v: activeCount},
           {k: '待处理', v: openCount},
           {k: '审核中', v: revCount},
           {k: '已解决', v: resCount}
-        ].map(function (c) {
+        ];
+        if (disCount > 0) summaryCards.push({k: '已忽略', v: disCount});
+        $('audit-summary').innerHTML = summaryCards.map(function (c) {
           return '<div class="stat-card"><div class="stat-label">' + esc(c.k) + '</div><div class="stat-val" style="' + (typeof c.v === 'string' && c.v.length > 10 ? 'font-size:14px;' : '') + '">' + esc(c.v) + '</div></div>';
         }).join('');
 
-        renderGroupPills('audit-group-pills', items, function (x) { return (x.suggested_group || '').trim() || '未分组'; });
         $('audit-status').value = state.auditStatus;
+        var statusFiltered = items.filter(function (x) {
+          var st = x.status || 'open';
+          if (state.auditStatus === 'all') return st !== 'dismissed';
+          return st === state.auditStatus;
+        });
+        renderGroupPills('audit-group-pills', statusFiltered, function (x) { return (x.suggested_group || '').trim() || '未分组'; });
 
         var stParam = state.auditStatus !== 'all' ? '&status=' + encodeURIComponent(state.auditStatus) : '';
         var grpParam = state.selectedGroup !== 'all' ? '&group=' + encodeURIComponent(state.selectedGroup) : '';
@@ -456,11 +470,9 @@
         $('export-all-csv').href = 'api/workbench/audit/export?format=csv' + stParam;
         $('export-all-md').href = 'api/workbench/audit/export?format=md' + stParam + grpParam;
 
-        var filtered = items.filter(function (x) {
+        var filtered = statusFiltered.filter(function (x) {
           var g = (x.suggested_group || '').trim() || '未分组';
-          if (state.selectedGroup !== 'all' && g !== state.selectedGroup) return false;
-          if (state.auditStatus !== 'all' && (x.status || 'open') !== state.auditStatus) return false;
-          return true;
+          return state.selectedGroup === 'all' || g === state.selectedGroup;
         });
 
         var wrap = $('audit-list');
@@ -529,10 +541,10 @@
         $('cnt-reviews').textContent = pending.length;
 
         var combined = pending.concat(rejected);
-        renderGroupPills('rev-group-pills', combined, function (x) { return (x.group_name || '').trim() || '未分组'; });
         $('rev-filter').value = state.revFilter;
 
         var source = state.revFilter === 'pending' ? pending : (state.revFilter === 'rejected' ? rejected : combined);
+        renderGroupPills('rev-group-pills', source, function (x) { return (x.group_name || '').trim() || '未分组'; });
         var list = source.filter(function (x) {
           var g = (x.group_name || '').trim() || '未分组';
           return state.selectedGroup === 'all' || g === state.selectedGroup;
