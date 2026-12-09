@@ -156,6 +156,7 @@ class TeamKbAuditStore:
                     matched_paths_json TEXT NOT NULL DEFAULT '[]',
                     suggested_group TEXT NOT NULL DEFAULT '',
                     suggested_owner TEXT NOT NULL DEFAULT '',
+                    sample_answer TEXT NOT NULL DEFAULT '',
                     draft_answer TEXT NOT NULL DEFAULT '',
                     card_updated INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'open',
@@ -176,6 +177,7 @@ class TeamKbAuditStore:
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_audit_items)")}
             for col, col_def in (
+                ("sample_answer", "TEXT NOT NULL DEFAULT ''"),
                 ("review_id", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_by", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_mode", "TEXT NOT NULL DEFAULT ''"),
@@ -650,6 +652,7 @@ class TeamKbAuditStore:
                 "matched_paths": matched_paths,
                 "suggested_group": str(entry.get("suggested_group") or "").strip()[:60],
                 "suggested_owner": str(entry.get("suggested_owner") or "").strip()[:60],
+                "sample_answer": str(entry.get("sample_answer") or "").strip()[:3000],
                 "draft_answer": str(entry.get("draft_answer") or "").strip()[:3000],
                 "card_updated": card_updated,
             })
@@ -676,15 +679,15 @@ class TeamKbAuditStore:
                     """
                     INSERT INTO team_kb_audit_items (
                         report_id, norm_question, question, hit_count, failure_types, category,
-                        diagnosis, matched_paths_json, suggested_group, suggested_owner, draft_answer,
+                        diagnosis, matched_paths_json, suggested_group, suggested_owner, sample_answer, draft_answer,
                         card_updated, status, archive_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
                     """,
                     (
                         report_id, entry["norm_question"], entry["question"], entry["hit_count"],
                         entry["failure_types"], entry["category"], entry["diagnosis"],
                         json.dumps(entry["matched_paths"], ensure_ascii=False),
-                        entry["suggested_group"], entry["suggested_owner"], entry["draft_answer"],
+                        entry["suggested_group"], entry["suggested_owner"], entry["sample_answer"], entry["draft_answer"],
                         entry["card_updated"], ts, ts,
                     ),
                 )
@@ -921,25 +924,213 @@ class TeamKbAuditStore:
                 return cur.rowcount
         return 0
 
-    def export_report(self, *, status: Optional[str] = None, fmt: str = "csv") -> tuple[str, str, str]:
+    def recent_feedback_and_failures(
+        self,
+        *,
+        days: int = 3,
+        limit: int = 100,
+        now: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """List recent Team KB thumbs-down answers and failed questions with original bot replies."""
+        ts = int(time.time()) if now is None else int(now)
+        window_days = max(1, min(int(days or 3), 30))
+        cutoff = max(0, ts - window_days * 86400)
+        cap = max(1, min(int(limit or 100), 300))
+        items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        with closing(self._connect()) as conn:
+            has_questions = self._has_table(conn, "team_kb_questions")
+            has_archive = self._has_table(conn, "qa_archive")
+            if self._has_table(conn, "qa_records"):
+                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
+                q_cols = (
+                    "COALESCE(q.group_hint, '') AS group_hint, COALESCE(q.asked_at, 0) AS asked_at, COALESCE(q.error, '') AS q_error"
+                    if has_questions
+                    else "'' AS group_hint, 0 AS asked_at, '' AS q_error"
+                )
+                rows = conn.execute(
+                    f"SELECT r.*, {q_cols} FROM qa_records r {q_join} "
+                    "WHERE r.domain = ? "
+                    "  AND (r.feedback = 'down' OR r.status IN ('correcting', 'imported')) "
+                    "  AND COALESCE(NULLIF(r.feedback_at, 0), r.created_at) >= ? "
+                    "ORDER BY COALESCE(NULLIF(r.feedback_at, 0), r.created_at) DESC LIMIT ?",
+                    (DOMAIN_TEAM_KB, cutoff, cap),
+                ).fetchall()
+                for row in rows:
+                    mid = str(row["message_id"])
+                    seen_ids.add(mid)
+                    try:
+                        parsed_sources = json.loads(row["sources_json"] or "{}")
+                    except (ValueError, TypeError):
+                        parsed_sources = {}
+                    team_sources = parsed_sources.get("team_kb") if isinstance(parsed_sources, dict) else []
+                    if not isinstance(team_sources, list):
+                        team_sources = []
+                    group = str(row["group_hint"] or "").strip()
+                    if not group and team_sources and isinstance(team_sources[0], dict):
+                        group = str(team_sources[0].get("group") or "").strip()
+                    event_at = int(row["feedback_at"] or row["created_at"] or 0)
+                    items.append({
+                        "id": mid,
+                        "kind": "down" if str(row["feedback"] or "") == "down" else "correcting",
+                        "question": str(row["question"] or ""),
+                        "original_answer": str(row["answer"] or ""),
+                        "sources": team_sources,
+                        "group": group,
+                        "feedback": str(row["feedback"] or ""),
+                        "feedback_user": str(row["feedback_name"] or row["feedback_user"] or ""),
+                        "status": str(row["status"] or "pending"),
+                        "error": str(row["q_error"] or ""),
+                        "answer_model": str(row["answer_model"] or ""),
+                        "event_at": event_at,
+                    })
+
+            if has_questions:
+                rows = conn.execute(
+                    "SELECT * FROM team_kb_questions "
+                    "WHERE source = 'team_kb' AND status = 'failed' "
+                    "  AND COALESCE(error, '') != 'cached_timeout' "
+                    "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ? "
+                    "ORDER BY COALESCE(NULLIF(answered_at, 0), asked_at) DESC LIMIT ?",
+                    (cutoff, cap),
+                ).fetchall()
+                for row in rows:
+                    qid = str(row["question_id"])
+                    if qid in seen_ids:
+                        continue
+                    seen_ids.add(qid)
+                    archived_row = None
+                    if has_archive:
+                        archived_row = conn.execute(
+                            "SELECT 1 FROM qa_archive WHERE source_message_id = ? AND status = 'active' LIMIT 1",
+                            (qid,),
+                        ).fetchone()
+                    try:
+                        sources = json.loads(row["sources_json"] or "[]")
+                    except (ValueError, TypeError):
+                        sources = []
+                    if not isinstance(sources, list):
+                        sources = []
+                    group = str(row["group_hint"] or "").strip() if "group_hint" in row.keys() else ""
+                    if not group and sources and isinstance(sources[0], dict):
+                        group = str(sources[0].get("group") or "").strip()
+                    event_at = int(row["answered_at"] or row["asked_at"] or 0)
+                    items.append({
+                        "id": qid,
+                        "kind": "failed",
+                        "question": str(row["text"] or ""),
+                        "original_answer": str(row["answer"] or ""),
+                        "sources": sources,
+                        "group": group,
+                        "feedback": "",
+                        "feedback_user": "",
+                        "status": "archived" if archived_row else "failed",
+                        "error": str(row["error"] or ""),
+                        "answer_model": str(row["model"] or ""),
+                        "event_at": event_at,
+                    })
+
+        items.sort(key=lambda it: -int(it.get("event_at") or 0))
+        return items[:cap]
+
+    def resolve_feedback_item(
+        self,
+        message_id: str,
+        *,
+        mode: str,
+        qa_store: Optional[QaStore] = None,
+        answer: str = "",
+        canonical_question: str = "",
+        review_id: str = "",
+        operator: str = "",
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Resolve or attach a pending document to a recent thumbs-down/failed Team KB item."""
+        mid = str(message_id or "").strip()
+        if not mid or qa_store is None:
+            raise AuditError("invalid feedback item or qa_store unavailable")
+        ts = int(time.time()) if now is None else int(now)
+        clean_op = str(operator or "").strip()[:100] or "intranet-member"
+        rec = qa_store.get_record(mid)
+        q_row = None
+        if rec is None:
+            with closing(self._connect()) as conn:
+                if self._has_table(conn, "team_kb_questions"):
+                    q_row = conn.execute("SELECT * FROM team_kb_questions WHERE question_id = ?", (mid,)).fetchone()
+        if rec is None and q_row is None:
+            raise AuditError("feedback item not found")
+
+        orig_q = str(rec["question"] if rec else q_row["text"])
+        q_text = (str(canonical_question or "").strip() or orig_q)[:300]
+        if mode == "text_archive":
+            clean_ans = str(answer or "").strip()[:3000]
+            if not clean_ans:
+                raise AuditError("文本答案不能为空")
+            archive_id = qa_store.add_archive(
+                source_message_id=mid,
+                canonical_question=q_text,
+                answer=clean_ans,
+                category=TEAM_KB_CATEGORY,
+                keywords="",
+                scripts="",
+                catalog_digest="",
+                operator=clean_op,
+                domain=DOMAIN_TEAM_KB,
+                now=ts,
+            )
+            if rec is not None:
+                qa_store.set_record_status(mid, "archived", now=ts)
+            return {"id": mid, "status": "archived", "archive_id": archive_id, "submitted_by": clean_op}
+        if mode == "upload_review":
+            clean_rev = str(review_id or "").strip()[:80]
+            if rec is not None:
+                note = f"内网组员上传补充文档（审核单：{clean_rev or '已直接入库'}，提交人：{clean_op}）"
+                qa_store.add_revision(
+                    mid,
+                    note,
+                    note,
+                    model="intranet-upload",
+                    elapsed_ms=0,
+                    operator=clean_op,
+                    status="correcting" if clean_rev else "archived",
+                    now=ts,
+                )
+            return {"id": mid, "status": "correcting" if clean_rev else "archived", "review_id": clean_rev, "submitted_by": clean_op}
+        raise AuditError("unknown confirm mode")
+
+    def export_report(
+        self,
+        *,
+        status: Optional[str] = None,
+        fmt: str = "csv",
+        group: Optional[str] = None,
+    ) -> tuple[str, str, str]:
         data = self.latest_report(status=status if status in AUDIT_ITEM_STATUSES else None, limit=500, offset=0)
         report = data.get("report")
         report_id = (report or {}).get("report_id") or "empty"
         items = data.get("items") or []
+        clean_group = str(group or "").strip()
+        if clean_group and clean_group != "all":
+            if clean_group == "未分组":
+                items = [it for it in items if not str(it.get("suggested_group") or "").strip()]
+            else:
+                items = [it for it in items if str(it.get("suggested_group") or "").strip() == clean_group]
         if fmt == "md":
             lines = [f"# 知识库夜间巡检结果（{report_id}）", ""]
             if report:
                 s = report.get("summary") or {}
                 lines.append(f"模型：`{report.get('model') or '-'}` ｜ 缺失 {s.get('gap', 0)} · 补卡 {s.get('retrieved', 0)} · 残缺 {s.get('ambiguous', 0)}")
                 lines.append("")
-            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | AI 诊断 | 提交人 |")
-            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | 上次原回答(原结论) | AI 诊断 | 候选回答 | 提交人 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
             for it in items:
                 row_cells = [
                     str(it["item_id"]), it["status"], it["category"], str(it["hit_count"]),
                     it["suggested_group"] or "-", it["suggested_owner"] or "-",
                     it["question"].replace("|", "/").replace("\n", " "),
+                    (it.get("sample_answer") or "-").replace("|", "/").replace("\n", " "),
                     it["diagnosis"].replace("|", "/").replace("\n", " "),
+                    (it.get("draft_answer") or "-").replace("|", "/").replace("\n", " "),
                     it["submitted_by"] or "-",
                 ]
                 lines.append("| " + " | ".join(row_cells) + " |")
@@ -947,18 +1138,22 @@ class TeamKbAuditStore:
 
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "建议分组", "建议负责人", "问题", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID"])
+        writer.writerow([
+            "ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "建议分组", "建议负责人",
+            "问题", "原回答(原结论)", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID",
+        ])
         for it in items:
             writer.writerow([
                 it["item_id"], it["report_id"], it["status"], it["category"], it["hit_count"],
                 it["failure_types"], it["suggested_group"], it["suggested_owner"],
-                it["question"], it["diagnosis"], ", ".join(it["matched_paths"]),
+                it["question"], it.get("sample_answer") or "", it["diagnosis"], ", ".join(it["matched_paths"]),
                 it["draft_answer"], it["submitted_by"], it["submitted_mode"], it["review_id"],
             ])
         return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"nightly-audit-{report_id}.csv"
 
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "item_id": int(row["item_id"]),
             "report_id": row["report_id"],
@@ -971,13 +1166,14 @@ class TeamKbAuditStore:
             "matched_paths": json.loads(row["matched_paths_json"] or "[]"),
             "suggested_group": row["suggested_group"],
             "suggested_owner": row["suggested_owner"],
+            "sample_answer": str(row["sample_answer"] or "") if "sample_answer" in keys else "",
             "draft_answer": row["draft_answer"],
             "card_updated": bool(row["card_updated"]),
             "status": row["status"],
             "archive_id": int(row["archive_id"] or 0),
-            "review_id": str(row["review_id"] or "") if "review_id" in row.keys() else "",
-            "submitted_by": str(row["submitted_by"] or "") if "submitted_by" in row.keys() else "",
-            "submitted_mode": str(row["submitted_mode"] or "") if "submitted_mode" in row.keys() else "",
+            "review_id": str(row["review_id"] or "") if "review_id" in keys else "",
+            "submitted_by": str(row["submitted_by"] or "") if "submitted_by" in keys else "",
+            "submitted_mode": str(row["submitted_mode"] or "") if "submitted_mode" in keys else "",
             "created_at": int(row["created_at"]),
             "updated_at": int(row["updated_at"]),
         }

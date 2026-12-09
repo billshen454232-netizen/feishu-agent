@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>知识库协作工作台 · 组内项目知识库</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --card: #ffffff;
+      --border: #d8dee4;
+      --text: #24292f;
+      --muted: #57606a;
+      --primary: #42b983;
+      --primary-dark: #33996b;
+      --warn-bg: #fff8e5;
+      --warn-bd: #f0d58c;
+      --info-bg: #eef7ff;
+      --info-bd: #b6d7fb;
+      --ok-bg: #eefcf4;
+      --ok-bd: #98dfba;
+      --err-bg: #fff1f0;
+      --err-bd: #f5b5b2;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      max-width: 1180px;
+      margin: 24px auto;
+      padding: 0 18px 56px;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.55;
+    }
+    a { color: #2b7a5b; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 14px; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    .subtitle { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+    .user-bar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+      background: var(--info-bg); border: 1px solid var(--info-bd); border-radius: 8px;
+      padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+    }
+    .main-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; border-bottom: 2px solid var(--border); padding-bottom: 10px; }
+    .main-tab {
+      padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border);
+      background: #fff; color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 8px;
+    }
+    .main-tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .tab-badge { font-size: 12px; padding: 1px 7px; border-radius: 999px; background: rgba(0,0,0,0.08); }
+    .main-tab.active .tab-badge { background: rgba(255,255,255,0.22); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 7px 14px; border-radius: 6px; border: 1px solid transparent;
+      background: var(--primary); color: #fff; font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { background: var(--primary-dark); }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-outline { background: #fff; color: var(--text); border-color: var(--border); }
+    .btn-outline:hover:not(:disabled) { background: #f3f4f6; }
+    .btn-sm { padding: 4px 10px; font-size: 12px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+      font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+    }
+    textarea { min-height: 86px; resize: vertical; }
+    .err { color: #c0392b; font-size: 13px; margin-top: 8px; }
+    .msg-ok { background: var(--ok-bg); border: 1px solid var(--ok-bd); color: #1d6b43; padding: 8px 12px; border-radius: 6px; font-size: 13px; margin-top: 10px; }
+    .msg-err { background: var(--err-bg); border: 1px solid var(--err-bd); color: #a92822; padding: 8px 12px; border-radius: 6px; font-size: 13px; margin-top: 10px; }
+    .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { font-size: 20px; font-weight: 700; margin-top: 2px; }
+    .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .pill {
+      padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border);
+      background: #fff; color: var(--text); font-size: 12px; cursor: pointer;
+    }
+    .pill.active { background: #1f2937; color: #fff; border-color: #1f2937; font-weight: 600; }
+    .item-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 15px 18px; margin-bottom: 12px; }
+    .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 500; background: #eef1f4; color: #38414a; }
+    .badge.open, .badge.down, .badge.pending { background: #fff3d6; color: #946200; }
+    .badge.failed, .badge.gap, .badge.rejected { background: #fdecec; color: #b42318; }
+    .badge.reviewing, .badge.correcting, .badge.retrieved { background: #e6f2ff; color: #195b9e; }
+    .badge.resolved, .badge.archived, .badge.approved { background: #e6f8ee; color: #1e6e46; }
+    .item-q { font-size: 15px; font-weight: 600; margin: 8px 0 6px; }
+    .meta-line { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .orig-box {
+      background: #fff9f2; border: 1px solid #f2d3b1; border-left: 3px solid #e07b24;
+      border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 8px 0; white-space: pre-wrap;
+    }
+    .draft-box {
+      background: #f4f9ff; border: 1px solid #cfe3fb; border-radius: 6px; padding: 9px 12px;
+      font-size: 13px; margin: 8px 0; white-space: pre-wrap;
+    }
+    .diag-box { font-size: 13px; color: var(--muted); margin: 6px 0; }
+    .mode-switch { display: flex; gap: 8px; margin: 12px 0 8px; border-bottom: 1px solid #eceef1; padding-bottom: 8px; }
+    .mode-btn { padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: #fff; cursor: pointer; font-size: 12px; }
+    .mode-btn.active { background: #f0f9f4; border-color: var(--primary); color: #1d6b43; font-weight: 600; }
+    .radio-row { display: flex; flex-wrap: wrap; gap: 14px; margin: 8px 0 10px; font-size: 12px; }
+    .radio-row label { display: inline-flex; align-items: center; gap: 5px; margin: 0; font-weight: 500; cursor: pointer; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .inline-check { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; margin-top: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+    .status-banner { border-radius: 6px; padding: 9px 12px; font-size: 13px; margin-top: 10px; }
+    .status-banner.info { background: var(--info-bg); border: 1px solid var(--info-bd); color: #174c82; }
+    .status-banner.ok { background: var(--ok-bg); border: 1px solid var(--ok-bd); color: #1b653f; }
+    .status-banner.err { background: var(--err-bg); border: 1px solid var(--err-bd); color: #9f2720; }
+    .empty { text-align: center; color: var(--muted); padding: 36px 16px; background: #fff; border: 1px dashed var(--border); border-radius: 8px; }
+    code { background: #eff2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <a href="./">← 返回知识库</a>
+      <span style="color:#9aa2ac;margin:0 6px;">·</span>
+      <a href="upload.html">上传 / 更新资料</a>
+    </div>
+    <span id="meta-clock" style="color:var(--muted);font-size:12px;"></span>
+  </div>
+
+  <h1>知识库组员协作工作台（内网试用版）</h1>
+  <p class="subtitle">集中查看与处理：当日点踩与失败问答、夜间巡检缺口（含当时机器人原回答与 CSV 导出）、以及本组待审核上传文档进度。</p>
+
+  <div class="user-bar" id="user-bar" hidden>
+    <span>已登录域账号：<strong id="user-display"></strong></span>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button type="button" id="refresh-all-btn" class="btn btn-outline btn-sm">刷新数据</button>
+      <button type="button" id="logout-btn" class="btn btn-outline btn-sm">退出登录</button>
+    </div>
+  </div>
+
+  <div id="auth-card" class="panel" hidden>
+    <h2 style="margin:0 0 6px;font-size:16px;">请先登录公司 Windows 域账号</h2>
+    <p style="margin:0 0 12px;color:var(--muted);font-size:13px;">与知识库上传共用域账号体系，登录后可按组查看今日点踩、夜间巡检缺口与上传审核状态。</p>
+    <form id="auth-form">
+      <div class="grid-2">
+        <div>
+          <label for="ad-user">域账号用户名</label>
+          <input id="ad-user" type="text" autocomplete="username" placeholder="例如 zhangsan" required>
+        </div>
+        <div>
+          <label for="ad-pass">域账号密码</label>
+          <input id="ad-pass" type="password" autocomplete="current-password" required>
+        </div>
+      </div>
+      <div id="ad-group-wrap" hidden>
+        <label for="ad-group">首次登录请确认所属组别</label>
+        <select id="ad-group"></select>
+      </div>
+      <p id="ad-error" class="err"></p>
+      <button type="submit" id="ad-login-btn" class="btn" style="margin-top:8px;">登录进入工作台</button>
+    </form>
+  </div>
+
+  <div id="global-err" class="msg-err" hidden></div>
+
+  <div id="main-work" hidden>
+    <div class="main-tabs">
+      <button type="button" class="main-tab active" data-tab="feedback">今日点踩与异常 <span class="tab-badge" id="cnt-feedback">0</span></button>
+      <button type="button" class="main-tab" data-tab="audit">夜间巡检与导出 <span class="tab-badge" id="cnt-audit">0</span></button>
+      <button type="button" class="main-tab" data-tab="reviews">待审核上传进度 <span class="tab-badge" id="cnt-reviews">0</span></button>
+    </div>
+
+    <section id="pane-feedback">
+      <div class="toolbar">
+        <div id="fb-group-pills" class="pills"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="fb-days" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="1">今天 (24h)</option>
+            <option value="3" selected>近 3 天</option>
+            <option value="7">近 7 天</option>
+          </select>
+          <select id="fb-status" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="open">仅看待处理</option>
+            <option value="all">全部状态</option>
+            <option value="archived">已解决/已归档</option>
+          </select>
+        </div>
+      </div>
+      <div id="fb-list"></div>
+    </section>
+
+    <section id="pane-audit" hidden>
+      <div id="audit-summary" class="summary-grid"></div>
+      <div class="toolbar">
+        <div id="audit-group-pills" class="pills"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="audit-status" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="all">全部状态</option>
+            <option value="open">仅看待处理</option>
+            <option value="reviewing">审核中</option>
+            <option value="resolved">已确认</option>
+          </select>
+          <a id="export-group-csv" class="btn btn-outline btn-sm" href="#">导出当前分组 CSV</a>
+          <a id="export-all-csv" class="btn btn-outline btn-sm" href="#">导出全部 CSV</a>
+          <a id="export-all-md" class="btn btn-outline btn-sm" href="#">导出 MD</a>
+        </div>
+      </div>
+      <div id="audit-list"></div>
+    </section>
+
+    <section id="pane-reviews" hidden>
+      <div class="toolbar">
+        <div id="rev-group-pills" class="pills"></div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="rev-filter" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="pending">待管理员审核</option>
+            <option value="rejected">近期被驳回</option>
+            <option value="all">全部待审+驳回</option>
+          </select>
+          <a class="btn btn-outline btn-sm" href="upload.html">前往上传页面</a>
+        </div>
+      </div>
+      <div id="rev-list"></div>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      var $ = function (id) { return document.getElementById(id); };
+      var state = {
+        tab: 'feedback',
+        user: null,
+        authRequired: true,
+        groups: [],
+        days: 3,
+        selectedGroup: 'all',
+        fbStatus: 'open',
+        auditStatus: 'all',
+        revFilter: 'pending',
+        overview: null
+      };
+
+      function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+          return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+        });
+      }
+
+      function fmtTime(ts) {
+        if (!ts) return '—';
+        return new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false});
+      }
+
+      function readHash() {
+        var raw = (location.hash || '').replace(/^#/, '');
+        if (!raw) return;
+        var p = new URLSearchParams(raw);
+        var tab = p.get('tab');
+        var grp = p.get('group');
+        var days = p.get('days');
+        if (tab && ['feedback', 'audit', 'reviews'].indexOf(tab) >= 0) state.tab = tab;
+        if (grp) state.selectedGroup = grp;
+        if (days && ['1', '3', '7'].indexOf(days) >= 0) state.days = Number(days);
+      }
+
+      function writeHash() {
+        var p = new URLSearchParams();
+        p.set('tab', state.tab);
+        if (state.selectedGroup && state.selectedGroup !== 'all') p.set('group', state.selectedGroup);
+        if (state.days !== 3) p.set('days', String(state.days));
+        history.replaceState(null, '', '#' + p.toString());
+      }
+
+      function fillSelect(sel, groups) {
+        sel.innerHTML = '<option value="">请选择组别</option>' + groups.map(function (g) {
+          return '<option value="' + esc(g) + '">' + esc(g) + '</option>';
+        }).join('');
+      }
+
+      function applyAuth(data) {
+        state.authRequired = Boolean(data.auth_required);
+        state.groups = data.groups || [];
+        state.user = data.authenticated ? data.user : null;
+        if (state.user) {
+          $('user-display').textContent = state.user.name + (state.user.group ? '（' + state.user.group + '）' : '');
+          $('user-bar').hidden = false;
+          $('auth-card').hidden = true;
+          $('main-work').hidden = false;
+          return loadOverview();
+        }
+        $('user-bar').hidden = true;
+        if (state.authRequired) {
+          $('auth-card').hidden = false;
+          $('main-work').hidden = true;
+        } else {
+          $('auth-card').hidden = true;
+          $('main-work').hidden = false;
+          return loadOverview();
+        }
+      }
+
+      function refreshAuth() {
+        return fetch('api/auth/me', {cache: 'no-store', credentials: 'same-origin'})
+          .then(function (r) { if (!r.ok) throw new Error('auth unavailable'); return r.json(); })
+          .then(applyAuth)
+          .catch(function () {
+            $('global-err').textContent = '无法连接知识库认证服务，请刷新重试。';
+            $('global-err').hidden = false;
+          });
+      }
+
+      function loadOverview() {
+        $('global-err').hidden = true;
+        $('fb-days').value = String(state.days);
+        return fetch('api/workbench/overview?days=' + encodeURIComponent(state.days), {cache: 'no-store', credentials: 'same-origin'})
+          .then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); })
+          .then(function (res) {
+            if (res.status === 401) {
+              $('auth-card').hidden = false;
+              $('main-work').hidden = true;
+              return;
+            }
+            if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '加载协作数据失败');
+            state.overview = res.data;
+            if (Array.isArray(res.data.groups) && res.data.groups.length) state.groups = res.data.groups;
+            renderAll();
+          })
+          .catch(function (err) {
+            $('global-err').textContent = (err && err.message) || '加载失败';
+            $('global-err').hidden = false;
+          });
+      }
+
+      function renderGroupPills(containerId, items, groupGetter) {
+        var counts = {};
+        var hasUngrouped = false;
+        items.forEach(function (it) {
+          var g = groupGetter(it) || '未分组';
+          if (g === '未分组') hasUngrouped = true;
+          counts[g] = (counts[g] || 0) + 1;
+        });
+        var ordered = [];
+        state.groups.forEach(function (g) { if (ordered.indexOf(g) < 0) ordered.push(g); });
+        Object.keys(counts).forEach(function (g) { if (g !== '未分组' && ordered.indexOf(g) < 0) ordered.push(g); });
+        if (hasUngrouped) ordered.push('未分组');
+
+        var html = '<button type="button" class="pill' + (state.selectedGroup === 'all' ? ' active' : '') + '" data-g="all">全部 (' + items.length + ')</button>';
+        ordered.forEach(function (g) {
+          html += '<button type="button" class="pill' + (state.selectedGroup === g ? ' active' : '') + '" data-g="' + esc(g) + '">' + esc(g) + ' (' + (counts[g] || 0) + ')</button>';
+        });
+        var el = $(containerId);
+        el.innerHTML = html;
+        Array.prototype.forEach.call(el.querySelectorAll('.pill'), function (btn) {
+          btn.addEventListener('click', function () {
+            state.selectedGroup = btn.getAttribute('data-g') || 'all';
+            writeHash();
+            renderAll();
+          });
+        });
+      }
+
+      function switchTab(tab) {
+        state.tab = tab;
+        writeHash();
+        Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
+          b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+        });
+        $('pane-feedback').hidden = tab !== 'feedback';
+        $('pane-audit').hidden = tab !== 'audit';
+        $('pane-reviews').hidden = tab !== 'reviews';
+        renderAll();
+      }
+
+      function renderFeedback() {
+        var items = (state.overview && state.overview.feedback_items) || [];
+        var openCount = items.filter(function (x) { return x.status !== 'archived'; }).length;
+        $('cnt-feedback').textContent = openCount;
+
+        renderGroupPills('fb-group-pills', items, function (x) { return (x.group || '').trim() || '未分组'; });
+        $('fb-status').value = state.fbStatus;
+
+        var list = items.filter(function (x) {
+          var g = (x.group || '').trim() || '未分组';
+          if (state.selectedGroup !== 'all' && g !== state.selectedGroup) return false;
+          if (state.fbStatus === 'open' && x.status === 'archived') return false;
+          if (state.fbStatus === 'archived' && x.status !== 'archived') return false;
+          return true;
+        });
+
+        var wrap = $('fb-list');
+        if (!list.length) {
+          wrap.innerHTML = '<div class="empty">当前时间范围与分组下没有点踩或异常记录。</div>';
+          return;
+        }
+        wrap.innerHTML = '';
+        list.forEach(function (it) {
+          var card = document.createElement('div');
+          card.className = 'item-card';
+          var kindLabel = it.kind === 'down' ? '点踩 👎' : (it.kind === 'failed' ? '超时/失败' : '纠错中');
+          var statusLabel = it.status === 'archived' ? '已归档解决' : (it.status === 'correcting' ? '文档审核/纠错中' : '待补充');
+          var srcs = (it.sources || []).map(function (s) { return '<code>' + esc(s.path || s.title) + '</code>'; }).join('、');
+          var orig = it.original_answer ? it.original_answer : (it.error ? '（本次未生成回答 · 原因：' + it.error + '）' : '（暂无原回答记录）');
+          card.innerHTML =
+            '<div class="item-head"><div class="badges">' +
+              '<span class="badge ' + esc(it.kind) + '">' + esc(kindLabel) + '</span>' +
+              '<span class="badge ' + esc(it.status) + '">' + esc(statusLabel) + '</span>' +
+              '<span class="badge">归属组：' + esc((it.group || '').trim() || '未分组') + '</span>' +
+              (it.feedback_user ? '<span class="badge">反馈人：' + esc(it.feedback_user) + '</span>' : '') +
+              '<span class="badge">' + esc(fmtTime(it.event_at)) + '</span>' +
+            '</div></div>' +
+            '<div class="item-q">' + esc(it.question) + '</div>' +
+            '<div class="orig-box"><strong>当时机器人原回答（原结论）：</strong>\n' + esc(orig) + '</div>' +
+            (srcs ? '<div class="meta-line">引用来源：' + srcs + '</div>' : '');
+
+          if (it.status !== 'archived') {
+            var actions = document.createElement('div');
+            attachActionPanel(actions, {
+              endpoint: 'api/workbench/feedback/' + encodeURIComponent(it.id) + '/confirm',
+              question: it.question,
+              suggestedGroup: it.group || '',
+              defaultTitle: String(it.question || '').slice(0, 40),
+              allowDocDraft: false
+            });
+            card.appendChild(actions);
+          }
+          wrap.appendChild(card);
+        });
+      }
+
+      function renderAudit() {
+        var audit = (state.overview && state.overview.audit) || {report: null, items: []};
+        var items = audit.items || [];
+        var rep = audit.report;
+        var openCount = items.filter(function (x) { return (x.status || 'open') === 'open'; }).length;
+        $('cnt-audit').textContent = openCount;
+
+        var revCount = items.filter(function (x) { return x.status === 'reviewing'; }).length;
+        var resCount = items.filter(function (x) { return x.status === 'resolved'; }).length;
+        $('audit-summary').innerHTML = [
+          {k: '巡检批次', v: rep ? rep.report_id : '暂无'},
+          {k: '巡检总数', v: items.length},
+          {k: '待处理', v: openCount},
+          {k: '审核中', v: revCount},
+          {k: '已解决', v: resCount}
+        ].map(function (c) {
+          return '<div class="stat-card"><div class="stat-label">' + esc(c.k) + '</div><div class="stat-val" style="' + (typeof c.v === 'string' && c.v.length > 10 ? 'font-size:14px;' : '') + '">' + esc(c.v) + '</div></div>';
+        }).join('');
+
+        renderGroupPills('audit-group-pills', items, function (x) { return (x.suggested_group || '').trim() || '未分组'; });
+        $('audit-status').value = state.auditStatus;
+
+        var stParam = state.auditStatus !== 'all' ? '&status=' + encodeURIComponent(state.auditStatus) : '';
+        var grpParam = state.selectedGroup !== 'all' ? '&group=' + encodeURIComponent(state.selectedGroup) : '';
+        $('export-group-csv').href = 'api/workbench/audit/export?format=csv' + stParam + grpParam;
+        $('export-all-csv').href = 'api/workbench/audit/export?format=csv' + stParam;
+        $('export-all-md').href = 'api/workbench/audit/export?format=md' + stParam + grpParam;
+
+        var filtered = items.filter(function (x) {
+          var g = (x.suggested_group || '').trim() || '未分组';
+          if (state.selectedGroup !== 'all' && g !== state.selectedGroup) return false;
+          if (state.auditStatus !== 'all' && (x.status || 'open') !== state.auditStatus) return false;
+          return true;
+        });
+
+        var wrap = $('audit-list');
+        if (!filtered.length) {
+          wrap.innerHTML = '<div class="empty">当前筛选条件下没有巡检条目。</div>';
+          return;
+        }
+        wrap.innerHTML = '';
+        filtered.forEach(function (it) {
+          var st = it.status || 'open';
+          var grp = (it.suggested_group || '').trim() || '未分组';
+          var card = document.createElement('div');
+          card.className = 'item-card';
+          var paths = (it.matched_paths || []).map(function (p) { return '<code>' + esc(p) + '</code>'; }).join('、');
+          var orig = it.sample_answer ? it.sample_answer : '（当时超时无返回或未记录原回答）';
+          card.innerHTML =
+            '<div class="item-head"><div class="badges">' +
+              '<span class="badge">#' + esc(it.item_id) + '</span>' +
+              '<span class="badge ' + esc(st) + '">' + esc(st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : '已确认')) + '</span>' +
+              '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? '已召回 · 已补卡' : '知识缺口') + '</span>' +
+              '<span class="badge">归属组：' + esc(grp) + '</span>' +
+              (it.suggested_owner ? '<span class="badge">建议对接：' + esc(it.suggested_owner) + '</span>' : '') +
+              '<span class="badge">触发 ' + esc(it.hit_count || 1) + ' 次 · ' + esc(it.failure_types || '') + '</span>' +
+            '</div></div>' +
+            '<div class="item-q">' + esc(it.question) + '</div>' +
+            '<div class="orig-box"><strong>上次机器人原回答（原结论）：</strong>\n' + esc(orig) + '</div>' +
+            '<div class="diag-box"><strong>AI 巡检诊断：</strong>' + esc(it.diagnosis || '—') + '</div>' +
+            (paths ? '<div class="meta-line">参考文档：' + paths + '</div>' : '') +
+            (it.draft_answer ? '<div class="draft-box"><strong>巡检整理的候选回答：</strong>\n' + esc(it.draft_answer) + '</div>' : '');
+
+          if (st === 'reviewing') {
+            var ban = document.createElement('div');
+            ban.className = 'status-banner info';
+            ban.textContent = '已提交管理员审核（提交人：' + (it.submitted_by || '—') + ' · 审核单：' + (it.review_id || '—') + '），可在「待审核上传进度」Tab 查看审批进展。';
+            card.appendChild(ban);
+          } else if (st === 'resolved') {
+            var ok = document.createElement('div');
+            ok.className = 'status-banner ok';
+            ok.textContent = '已完成确认：' + (it.submitted_mode === 'text_archive' ? '写入归档问答库 (qa_archive)' : '文档审核通过入库') + (it.submitted_by ? ' · ' + it.submitted_by : '');
+            card.appendChild(ok);
+          } else {
+            var actions = document.createElement('div');
+            attachActionPanel(actions, {
+              endpoint: 'api/workbench/audit/items/' + it.item_id + '/confirm',
+              question: it.question,
+              draftAnswer: it.draft_answer || '',
+              suggestedGroup: it.suggested_group || '',
+              defaultTitle: String(it.question || '').slice(0, 40),
+              allowDocDraft: true
+            });
+            card.appendChild(actions);
+          }
+          wrap.appendChild(card);
+        });
+      }
+
+      function renderReviews() {
+        var revs = (state.overview && state.overview.reviews) || {pending: [], rejected: []};
+        var pending = revs.pending || [];
+        var rejected = revs.rejected || [];
+        $('cnt-reviews').textContent = pending.length;
+
+        var combined = pending.concat(rejected);
+        renderGroupPills('rev-group-pills', combined, function (x) { return (x.group_name || '').trim() || '未分组'; });
+        $('rev-filter').value = state.revFilter;
+
+        var source = state.revFilter === 'pending' ? pending : (state.revFilter === 'rejected' ? rejected : combined);
+        var list = source.filter(function (x) {
+          var g = (x.group_name || '').trim() || '未分组';
+          return state.selectedGroup === 'all' || g === state.selectedGroup;
+        });
+
+        var wrap = $('rev-list');
+        if (!list.length) {
+          wrap.innerHTML = '<div class="empty">当前分组下暂无' + (state.revFilter === 'pending' ? '待审核' : '相关') + '文档。</div>';
+          return;
+        }
+        wrap.innerHTML = '';
+        list.forEach(function (rv) {
+          var card = document.createElement('div');
+          card.className = 'item-card';
+          var hits = Array.isArray(rv.hits) ? rv.hits : [];
+          var hitsText = hits.length
+            ? hits.slice(0, 5).map(function (h) { return (h.kind || '规则') + ' L' + (h.line || 0); }).join('；')
+            : '';
+          card.innerHTML =
+            '<div class="item-head"><div class="badges">' +
+              '<span class="badge">' + esc(rv.review_id) + '</span>' +
+              '<span class="badge ' + esc(rv.status) + '">' + esc(rv.status === 'pending' ? '等待管理员审核' : '已驳回') + '</span>' +
+              '<span class="badge">组别：' + esc(rv.group_name || '未分组') + '</span>' +
+              '<span class="badge">上传人：' + esc(rv.uploader) + '</span>' +
+              '<span class="badge">用例 ' + esc(rv.cases || 0) + ' 条</span>' +
+              '<span class="badge">' + esc(fmtTime(rv.received_at)) + '</span>' +
+            '</div></div>' +
+            '<div class="item-q">' + esc(rv.title || rv.file_name) + ' <span style="font-weight:400;color:var(--muted);font-size:13px;">(' + esc(rv.target_path) + ')</span></div>' +
+            (hitsText ? '<div class="diag-box">拦截原因（脱敏摘要）：' + esc(hitsText) + '</div>' : '<div class="diag-box">类型：常规人工审核（入正式 Git 用例库前由管理员核验）</div>') +
+            (rv.status === 'rejected'
+              ? '<div class="status-banner err">驳回人：' + esc(rv.decided_by || '管理员') + ' · 理由：' + esc(rv.note || '未填写理由') + ' · <a href="upload.html">重新上传修改版</a></div>'
+              : '<div class="status-banner info">等待管理员在管理后台确认放行；放行后会自动合并至 Git 正式库并重建索引。</div>');
+          wrap.appendChild(card);
+        });
+      }
+
+      function attachActionPanel(wrap, opts) {
+        var userGroup = state.user && state.user.group ? state.user.group : '';
+        var defaultGroup = userGroup || (opts.suggestedGroup && state.groups.indexOf(opts.suggestedGroup) >= 0 ? opts.suggestedGroup : (state.groups[0] || ''));
+        var groupOptions = state.groups.map(function (g) {
+          return '<option value="' + esc(g) + '"' + (g === defaultGroup ? ' selected' : '') + '>' + esc(g) + '</option>';
+        }).join('');
+        var uid = 'm-' + Math.random().toString(36).slice(2, 9);
+
+        wrap.innerHTML =
+          '<div class="mode-switch">' +
+            '<button type="button" class="mode-btn active" data-pane="text">直接写标准答案</button>' +
+            '<button type="button" class="mode-btn" data-pane="file">上传事实文档 (.md)</button>' +
+          '</div>' +
+          '<div data-panel="text">' +
+            '<label>标准问法（可微调）</label>' +
+            '<input type="text" data-f="q" value="' + esc(opts.question) + '">' +
+            '<label>正确标准答案</label>' +
+            '<textarea data-f="ans" placeholder="直接写明准确结论、数值、开启阶段、条件等事实…">' + esc(opts.draftAnswer || '') + '</textarea>' +
+            '<div class="radio-row">' +
+              '<label><input type="radio" name="' + uid + '" value="text_archive" checked> 写入归档问答库 (qa_archive，即时生效，不改 Git)</label>' +
+              (opts.allowDocDraft ? '<label><input type="radio" name="' + uid + '" value="doc_draft"> 生成规范 .md 文档进待审核队列（过审入 Git）</label>' : '') +
+            '</div>' +
+            '<div data-f="draft-wrap" class="grid-2" hidden style="margin-bottom:8px;">' +
+              '<div><label style="margin-top:0;">文档组别</label><select data-f="draft-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
+              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="draft-x"> 跨组补充（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
+              '<div><label style="margin-top:0;">文档标题</label><input type="text" data-f="draft-t" value="' + esc(opts.defaultTitle) + '"></div>' +
+            '</div>' +
+            '<button type="button" class="btn" data-act="text">提交标准答案</button>' +
+          '</div>' +
+          '<div data-panel="file" hidden>' +
+            '<div class="grid-2">' +
+              '<div><label>选择补充/修改后的 .md 文档</label><input type="file" data-f="file" accept=".md,text/markdown"></div>' +
+              '<div><label>归属组别</label><select data-f="file-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
+              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="file-x"> 跨组上传（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
+            '</div>' +
+            '<label>作者（可选，默认当前登录人）</label>' +
+            '<input type="text" data-f="owner" placeholder="' + esc(state.user ? state.user.name : '例如 张三') + '" style="margin-bottom:10px;">' +
+            '<button type="button" class="btn" data-act="file">上传并进待审核队列</button>' +
+          '</div>' +
+          '<div data-f="fb"></div>';
+
+        var modeBtns = wrap.querySelectorAll('.mode-btn');
+        var pText = wrap.querySelector('[data-panel="text"]');
+        var pFile = wrap.querySelector('[data-panel="file"]');
+        var fb = wrap.querySelector('[data-f="fb"]');
+        Array.prototype.forEach.call(modeBtns, function (b) {
+          b.addEventListener('click', function () {
+            Array.prototype.forEach.call(modeBtns, function (x) { x.classList.remove('active'); });
+            b.classList.add('active');
+            var pane = b.getAttribute('data-pane');
+            pText.hidden = pane !== 'text';
+            pFile.hidden = pane !== 'file';
+          });
+        });
+
+        var draftWrap = wrap.querySelector('[data-f="draft-wrap"]');
+        Array.prototype.forEach.call(wrap.querySelectorAll('input[name="' + uid + '"]'), function (r) {
+          r.addEventListener('change', function () { draftWrap.hidden = r.value !== 'doc_draft'; });
+        });
+        var dx = wrap.querySelector('[data-f="draft-x"]'), dg = wrap.querySelector('[data-f="draft-g"]');
+        if (dx) dx.addEventListener('change', function () { dg.disabled = !dx.checked; if (!dx.checked && userGroup) dg.value = userGroup; });
+        var fx = wrap.querySelector('[data-f="file-x"]'), fg = wrap.querySelector('[data-f="file-g"]');
+        if (fx) fx.addEventListener('change', function () { fg.disabled = !fx.checked; if (!fx.checked && userGroup) fg.value = userGroup; });
+
+        wrap.querySelector('[data-act="text"]').addEventListener('click', function (ev) {
+          var btn = ev.currentTarget;
+          var submode = wrap.querySelector('input[name="' + uid + '"]:checked').value;
+          var ans = wrap.querySelector('[data-f="ans"]').value.trim();
+          var q = wrap.querySelector('[data-f="q"]').value.trim();
+          if (!ans) { fb.className = 'msg-err'; fb.textContent = '请先填写标准答案'; return; }
+          var body = {mode: submode, canonical_question: q || opts.question, answer: ans};
+          if (submode === 'doc_draft') {
+            body.group = dg.value;
+            body.title = wrap.querySelector('[data-f="draft-t"]').value.trim();
+            body.allow_cross_group = Boolean(dx && dx.checked);
+          }
+          btn.disabled = true; btn.textContent = '正在提交…'; fb.textContent = ''; fb.className = '';
+          fetch(opts.endpoint, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+            body: JSON.stringify(body)
+          }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+            .then(function (res) {
+              if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '提交失败');
+              return loadOverview();
+            }).catch(function (err) {
+              fb.className = 'msg-err'; fb.textContent = (err && err.message) || '提交失败';
+              btn.disabled = false; btn.textContent = '提交标准答案';
+            });
+        });
+
+        wrap.querySelector('[data-act="file"]').addEventListener('click', function (ev) {
+          var btn = ev.currentTarget;
+          var file = wrap.querySelector('[data-f="file"]').files[0];
+          if (!file) { fb.className = 'msg-err'; fb.textContent = '请选择 .md 文件'; return; }
+          if (!/\.md$/i.test(file.name)) { fb.className = 'msg-err'; fb.textContent = '仅支持 .md 格式'; return; }
+          if (file.size > 3 * 1024 * 1024) { fb.className = 'msg-err'; fb.textContent = '文件不能超过 3MB'; return; }
+          btn.disabled = true; btn.textContent = '上传中…'; fb.textContent = ''; fb.className = '';
+          var reader = new FileReader();
+          reader.onload = function () {
+            var buf = new Uint8Array(reader.result), bin = '';
+            for (var i = 0; i < buf.length; i += 8192) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+            var body = {
+              mode: 'upload_review', group: fg.value,
+              owner: wrap.querySelector('[data-f="owner"]').value.trim(),
+              allow_cross_group: Boolean(fx && fx.checked),
+              files: [{name: file.name, content: btoa(bin)}]
+            };
+            fetch(opts.endpoint, {
+              method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+              body: JSON.stringify(body)
+            }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+              .then(function (res) {
+                if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '上传失败');
+                return loadOverview();
+              }).catch(function (err) {
+                fb.className = 'msg-err'; fb.textContent = (err && err.message) || '上传失败';
+                btn.disabled = false; btn.textContent = '上传并进待审核队列';
+              });
+          };
+          reader.readAsArrayBuffer(file);
+        });
+      }
+
+      function renderAll() {
+        if (!state.overview) return;
+        $('meta-clock').textContent = '上次同步：' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
+        renderFeedback();
+        renderAudit();
+        renderReviews();
+      }
+
+      Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
+        b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+      });
+      $('fb-days').addEventListener('change', function () { state.days = Number($('fb-days').value || 3); writeHash(); loadOverview(); });
+      $('fb-status').addEventListener('change', function () { state.fbStatus = $('fb-status').value; renderFeedback(); });
+      $('audit-status').addEventListener('change', function () { state.auditStatus = $('audit-status').value; renderAudit(); });
+      $('rev-filter').addEventListener('change', function () { state.revFilter = $('rev-filter').value; renderReviews(); });
+      $('refresh-all-btn').addEventListener('click', loadOverview);
+
+      $('auth-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        $('ad-error').textContent = '';
+        $('ad-login-btn').disabled = true; $('ad-login-btn').textContent = '正在验证域账号…';
+        fetch('api/auth/login', {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+          body: JSON.stringify({
+            username: $('ad-user').value.trim(), password: $('ad-pass').value,
+            group: $('ad-group-wrap').hidden ? '' : $('ad-group').value
+          })
+        }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+          .then(function (res) {
+            if (!res.ok || !res.data.ok) throw new Error(res.data.error || '登录失败');
+            if (res.data.needs_group) {
+              $('ad-group-wrap').hidden = false; fillSelect($('ad-group'), res.data.groups || []);
+              $('ad-error').textContent = '域账号验证成功，请先选择所属组别再点登录';
+              return;
+            }
+            $('ad-group-wrap').hidden = true; $('ad-pass').value = '';
+            return refreshAuth();
+          }).catch(function (err) {
+            $('ad-error').textContent = (err && err.message) || '登录失败';
+          }).then(function () {
+            $('ad-login-btn').disabled = false; $('ad-login-btn').textContent = '登录进入工作台';
+          });
+      });
+
+      $('logout-btn').addEventListener('click', function () {
+        fetch('api/auth/logout', {method: 'POST', credentials: 'same-origin'}).then(refreshAuth);
+      });
+
+      readHash();
+      switchTab(state.tab);
+      refreshAuth();
+    })();
+  </script>
+</body>
+</html>

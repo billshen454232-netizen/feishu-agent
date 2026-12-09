@@ -53,6 +53,7 @@ ENTRY_PAGES = {
     "/index.html": "index.html",
     "/upload.html": "upload.html",
     "/audit-confirm.html": "audit-confirm.html",
+    "/workbench.html": "workbench.html",
 }
 
 
@@ -1320,6 +1321,63 @@ class Handler(BaseHTTPRequestHandler):
             result = self.kb.index.search(query)
             result["ms"] = round((time.perf_counter() - started) * 1000, 1)
             return self._json(200, result)
+        if url.path == "/api/workbench/overview":
+            if self.auth is not None:
+                session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+                if session is None:
+                    return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录后再查看协作台"})
+            if self.gateway_call is None:
+                return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法读取协作数据"})
+            qs = parse_qs(url.query)
+            try:
+                days = max(1, min(int((qs.get("days") or ["3"])[0]), 30))
+            except ValueError:
+                days = 3
+            try:
+                data = dict(self._call_gateway("GET", f"/internal/team-kb/workbench?days={days}") or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("fetch workbench overview failed: %s", exc)
+                return self._json(502, {"ok": False, "error": f"读取网关协作数据失败：{exc}"})
+            try:
+                groups = list(self.kb.groups())
+            except ValueError:
+                groups = []
+            data["ok"] = True
+            data["groups"] = groups
+            data["public_url"] = self.kb.public_url
+            return self._json(200, data)
+        if url.path == "/api/workbench/audit/export":
+            if self.auth is not None:
+                session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+                if session is None:
+                    return self._json(401, {"ok": False, "error": "请先登录域账号后再导出"})
+            if self.gateway_call is None:
+                return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法导出"})
+            qs = parse_qs(url.query)
+            fmt = "md" if ((qs.get("format") or ["csv"])[0] == "md") else "csv"
+            status_val = str((qs.get("status") or [""])[0] or "").strip()
+            group_val = str((qs.get("group") or [""])[0] or "").strip()
+            query_parts = [f"format={fmt}"]
+            if status_val:
+                query_parts.append(f"status={quote(status_val, safe='')}")
+            if group_val:
+                query_parts.append(f"group={quote(group_val, safe='')}")
+            try:
+                res = dict(self._call_gateway("GET", "/internal/team-kb/audit/export?" + "&".join(query_parts)) or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("export workbench audit failed: %s", exc)
+                return self._json(502, {"ok": False, "error": f"导出失败：{exc}"})
+            body = str(res.get("content") or "").encode("utf-8")
+            media_type = str(res.get("media_type") or ("text/markdown; charset=utf-8" if fmt == "md" else "text/csv; charset=utf-8"))
+            filename = re.sub(r'[^A-Za-z0-9._-]+', "-", str(res.get("filename") or f"nightly-audit.{fmt}")).strip("-") or f"nightly-audit.{fmt}"
+            self.send_response(200)
+            self.send_header("Content-Type", media_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return None
         if url.path == "/api/audit/items":
             if not self.audit_confirm_enabled:
                 return self._json(404, {"error": "not found"})
@@ -1375,11 +1433,27 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True},
                 headers={"Set-Cookie": f"{ad_auth.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
             )
+        wb_audit_confirm = re.fullmatch(r"/api/workbench/audit/items/([0-9]+)/confirm", path)
+        if wb_audit_confirm:
+            return self._confirm_to_gateway(
+                f"/internal/team-kb/audit/items/{wb_audit_confirm[1]}/confirm",
+                f"巡检补充_{wb_audit_confirm[1]}",
+            )
+        wb_feedback_confirm = re.fullmatch(r"/api/workbench/feedback/([A-Za-z0-9_.:-]+)/confirm", path)
+        if wb_feedback_confirm:
+            mid = wb_feedback_confirm[1]
+            return self._confirm_to_gateway(
+                f"/internal/team-kb/feedback/{quote(mid, safe='')}/confirm",
+                f"问答补充_{mid[:16]}",
+            )
         audit_confirm = re.fullmatch(r"/api/audit/items/([0-9]+)/confirm", path)
         if audit_confirm:
             if not self.audit_confirm_enabled:
                 return self._json(404, {"error": "not found"})
-            return self._confirm_audit_item(int(audit_confirm[1]))
+            return self._confirm_to_gateway(
+                f"/internal/team-kb/audit/items/{audit_confirm[1]}/confirm",
+                f"巡检补充_{audit_confirm[1]}",
+            )
         if path != "/api/upload":
             return self._json(404, {"error": "not found"})
         session = None
@@ -1409,14 +1483,14 @@ class Handler(BaseHTTPRequestHandler):
             if not str(payload.get("owner") or "").strip():
                 payload["owner"] = session["name"]
 
-    def _confirm_audit_item(self, item_id: int) -> None:
+    def _confirm_to_gateway(self, gateway_path: str, default_stem: str) -> None:
         session = None
         if self.auth is not None:
             session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
             if session is None:
                 return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录后再提交确认"})
         if self.gateway_call is None:
-            return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法保存巡检确认"})
+            return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法保存确认"})
         payload, err = self._read_json_body(MAX_BODY_BYTES)
         if err is not None:
             return self._json(err[0], {"ok": False, "error": err[1]["error"]})
@@ -1431,7 +1505,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 res = self._call_gateway(
                     "POST",
-                    f"/internal/team-kb/audit/items/{item_id}/confirm",
+                    gateway_path,
                     {
                         "mode": "text_archive",
                         "answer": answer,
@@ -1440,7 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("audit confirm text_archive failed item=%s: %s", item_id, exc)
+                logger.warning("confirm text_archive failed path=%s: %s", gateway_path, exc)
                 return self._json(502, {"ok": False, "error": f"提交网关归档失败：{exc}"})
             if self.sync is not None:
                 self.sync.wake()
@@ -1453,14 +1527,14 @@ class Handler(BaseHTTPRequestHandler):
             answer = str(payload.get("answer") or "").strip()
             if not answer:
                 return self._json(400, {"ok": False, "error": "请填写事实说明或答案后再生成文档"})
-            title = str(payload.get("title") or payload.get("canonical_question") or f"巡检补充_{item_id}").strip()
-            title_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip(" .")[:40] or f"巡检补充_{item_id}"
+            title = str(payload.get("title") or payload.get("canonical_question") or default_stem).strip()
+            title_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip(" .")[:40] or default_stem
             canonical_q = str(payload.get("canonical_question") or title).strip()
             group_label = str(payload.get("group") or (session.get("group") if session else "") or "").strip()
             draft_md = (
                 f"# {title}\n\n"
                 f"## 对应问题\n{canonical_q}\n\n"
-                f"## 事实结论（夜间巡检人工确认）\n{answer}\n"
+                f"## 事实结论（人工确认补充）\n{answer}\n"
             )
             upload_payload: Dict[str, Any] = {
                 "uploader": operator,
@@ -1480,7 +1554,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upload_res = self.kb.upload(upload_payload)
         except Exception:  # noqa: BLE001
-            logger.exception("audit confirm upload failed item=%s", item_id)
+            logger.exception("confirm upload failed path=%s", gateway_path)
             return self._json(500, {"ok": False, "error": "文档上传处理失败，请联系管理员"})
 
         if not upload_res.get("ok"):
@@ -1509,7 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             confirm_res = self._call_gateway(
                 "POST",
-                f"/internal/team-kb/audit/items/{item_id}/confirm",
+                gateway_path,
                 {
                     "mode": "upload_review",
                     "review_id": held_review_id,
@@ -1517,10 +1591,10 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("audit confirm upload_review gateway call failed item=%s: %s", item_id, exc)
+            logger.warning("confirm upload_review gateway call failed path=%s: %s", gateway_path, exc)
             return self._json(502, {
                 "ok": False,
-                "error": f"文档已提交审核，但同步巡检状态失败：{exc}",
+                "error": f"文档已提交审核，但同步状态失败：{exc}",
                 "upload": upload_res,
             })
         if self.sync is not None:

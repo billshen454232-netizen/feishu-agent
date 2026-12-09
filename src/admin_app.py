@@ -420,11 +420,15 @@ def create_admin_app(
         return team_kb_audit.latest_report(status=status, limit=page_size, offset=(page - 1) * page_size)
 
     @app.get("/api/team-kb/audit/export")
-    async def export_team_kb_audit(status: Optional[str] = None, format: str = "csv") -> Response:
+    async def export_team_kb_audit(
+        status: Optional[str] = None,
+        format: str = "csv",
+        group: Optional[str] = None,
+    ) -> Response:
         if team_kb_audit is None:
             raise HTTPException(status_code=404, detail="team kb audit unavailable")
         fmt = "md" if format == "md" else "csv"
-        content, media_type, filename = team_kb_audit.export_report(status=status, fmt=fmt)
+        content, media_type, filename = team_kb_audit.export_report(status=status, fmt=fmt, group=group)
         return Response(
             content=content,
             media_type=media_type,
@@ -2050,7 +2054,8 @@ function renderAudit(data) {
           ${it.submitted_by ? `<div><dt>内网提交</dt><dd>${esc(it.submitted_by)}${it.review_id ? ` · ${esc(it.review_id)}` : ""}</dd></div>` : ""}
         </dl>
       </div>
-      ${it.diagnosis ? `<p class="reason">${esc(it.diagnosis)}</p>` : ""}
+      ${it.sample_answer ? `<div class="label">上次机器人原回答（原结论）</div><p class="reason">${esc(it.sample_answer)}</p>` : ""}
+      ${it.diagnosis ? `<p class="reason"><strong>AI 诊断：</strong>${esc(it.diagnosis)}</p>` : ""}
       ${paths ? `<p class="hint">命中文档：${paths}</p>` : ""}
       ${draft}
       <div class="row-actions">${acts}</div>

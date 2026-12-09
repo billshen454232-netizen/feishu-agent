@@ -298,6 +298,7 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
     items_by_q = {it["question"]: it for it in posted_reports[0]["items"]}
     assert items_by_q["网页端充值黄金怎么赠送"]["hit_count"] == 3  # 2 cached failures + 1 down
     assert items_by_q["网页端充值黄金怎么赠送"]["category"] == "retrieved"
+    assert items_by_q["网页端充值黄金怎么赠送"]["sample_answer"] == "答错了"
     assert items_by_q["网页端充值黄金怎么赠送"]["card_updated"] is True
     assert items_by_q["新未知机制怎么触发"]["category"] == "gap"
 
@@ -363,6 +364,7 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
                     "diagnosis": "全库未命中",
                     "suggested_group": "赛季组",
                     "suggested_owner": "金阳",
+                    "sample_answer": "上次错答：霸业阶段一开启",
                 },
                 {
                     "norm_question": "震怖机制触发条件",
@@ -416,10 +418,13 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
         csv_resp = admin.get("/api/team-kb/audit/export?format=csv")
         assert csv_resp.status_code == 200
         assert "text/csv" in csv_resp.headers["content-type"]
+        assert "原回答(原结论)" in csv_resp.text and "上次错答：霸业阶段一开启" in csv_resp.text
         assert "中兴活动什么霸业阶段开启" in csv_resp.text and "震怖机制触发条件" in csv_resp.text
+        csv_group_resp = admin.get("/api/team-kb/audit/export?format=csv&group=%E8%B5%9B%E5%AD%A3%E7%BB%84")
+        assert csv_group_resp.status_code == 200 and "中兴活动什么霸业阶段开启" in csv_group_resp.text and "震怖机制触发条件" not in csv_group_resp.text
         md_resp = admin.get("/api/team-kb/audit/export?format=md&status=open")
         assert md_resp.status_code == 200
-        assert "audit-export-1" in md_resp.text and "中兴活动什么霸业阶段开启" in md_resp.text
+        assert "audit-export-1" in md_resp.text and "上次原回答(原结论)" in md_resp.text and "上次错答：霸业阶段一开启" in md_resp.text
 
         items = client.get("/internal/team-kb/audit/items", headers=headers).json()["items"]
         season_item = next(it for it in items if it["question"] == "中兴活动什么霸业阶段开启")
@@ -619,6 +624,163 @@ def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, t
             assert st == 200 and res3["ok"] is True and res3["item"]["status"] == "reviewing"
             assert res3["item"]["submitted_by"] == "沈涛"
             assert sync_spy.woken >= 3
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_path):
+    import http.cookiejar
+    import threading
+    import urllib.error
+    import urllib.request
+
+    config_path = tmp_path / "gateway-config.json"
+    db_path = tmp_path / "jobs.sqlite3"
+    config_path.write_text(json.dumps({
+        "runtime": {"role": "gateway", "worker_token": "secret-token", "lease_timeout_seconds": 60},
+        "feishu": {"app_id": "app", "app_secret": "secret", "verification_token": "verify"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"database_path": str(db_path), "recovery_window_seconds": 600},
+    }), encoding="utf-8")
+    monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
+    monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: FakeFeishuClient())
+    gw_headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+
+    kb_root = tmp_path / "kb"
+    (kb_root / "cases" / "系统组").mkdir(parents=True)
+    kb = server.KnowledgeBase(kb_root, public_url="http://10.27.0.36:8090")
+    server._sync_entry_pages(kb_root / "site")
+    assert (kb_root / "site" / "workbench.html").is_file()
+    assert not (kb_root / "site" / "audit-confirm.html").exists()
+
+    def fake_ldap(**kwargs):
+        assert kwargs.get("password") == "ok"
+        return {"username": "shentao", "display_name": "沈涛(shentao)", "cn": "沈涛", "department": "测试"}
+
+    auth = server.ad_auth.AuthManager(tmp_path / "auth", groups_fn=kb.groups, ldap_fn=fake_ldap)
+
+    with TestClient(create_app(config_path)) as gw_client:
+        now = int(time.time())
+        qstore = TeamKbQuestionStore(db_path)
+        qa_store = QaStore(db_path)
+        # 1) Recent thumbs-down QA with original bot reply and group hint
+        qstore.ask("om_down_today", "oc_sys", "内城地转化可以转化多少块", group_hint="系统组", now=now - 100)
+        qstore.claim(now=now - 95)
+        qstore.finish("om_down_today", parse_answer({
+            "ok": True, "text": "原回答：可以转化8块。", "model": "m",
+            "sources": [{"title": "内城建筑", "group": "系统组", "owner": "张宇杰", "path": "系统组/张宇杰/内城建筑.md"}],
+        }), now=now - 90)
+        qa_store.record(
+            "om_down_today", "内城地转化可以转化多少块", "原回答：可以转化8块。",
+            sources={"team_kb": [{"title": "内城建筑", "group": "系统组", "owner": "张宇杰", "path": "系统组/张宇杰/内城建筑.md"}]},
+            model="m", elapsed_ms=100, domain=DOMAIN_TEAM_KB, now=now - 90,
+        )
+        qa_store.set_feedback("om_down_today", "down", user_id="ou_1", user_name="张三", now=now - 60)
+
+        # 2) Recent failed question
+        qstore.ask("om_fail_today", "oc_sys", "迁城冷却多久", group_hint="系统组", now=now - 50)
+        qstore.claim(now=now - 45)
+        qstore.finish("om_fail_today", {"ok": False, "text": "", "sources": [], "model": "", "error": "timeout"}, now=now - 30)
+
+        # 3) Nightly audit item with sample_answer
+        gw_client.post("/internal/team-kb/nightly-report", headers=gw_headers, json={
+            "report_id": "audit-wb-1",
+            "window_start": now - 3600,
+            "window_end": now,
+            "model": "m",
+            "raw_count": 1,
+            "items": [{
+                "norm_question": "立国需要多长时间",
+                "question": "立国需要多长时间",
+                "hit_count": 2,
+                "failure_types": "点踩 2",
+                "category": "gap",
+                "diagnosis": "缺失立国耗时数值",
+                "suggested_group": "系统组",
+                "suggested_owner": "苍安琪",
+                "sample_answer": "原回答：需要12小时。",
+            }],
+        })
+
+        # 4) Pending review upload
+        gw_client.post("/internal/team-kb/reviews", headers=gw_headers, json={"items": [{
+            "id": "rev-wb-1",
+            "path": "系统组/张宇杰/内城建筑.md",
+            "name": "内城建筑.md",
+            "group": "系统组",
+            "uploader": "张宇杰",
+            "owner": "张宇杰",
+            "cases": 15,
+            "uploaded_at": now - 40,
+        }]})
+
+        def gw_bridge(method, path, payload=None):
+            if method == "GET":
+                r = gw_client.get(path, headers=gw_headers)
+            else:
+                r = gw_client.post(path, headers=gw_headers, json=payload or {})
+            assert r.status_code < 400, r.text
+            return r.json()
+
+        class FakeSync:
+            def __init__(self):
+                self.woken = 0
+            def wake(self):
+                self.woken += 1
+
+        sync_spy = FakeSync()
+        monkeypatch.setattr(server.Handler, "kb", kb)
+        monkeypatch.setattr(server.Handler, "auth", auth)
+        monkeypatch.setattr(server.Handler, "gateway_call", gw_bridge)
+        monkeypatch.setattr(server.Handler, "sync", sync_spy)
+
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+        def call(method, path, payload=None):
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read().decode("utf-8")
+
+        try:
+            with urllib.request.urlopen(base + "/workbench.html", timeout=5) as resp:
+                assert resp.status == 200 and "知识库组员协作工作台" in resp.read().decode("utf-8")
+
+            st, _ = call("GET", "/api/workbench/overview?days=3")
+            assert st == 401
+
+            st, _ = call("POST", "/api/auth/login", {"username": "shentao", "password": "ok", "group": "系统组"})
+            assert st == 200
+
+            st, raw_ov = call("GET", "/api/workbench/overview?days=3")
+            ov = json.loads(raw_ov)
+            assert st == 200 and ov["ok"] is True
+            assert len(ov["feedback_items"]) == 2
+            down_it = next(x for x in ov["feedback_items"] if x["id"] == "om_down_today")
+            assert down_it["original_answer"] == "原回答：可以转化8块。" and down_it["group"] == "系统组"
+            assert ov["audit"]["items"][0]["sample_answer"] == "原回答：需要12小时。"
+            assert len(ov["reviews"]["pending"]) == 1 and ov["reviews"]["pending"][0]["review_id"] == "rev-wb-1"
+
+            st, csv_text = call("GET", "/api/workbench/audit/export?format=csv&group=%E7%B3%BB%E7%BB%9F%E7%BB%84")
+            assert st == 200 and "原回答(原结论)" in csv_text and "原回答：需要12小时。" in csv_text
+
+            st, fb_res_raw = call("POST", "/api/workbench/feedback/om_down_today/confirm", {
+                "mode": "text_archive",
+                "canonical_question": "内城地转化上限",
+                "answer": "内城单资源地块上限改为12块。",
+            })
+            fb_res = json.loads(fb_res_raw)
+            assert st == 200 and fb_res["ok"] is True and fb_res["item"]["status"] == "archived"
+            assert qa_store.get_record("om_down_today")["status"] == "archived"
+            assert any("12块" in x["answer"] for x in qa_store.team_kb_sync_items())
         finally:
             httpd.shutdown()
             httpd.server_close()

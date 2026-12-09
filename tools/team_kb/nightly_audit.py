@@ -104,10 +104,12 @@ def cluster_questions(
                 "vector": vec,
                 "raw_failed": 0,
                 "raw_down": 0,
-                "sample_answer": str(item.get("answer") or "")[:500],
+                "sample_answer": str(item.get("answer") or "")[:1500],
                 "norms": {norm_q},
             }
             clusters.append(matched)
+        elif not matched["sample_answer"] and item.get("answer"):
+            matched["sample_answer"] = str(item.get("answer") or "")[:1500]
         matched["norms"].add(norm_q)
         if kind == "down":
             matched["raw_down"] += 1
@@ -549,6 +551,7 @@ def run_once(
                 "matched_paths": item["matched_paths"],
                 "suggested_group": item["suggested_group"],
                 "suggested_owner": item["suggested_owner"],
+                "sample_answer": normalize.mask_text(str(item.get("sample_answer") or ""))[:1500],
                 "draft_answer": item["draft_answer"],
                 "card_updated": card_updated,
             })

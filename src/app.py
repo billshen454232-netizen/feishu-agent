@@ -970,6 +970,81 @@ def _add_gateway_worker_routes(
             raise HTTPException(status_code=404 if detail == "audit item not found" else 400, detail=detail) from exc
         return {"ok": True, "item": item}
 
+    @app.get("/internal/team-kb/audit/export", include_in_schema=False)
+    async def internal_export_audit(
+        status: Optional[str] = None,
+        format: str = "csv",
+        group: Optional[str] = None,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Export latest nightly audit report (including original bot answer) for intranet JKS."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        fmt = "md" if format == "md" else "csv"
+        content, media_type, filename = team_kb_audit.export_report(status=status, fmt=fmt, group=group)
+        return {"ok": True, "content": content, "media_type": media_type, "filename": filename}
+
+    @app.get("/internal/team-kb/workbench", include_in_schema=False)
+    async def get_internal_workbench(
+        days: int = 3,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Aggregated read-only + actionable data for the intranet Team KB member workbench."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        audit_data = team_kb_audit.list_for_confirm() if team_kb_audit is not None else {"report": None, "items": []}
+        feedback_items = team_kb_audit.recent_feedback_and_failures(days=days, limit=120) if team_kb_audit is not None else []
+        pending_reviews: list[dict[str, Any]] = []
+        rejected_reviews: list[dict[str, Any]] = []
+        if team_kb_reviews is not None:
+            p_rows, _ = team_kb_reviews.list_reviews("pending", limit=100, offset=0)
+            r_rows, _ = team_kb_reviews.list_reviews("rejected", limit=30, offset=0)
+            keep_keys = (
+                "review_id", "uploader", "group_name", "owner", "file_name", "target_path", "title",
+                "cases", "review_kind", "hits", "uploaded_at", "received_at", "status", "note",
+                "decided_by", "decided_at", "apply_ok", "apply_message",
+            )
+            pending_reviews = [{k: row.get(k) for k in keep_keys} for row in p_rows]
+            rejected_reviews = [{k: row.get(k) for k in keep_keys} for row in r_rows]
+        return {
+            "ok": True,
+            "days": max(1, min(int(days or 3), 30)),
+            "feedback_items": feedback_items,
+            "audit": audit_data,
+            "reviews": {
+                "pending": pending_reviews,
+                "rejected": rejected_reviews,
+            },
+        }
+
+    @app.post("/internal/team-kb/feedback/{message_id}/confirm", include_in_schema=False)
+    async def confirm_internal_feedback_item(
+        message_id: str,
+        payload: dict[str, Any],
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Resolve a recent thumbs-down/failed question via text answer (qa_archive) or pending review upload."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        try:
+            res = team_kb_audit.resolve_feedback_item(
+                message_id,
+                mode=str(payload.get("mode") or ""),
+                qa_store=qa_store,
+                answer=str(payload.get("answer") or ""),
+                canonical_question=str(payload.get("canonical_question") or ""),
+                review_id=str(payload.get("review_id") or ""),
+                operator=str(payload.get("operator") or ""),
+            )
+        except AuditError as exc:
+            detail = str(exc)
+            raise HTTPException(status_code=404 if detail == "feedback item not found" else 400, detail=detail) from exc
+        return {"ok": True, "item": res}
+
     @app.post("/internal/team-kb/questions/{question_id}/answer", include_in_schema=False)
     async def answer_team_kb_question(
         question_id: str,
