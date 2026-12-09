@@ -992,14 +992,15 @@ def _add_gateway_worker_routes(
 
     @app.get("/internal/team-kb/workbench", include_in_schema=False)
     async def get_internal_workbench(
-        days: int = 3,
+        days: int = 0,
         authorization: Optional[str] = Header(default=None),
         x_feishu_worker_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         """Aggregated read-only + actionable data for the intranet Team KB member workbench."""
         require_team_kb_questions(authorization, x_feishu_worker_id)
         audit_data = team_kb_audit.list_for_confirm() if team_kb_audit is not None else {"report": None, "items": []}
-        feedback_items = team_kb_audit.recent_feedback_and_failures(days=days, limit=120) if team_kb_audit is not None else []
+        norm_days = 0 if int(days or 0) <= 0 else min(int(days), 30)
+        feedback_items = team_kb_audit.recent_feedback_and_failures(days=norm_days, limit=200) if team_kb_audit is not None else []
         pending_reviews: list[dict[str, Any]] = []
         rejected_reviews: list[dict[str, Any]] = []
         if team_kb_reviews is not None:
@@ -1014,7 +1015,7 @@ def _add_gateway_worker_routes(
             rejected_reviews = [{k: row.get(k) for k in keep_keys} for row in r_rows]
         return {
             "ok": True,
-            "days": max(1, min(int(days or 3), 30)),
+            "days": norm_days,
             "feedback_items": feedback_items,
             "audit": audit_data,
             "reviews": {

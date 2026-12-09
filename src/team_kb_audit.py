@@ -931,15 +931,16 @@ class TeamKbAuditStore:
     def recent_feedback_and_failures(
         self,
         *,
-        days: int = 3,
-        limit: int = 100,
+        days: int = 0,
+        limit: int = 200,
         now: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        """List recent Team KB thumbs-down answers and failed questions with original bot replies."""
+        """List Team KB thumbs-down answers and failed questions with original bot replies (days=0 means all)."""
         ts = int(time.time()) if now is None else int(now)
-        window_days = max(1, min(int(days or 3), 30))
-        cutoff = max(0, ts - window_days * 86400)
-        cap = max(1, min(int(limit or 100), 300))
+        raw_days = int(days or 0)
+        window_days = 0 if raw_days <= 0 else min(raw_days, 30)
+        cutoff = 0 if window_days == 0 else max(0, ts - window_days * 86400)
+        cap = max(1, min(int(limit or 200), 300))
         items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         with closing(self._connect()) as conn:

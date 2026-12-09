@@ -1330,9 +1330,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法读取协作数据"})
             qs = parse_qs(url.query)
             try:
-                days = max(1, min(int((qs.get("days") or ["3"])[0]), 30))
+                raw_days = int((qs.get("days") or ["0"])[0])
+                days = 0 if raw_days <= 0 else min(raw_days, 30)
             except ValueError:
-                days = 3
+                days = 0
             try:
                 data = dict(self._call_gateway("GET", f"/internal/team-kb/workbench?days={days}") or {})
             except Exception as exc:  # noqa: BLE001
