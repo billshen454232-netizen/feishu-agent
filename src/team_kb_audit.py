@@ -1045,6 +1045,320 @@ class TeamKbAuditStore:
         items.sort(key=lambda it: -int(it.get("event_at") or 0))
         return items[:cap]
 
+    @staticmethod
+    def _extract_group_from_sources(raw_sources: Any, *, wrapped: bool) -> str:
+        try:
+            parsed = json.loads(raw_sources or ("{}" if wrapped else "[]"))
+        except (ValueError, TypeError):
+            return ""
+        arr = parsed.get("team_kb") if (wrapped and isinstance(parsed, dict)) else parsed
+        if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+            return str(arr[0].get("group") or "").strip()
+        return ""
+
+    def workbench_feedback_page(
+        self,
+        *,
+        days: int = 0,
+        status: str = "open",
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Two-phase server-side paginated query for Team KB feedback & failed items."""
+        ts = int(time.time()) if now is None else int(now)
+        raw_days = int(days or 0)
+        window_days = 0 if raw_days <= 0 else min(raw_days, 30)
+        cutoff = 0 if window_days == 0 else max(0, ts - window_days * 86400)
+        p = max(1, int(page or 1))
+        ps = max(1, min(int(page_size or 15), 50))
+        st_filter = str(status or "open").strip()
+        if st_filter not in ("open", "all", "archived"):
+            st_filter = "open"
+        clean_group = str(group or "all").strip()
+
+        meta_rows: list[tuple[int, str, str, str, str]] = []  # (event_at, src_table, id, status, group)
+        seen_ids: set[str] = set()
+        with closing(self._connect()) as conn:
+            has_questions = self._has_table(conn, "team_kb_questions")
+            has_qa_records = self._has_table(conn, "qa_records")
+            has_archive = self._has_table(conn, "qa_archive")
+            archived_qids: set[str] = set()
+            if has_archive:
+                archived_qids = {
+                    str(r[0]) for r in conn.execute(
+                        "SELECT DISTINCT source_message_id FROM qa_archive WHERE status = 'active' AND source_message_id != ''"
+                    ).fetchall()
+                }
+            if has_qa_records:
+                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
+                g_col = "COALESCE(q.group_hint, '') AS group_hint" if has_questions else "'' AS group_hint"
+                rows = conn.execute(
+                    f"SELECT r.message_id, r.status, COALESCE(NULLIF(r.feedback_at, 0), r.created_at) AS event_at, "
+                    f"{g_col}, r.sources_json "
+                    f"FROM qa_records r {q_join} "
+                    "WHERE r.domain = ? "
+                    "  AND r.status != 'dismissed' "
+                    "  AND (r.feedback = 'down' OR r.status IN ('correcting', 'imported')) "
+                    "  AND COALESCE(NULLIF(r.feedback_at, 0), r.created_at) >= ?",
+                    (DOMAIN_TEAM_KB, cutoff),
+                ).fetchall()
+                for r in rows:
+                    mid = str(r["message_id"])
+                    seen_ids.add(mid)
+                    grp = str(r["group_hint"] or "").strip() or self._extract_group_from_sources(r["sources_json"], wrapped=True) or "未分组"
+                    meta_rows.append((int(r["event_at"] or 0), "qa", mid, str(r["status"] or "pending"), grp))
+            if has_questions:
+                dismiss_clause = (
+                    "  AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND r.status = 'dismissed') "
+                    if has_qa_records else ""
+                )
+                rows = conn.execute(
+                    "SELECT question_id, COALESCE(NULLIF(answered_at, 0), asked_at) AS event_at, group_hint, sources_json "
+                    "FROM team_kb_questions "
+                    "WHERE source = 'team_kb' AND status = 'failed' "
+                    "  AND COALESCE(error, '') != 'cached_timeout' "
+                    f"{dismiss_clause}"
+                    "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ?",
+                    (cutoff,),
+                ).fetchall()
+                for r in rows:
+                    qid = str(r["question_id"])
+                    if qid in seen_ids:
+                        continue
+                    seen_ids.add(qid)
+                    grp = str(r["group_hint"] or "").strip() or self._extract_group_from_sources(r["sources_json"], wrapped=False) or "未分组"
+                    st_val = "archived" if qid in archived_qids else "failed"
+                    meta_rows.append((int(r["event_at"] or 0), "q", qid, st_val, grp))
+
+            open_total = sum(1 for _, _, _, st_val, _ in meta_rows if st_val != "archived")
+            if st_filter == "open":
+                st_rows = [m for m in meta_rows if m[3] != "archived"]
+            elif st_filter == "archived":
+                st_rows = [m for m in meta_rows if m[3] == "archived"]
+            else:
+                st_rows = list(meta_rows)
+
+            group_counts: dict[str, int] = {}
+            for _, _, _, _, grp in st_rows:
+                group_counts[grp] = group_counts.get(grp, 0) + 1
+            total_status = len(st_rows)
+
+            if clean_group and clean_group != "all":
+                matched = [m for m in st_rows if m[4] == clean_group]
+            else:
+                matched = st_rows
+            matched.sort(key=lambda m: (-m[0], m[2]))
+            total = len(matched)
+            page_slice = matched[(p - 1) * ps : p * ps]
+
+            qa_ids = [m[2] for m in page_slice if m[1] == "qa"]
+            q_ids = [m[2] for m in page_slice if m[1] == "q"]
+            by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+            if qa_ids:
+                ph = ",".join("?" * len(qa_ids))
+                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
+                q_cols = (
+                    "COALESCE(q.group_hint, '') AS group_hint, COALESCE(q.error, '') AS q_error"
+                    if has_questions else "'' AS group_hint, '' AS q_error"
+                )
+                for row in conn.execute(f"SELECT r.*, {q_cols} FROM qa_records r {q_join} WHERE r.message_id IN ({ph})", qa_ids).fetchall():
+                    mid = str(row["message_id"])
+                    try:
+                        parsed_sources = json.loads(row["sources_json"] or "{}")
+                    except (ValueError, TypeError):
+                        parsed_sources = {}
+                    team_sources = parsed_sources.get("team_kb") if isinstance(parsed_sources, dict) else []
+                    if not isinstance(team_sources, list):
+                        team_sources = []
+                    grp = str(row["group_hint"] or "").strip()
+                    if not grp and team_sources and isinstance(team_sources[0], dict):
+                        grp = str(team_sources[0].get("group") or "").strip()
+                    by_key[("qa", mid)] = {
+                        "id": mid,
+                        "kind": "down" if str(row["feedback"] or "") == "down" else "correcting",
+                        "question": str(row["question"] or ""),
+                        "original_answer": str(row["answer"] or ""),
+                        "sources": team_sources,
+                        "group": grp,
+                        "feedback": str(row["feedback"] or ""),
+                        "feedback_user": str(row["feedback_name"] or row["feedback_user"] or ""),
+                        "status": str(row["status"] or "pending"),
+                        "error": str(row["q_error"] or ""),
+                        "answer_model": str(row["answer_model"] or ""),
+                        "event_at": int(row["feedback_at"] or row["created_at"] or 0),
+                    }
+            if q_ids:
+                ph = ",".join("?" * len(q_ids))
+                for row in conn.execute(f"SELECT * FROM team_kb_questions WHERE question_id IN ({ph})", q_ids).fetchall():
+                    qid = str(row["question_id"])
+                    try:
+                        sources = json.loads(row["sources_json"] or "[]")
+                    except (ValueError, TypeError):
+                        sources = []
+                    if not isinstance(sources, list):
+                        sources = []
+                    grp = str(row["group_hint"] or "").strip() if "group_hint" in row.keys() else ""
+                    if not grp and sources and isinstance(sources[0], dict):
+                        grp = str(sources[0].get("group") or "").strip()
+                    by_key[("q", qid)] = {
+                        "id": qid,
+                        "kind": "failed",
+                        "question": str(row["text"] or ""),
+                        "original_answer": str(row["answer"] or ""),
+                        "sources": sources,
+                        "group": grp,
+                        "feedback": "",
+                        "feedback_user": "",
+                        "status": "archived" if qid in archived_qids else "failed",
+                        "error": str(row["error"] or ""),
+                        "answer_model": str(row["model"] or ""),
+                        "event_at": int(row["answered_at"] or row["asked_at"] or 0),
+                    }
+
+        items = [by_key[(m[1], m[2])] for m in page_slice if (m[1], m[2]) in by_key]
+        return {
+            "items": items,
+            "total": total,
+            "total_status": total_status,
+            "open_count": open_total,
+            "group_counts": group_counts,
+            "page": p,
+            "page_size": ps,
+            "days": window_days,
+        }
+
+    def workbench_audit_page(
+        self,
+        *,
+        status: str = "open",
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+    ) -> dict[str, Any]:
+        """Server-side paginated query for nightly audit items in the intranet workbench."""
+        p = max(1, int(page or 1))
+        ps = max(1, min(int(page_size or 15), 50))
+        st_filter = str(status or "open").strip()
+        if st_filter not in ("all", *AUDIT_ITEM_STATUSES):
+            st_filter = "open"
+        clean_group = str(group or "all").strip()
+
+        with closing(self._connect()) as conn:
+            rep = conn.execute("SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC, rowid DESC LIMIT 1").fetchone()
+            if rep is None:
+                return {
+                    "report": None,
+                    "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "resolved": 0, "dismissed": 0},
+                    "items": [],
+                    "total": 0,
+                    "total_status": 0,
+                    "group_counts": {},
+                    "page": p,
+                    "page_size": ps,
+                }
+            report = {
+                "report_id": rep["report_id"],
+                "run_at": int(rep["run_at"]),
+                "window_start": int(rep["window_start"]),
+                "window_end": int(rep["window_end"]),
+                "model": rep["model"],
+                "raw_count": int(rep["raw_count"]),
+                "cluster_count": int(rep["cluster_count"]),
+                "summary": json.loads(rep["summary_json"] or "{}"),
+            }
+            base_where = "(report_id = ? OR status IN ('open', 'reviewing'))"
+            base_params: list[Any] = [rep["report_id"]]
+
+            st_rows = conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM team_kb_audit_items WHERE {base_where} GROUP BY status",
+                base_params,
+            ).fetchall()
+            st_map = {str(r["status"]): int(r["n"]) for r in st_rows}
+            summary_counts = {
+                "open": st_map.get("open", 0),
+                "reviewing": st_map.get("reviewing", 0),
+                "resolved": st_map.get("resolved", 0),
+                "dismissed": st_map.get("dismissed", 0),
+            }
+            summary_counts["active"] = summary_counts["open"] + summary_counts["reviewing"] + summary_counts["resolved"]
+
+            if st_filter == "all":
+                status_where = f"{base_where} AND status != 'dismissed'"
+                status_params = list(base_params)
+            else:
+                status_where = f"{base_where} AND status = ?"
+                status_params = [*base_params, st_filter]
+
+            grp_rows = conn.execute(
+                f"SELECT COALESCE(NULLIF(TRIM(suggested_group), ''), '未分组') AS grp, COUNT(*) AS n "
+                f"FROM team_kb_audit_items WHERE {status_where} GROUP BY grp",
+                status_params,
+            ).fetchall()
+            group_counts = {str(r["grp"]): int(r["n"]) for r in grp_rows}
+            total_status = sum(group_counts.values())
+
+            where = status_where
+            params = list(status_params)
+            if clean_group and clean_group != "all":
+                if clean_group == "未分组":
+                    where += " AND TRIM(COALESCE(suggested_group, '')) = ''"
+                else:
+                    where += " AND TRIM(COALESCE(suggested_group, '')) = ?"
+                    params.append(clean_group)
+            total = int(conn.execute(f"SELECT COUNT(*) FROM team_kb_audit_items WHERE {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT * FROM team_kb_audit_items WHERE {where} "
+                "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewing' THEN 1 ELSE 2 END, "
+                "hit_count DESC, item_id DESC LIMIT ? OFFSET ?",
+                (*params, ps, (p - 1) * ps),
+            ).fetchall()
+            items = [self._row_to_item(row) for row in rows]
+        return {
+            "report": report,
+            "summary_counts": summary_counts,
+            "items": items,
+            "total": total,
+            "total_status": total_status,
+            "group_counts": group_counts,
+            "page": p,
+            "page_size": ps,
+        }
+
+    def workbench_badge_counts(self, *, now: Optional[int] = None) -> dict[str, int]:
+        """Lightweight badge counts for workbench tabs without loading record bodies."""
+        with closing(self._connect()) as conn:
+            audit_open = int(conn.execute("SELECT COUNT(*) FROM team_kb_audit_items WHERE status = 'open'").fetchone()[0])
+            fb_open = 0
+            has_qa = self._has_table(conn, "qa_records")
+            has_q = self._has_table(conn, "team_kb_questions")
+            has_arc = self._has_table(conn, "qa_archive")
+            if has_qa:
+                fb_open += int(conn.execute(
+                    "SELECT COUNT(*) FROM qa_records "
+                    "WHERE domain = ? AND status NOT IN ('archived', 'dismissed') "
+                    "  AND (feedback = 'down' OR status IN ('correcting', 'imported'))",
+                    (DOMAIN_TEAM_KB,),
+                ).fetchone()[0])
+            if has_q:
+                excl_qa = (
+                    " AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND (r.status = 'dismissed' OR r.feedback = 'down' OR r.status IN ('correcting', 'imported'))) "
+                    if has_qa else ""
+                )
+                excl_arc = (
+                    " AND NOT EXISTS (SELECT 1 FROM qa_archive a WHERE a.source_message_id = team_kb_questions.question_id AND a.status = 'active') "
+                    if has_arc else ""
+                )
+                fb_open += int(conn.execute(
+                    "SELECT COUNT(*) FROM team_kb_questions "
+                    "WHERE source = 'team_kb' AND status = 'failed' "
+                    "  AND COALESCE(error, '') != 'cached_timeout'"
+                    f"{excl_qa}{excl_arc}"
+                ).fetchone()[0])
+        return {"feedback_open": fb_open, "audit_open": audit_open}
+
     def resolve_feedback_item(
         self,
         message_id: str,

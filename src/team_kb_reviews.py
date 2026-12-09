@@ -145,6 +145,65 @@ class TeamKbReviewStore:
             ).fetchall()
         return [self._public(row) for row in rows], total
 
+    def list_reviews_paged(
+        self,
+        *,
+        status: str = REVIEW_PENDING,
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+    ) -> dict[str, Any]:
+        """Server-side paginated query for the intranet member workbench (read-only transparency)."""
+        p = max(1, int(page or 1))
+        ps = max(1, min(int(page_size or 15), 50))
+        if status == "all":
+            st_clause = "status IN (?, ?)"
+            st_params: list[Any] = [REVIEW_PENDING, REVIEW_REJECTED]
+        elif status in (REVIEW_PENDING, REVIEW_REJECTED):
+            st_clause = "status = ?"
+            st_params = [status]
+        else:
+            st_clause = "status = ?"
+            st_params = [REVIEW_PENDING]
+
+        clean_group = str(group or "all").strip()
+        keep_keys = (
+            "review_id", "uploader", "group_name", "owner", "file_name", "target_path", "title",
+            "cases", "review_kind", "hits", "uploaded_at", "received_at", "status", "note",
+            "decided_by", "decided_at", "apply_ok", "apply_message",
+        )
+        with self._connect() as conn:
+            grp_rows = conn.execute(
+                f"SELECT COALESCE(NULLIF(TRIM(group_name), ''), '未分组') AS grp, COUNT(*) AS n "
+                f"FROM team_kb_reviews WHERE {st_clause} GROUP BY grp",
+                st_params,
+            ).fetchall()
+            group_counts = {str(r["grp"]): int(r["n"]) for r in grp_rows}
+            total_status = sum(group_counts.values())
+
+            where = st_clause
+            params = list(st_params)
+            if clean_group and clean_group != "all":
+                if clean_group == "未分组":
+                    where += " AND TRIM(COALESCE(group_name, '')) = ''"
+                else:
+                    where += " AND TRIM(COALESCE(group_name, '')) = ?"
+                    params.append(clean_group)
+            total = int(conn.execute(f"SELECT COUNT(*) FROM team_kb_reviews WHERE {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT * FROM team_kb_reviews WHERE {where} ORDER BY received_at DESC LIMIT ? OFFSET ?",
+                (*params, ps, (p - 1) * ps),
+            ).fetchall()
+        items = [{k: self._public(row).get(k) for k in keep_keys} for row in rows]
+        return {
+            "items": items,
+            "total": total,
+            "total_status": total_status,
+            "group_counts": group_counts,
+            "page": p,
+            "page_size": ps,
+        }
+
     def count_pending(self) -> int:
         with self._connect() as conn:
             return conn.execute("SELECT COUNT(*) FROM team_kb_reviews WHERE status = ?", (REVIEW_PENDING,)).fetchone()[0]

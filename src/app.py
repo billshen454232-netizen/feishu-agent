@@ -1024,6 +1024,63 @@ def _add_gateway_worker_routes(
             },
         }
 
+    @app.get("/internal/team-kb/workbench/summary", include_in_schema=False)
+    async def get_internal_workbench_summary(
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Lightweight badge counts for the intranet member workbench."""
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        counts = team_kb_audit.workbench_badge_counts() if team_kb_audit is not None else {"feedback_open": 0, "audit_open": 0}
+        counts["reviews_pending"] = team_kb_reviews.count_pending() if team_kb_reviews is not None else 0
+        return {"ok": True, "counts": counts}
+
+    @app.get("/internal/team-kb/workbench/feedback", include_in_schema=False)
+    async def get_internal_workbench_feedback(
+        days: int = 0,
+        status: str = "open",
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"ok": True, "items": [], "total": 0, "total_status": 0, "open_count": 0, "group_counts": {}, "page": 1, "page_size": 15}
+        data = team_kb_audit.workbench_feedback_page(days=days, status=status, group=group, page=page, page_size=page_size)
+        return {"ok": True, **data}
+
+    @app.get("/internal/team-kb/workbench/audit", include_in_schema=False)
+    async def get_internal_workbench_audit(
+        status: str = "open",
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"ok": True, "report": None, "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "resolved": 0, "dismissed": 0}, "items": [], "total": 0, "total_status": 0, "group_counts": {}, "page": 1, "page_size": 15}
+        data = team_kb_audit.workbench_audit_page(status=status, group=group, page=page, page_size=page_size)
+        return {"ok": True, **data}
+
+    @app.get("/internal/team-kb/workbench/reviews", include_in_schema=False)
+    async def get_internal_workbench_reviews(
+        status: str = "pending",
+        group: str = "all",
+        page: int = 1,
+        page_size: int = 15,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_reviews is None:
+            return {"ok": True, "items": [], "total": 0, "total_status": 0, "group_counts": {}, "page": 1, "page_size": 15}
+        data = team_kb_reviews.list_reviews_paged(status=status, group=group, page=page, page_size=page_size)
+        return {"ok": True, **data}
+
     @app.post("/internal/team-kb/feedback/{message_id}/confirm", include_in_schema=False)
     async def confirm_internal_feedback_item(
         message_id: str,

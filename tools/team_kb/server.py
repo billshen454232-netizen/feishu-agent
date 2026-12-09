@@ -1321,6 +1321,13 @@ class Handler(BaseHTTPRequestHandler):
             result = self.kb.index.search(query)
             result["ms"] = round((time.perf_counter() - started) * 1000, 1)
             return self._json(200, result)
+        if url.path in (
+            "/api/workbench/summary",
+            "/api/workbench/feedback",
+            "/api/workbench/audit",
+            "/api/workbench/reviews",
+        ):
+            return self._proxy_workbench_get(url)
         if url.path == "/api/workbench/overview":
             if self.auth is not None:
                 session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
@@ -1483,6 +1490,54 @@ class Handler(BaseHTTPRequestHandler):
                 payload["group"] = session["group"]
             if not str(payload.get("owner") or "").strip():
                 payload["owner"] = session["name"]
+
+    def _proxy_workbench_get(self, url) -> None:
+        if self.auth is not None:
+            session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+            if session is None:
+                return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录后再查看协作台"})
+        if self.gateway_call is None:
+            return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法读取协作数据"})
+        qs = parse_qs(url.query)
+        endpoint = url.path[len("/api/workbench/"):]
+        parts: List[str] = []
+        if endpoint == "feedback":
+            try:
+                raw_days = int((qs.get("days") or ["0"])[0])
+                days = 0 if raw_days <= 0 else min(raw_days, 30)
+            except ValueError:
+                days = 0
+            parts.append(f"days={days}")
+        if endpoint in ("feedback", "audit", "reviews"):
+            st = str((qs.get("status") or [""])[0] or "").strip()
+            grp = str((qs.get("group") or [""])[0] or "").strip()
+            try:
+                page = max(1, int((qs.get("page") or ["1"])[0]))
+            except ValueError:
+                page = 1
+            try:
+                page_size = max(1, min(int((qs.get("page_size") or ["15"])[0]), 50))
+            except ValueError:
+                page_size = 15
+            if st:
+                parts.append(f"status={quote(st, safe='')}")
+            if grp:
+                parts.append(f"group={quote(grp, safe='')}")
+            parts.append(f"page={page}")
+            parts.append(f"page_size={page_size}")
+        gw_path = f"/internal/team-kb/workbench/{endpoint}" + ("?" + "&".join(parts) if parts else "")
+        try:
+            data = dict(self._call_gateway("GET", gw_path) or {})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("fetch workbench %s failed: %s", endpoint, exc)
+            return self._json(502, {"ok": False, "error": f"读取网关协作数据失败：{exc}"})
+        try:
+            groups = list(self.kb.groups())
+        except ValueError:
+            groups = []
+        data["ok"] = True
+        data["groups"] = groups
+        return self._json(200, data)
 
     def _confirm_to_gateway(self, gateway_path: str, default_stem: str) -> None:
         session = None

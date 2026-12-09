@@ -769,6 +769,26 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             assert ov["audit"]["items"][0]["sample_answer"] == "原回答：需要12小时。"
             assert len(ov["reviews"]["pending"]) == 1 and ov["reviews"]["pending"][0]["review_id"] == "rev-wb-1"
 
+            # Server-side paginated per-tab endpoints + summary counts
+            st, sum_raw = call("GET", "/api/workbench/summary")
+            sum_data = json.loads(sum_raw)
+            assert st == 200 and sum_data["counts"] == {"feedback_open": 2, "audit_open": 1, "reviews_pending": 1}
+
+            st, fbp1_raw = call("GET", "/api/workbench/feedback?days=0&status=open&page=1&page_size=1")
+            fbp1 = json.loads(fbp1_raw)
+            assert st == 200 and fbp1["total"] == 2 and len(fbp1["items"]) == 1 and fbp1["group_counts"]["系统组"] == 2
+            st, fbp2_raw = call("GET", "/api/workbench/feedback?days=0&status=open&page=2&page_size=1")
+            fbp2 = json.loads(fbp2_raw)
+            assert st == 200 and len(fbp2["items"]) == 1 and fbp2["items"][0]["id"] != fbp1["items"][0]["id"]
+
+            st, aup_raw = call("GET", "/api/workbench/audit?status=open&group=%E7%B3%BB%E7%BB%9F%E7%BB%84&page=1&page_size=1")
+            aup = json.loads(aup_raw)
+            assert st == 200 and aup["total"] == 1 and aup["summary_counts"]["active"] == 1 and aup["items"][0]["sample_answer"] == "原回答：需要12小时。"
+
+            st, rvp_raw = call("GET", "/api/workbench/reviews?status=pending&page=1&page_size=1")
+            rvp = json.loads(rvp_raw)
+            assert st == 200 and rvp["total"] == 1 and rvp["items"][0]["review_id"] == "rev-wb-1"
+
             st, csv_text = call("GET", "/api/workbench/audit/export?format=csv&group=%E7%B3%BB%E7%BB%9F%E7%BB%84")
             assert st == 200 and "原回答(原结论)" in csv_text and "原回答：需要12小时。" in csv_text
 

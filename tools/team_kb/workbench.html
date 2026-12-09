@@ -13,8 +13,6 @@
       --muted: #57606a;
       --primary: #42b983;
       --primary-dark: #33996b;
-      --warn-bg: #fff8e5;
-      --warn-bd: #f0d58c;
       --info-bg: #eef7ff;
       --info-bd: #b6d7fb;
       --ok-bg: #eefcf4;
@@ -58,7 +56,7 @@
       background: var(--primary); color: #fff; font-size: 13px; font-weight: 500; cursor: pointer;
     }
     .btn:hover:not(:disabled) { background: var(--primary-dark); }
-    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .btn-outline { background: #fff; color: var(--text); border-color: var(--border); }
     .btn-outline:hover:not(:disabled) { background: #f3f4f6; }
     .btn-sm { padding: 4px 10px; font-size: 12px; }
@@ -95,12 +93,14 @@
     .orig-box {
       background: #fff9f2; border: 1px solid #f2d3b1; border-left: 3px solid #e07b24;
       border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 8px 0; white-space: pre-wrap;
+      max-height: 220px; overflow-y: auto;
     }
     .draft-box {
       background: #f4f9ff; border: 1px solid #cfe3fb; border-radius: 6px; padding: 9px 12px;
-      font-size: 13px; margin: 8px 0; white-space: pre-wrap;
+      font-size: 13px; margin: 8px 0; white-space: pre-wrap; max-height: 220px; overflow-y: auto;
     }
     .diag-box { font-size: 13px; color: var(--muted); margin: 6px 0; }
+    .card-actions-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #f0f2f5; }
     .mode-switch { display: flex; gap: 8px; margin: 12px 0 8px; border-bottom: 1px solid #eceef1; padding-bottom: 8px; }
     .mode-btn { padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: #fff; cursor: pointer; font-size: 12px; }
     .mode-btn.active { background: #f0f9f4; border-color: var(--primary); color: #1d6b43; font-weight: 600; }
@@ -113,6 +113,13 @@
     .status-banner.ok { background: var(--ok-bg); border: 1px solid var(--ok-bd); color: #1b653f; }
     .status-banner.err { background: var(--err-bg); border: 1px solid var(--err-bd); color: #9f2720; }
     .empty { text-align: center; color: var(--muted); padding: 36px 16px; background: #fff; border: 1px dashed var(--border); border-radius: 8px; }
+    .loading-box { text-align: center; color: var(--muted); padding: 28px 16px; background: #fff; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+    .pager {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+      margin-top: 14px; padding: 10px 14px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; font-size: 13px; color: var(--muted);
+    }
+    .pager-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     code { background: #eff2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
     [hidden] { display: none !important; }
   </style>
@@ -133,7 +140,7 @@
   <div class="user-bar" id="user-bar" hidden>
     <span>已登录域账号：<strong id="user-display"></strong></span>
     <div style="display:flex;gap:8px;align-items:center;">
-      <button type="button" id="refresh-all-btn" class="btn btn-outline btn-sm">刷新数据</button>
+      <button type="button" id="refresh-all-btn" class="btn btn-outline btn-sm">刷新当前页</button>
       <button type="button" id="logout-btn" class="btn btn-outline btn-sm">退出登录</button>
     </div>
   </div>
@@ -165,9 +172,9 @@
 
   <div id="main-work" hidden>
     <div class="main-tabs">
-      <button type="button" class="main-tab active" data-tab="feedback">点踩与异常 <span class="tab-badge" id="cnt-feedback">0</span></button>
-      <button type="button" class="main-tab" data-tab="audit">夜间巡检与导出 <span class="tab-badge" id="cnt-audit">0</span></button>
-      <button type="button" class="main-tab" data-tab="reviews">待审核上传进度 <span class="tab-badge" id="cnt-reviews">0</span></button>
+      <button type="button" class="main-tab active" data-tab="feedback">点踩与异常 <span class="tab-badge" id="cnt-feedback">–</span></button>
+      <button type="button" class="main-tab" data-tab="audit">夜间巡检与导出 <span class="tab-badge" id="cnt-audit">–</span></button>
+      <button type="button" class="main-tab" data-tab="reviews">待审核上传进度 <span class="tab-badge" id="cnt-reviews">–</span></button>
     </div>
 
     <section id="pane-feedback">
@@ -189,6 +196,7 @@
         </div>
       </div>
       <div id="fb-list"></div>
+      <div id="fb-pager" class="pager" hidden></div>
     </section>
 
     <section id="pane-audit" hidden>
@@ -209,6 +217,7 @@
         </div>
       </div>
       <div id="audit-list"></div>
+      <div id="audit-pager" class="pager" hidden></div>
     </section>
 
     <section id="pane-reviews" hidden>
@@ -224,6 +233,7 @@
         </div>
       </div>
       <div id="rev-list"></div>
+      <div id="rev-pager" class="pager" hidden></div>
     </section>
   </div>
 
@@ -240,7 +250,9 @@
         fbStatus: 'open',
         auditStatus: 'open',
         revFilter: 'pending',
-        overview: null
+        page: 1,
+        pageSize: 15,
+        reqSeq: 0
       };
 
       function esc(s) {
@@ -261,9 +273,11 @@
         var tab = p.get('tab');
         var grp = p.get('group');
         var days = p.get('days');
+        var page = p.get('page');
         if (tab && ['feedback', 'audit', 'reviews'].indexOf(tab) >= 0) state.tab = tab;
         if (grp) state.selectedGroup = grp;
         if (days && ['0', '1', '3', '7', '30'].indexOf(days) >= 0) state.days = Number(days);
+        if (page && /^[0-9]+$/.test(page) && Number(page) >= 1) state.page = Number(page);
       }
 
       function writeHash() {
@@ -271,6 +285,7 @@
         p.set('tab', state.tab);
         if (state.selectedGroup && state.selectedGroup !== 'all') p.set('group', state.selectedGroup);
         if (state.days !== 0) p.set('days', String(state.days));
+        if (state.page > 1) p.set('page', String(state.page));
         history.replaceState(null, '', '#' + p.toString());
       }
 
@@ -280,77 +295,38 @@
         }).join('');
       }
 
-      function applyAuth(data) {
-        state.authRequired = Boolean(data.auth_required);
-        state.groups = data.groups || [];
-        state.user = data.authenticated ? data.user : null;
-        if (state.user) {
-          $('user-display').textContent = state.user.name + (state.user.group ? '（' + state.user.group + '）' : '');
-          $('user-bar').hidden = false;
-          $('auth-card').hidden = true;
-          $('main-work').hidden = false;
-          return loadOverview();
-        }
-        $('user-bar').hidden = true;
-        if (state.authRequired) {
-          $('auth-card').hidden = false;
-          $('main-work').hidden = true;
-        } else {
-          $('auth-card').hidden = true;
-          $('main-work').hidden = false;
-          return loadOverview();
-        }
+      function apiJson(url) {
+        return fetch(url, {cache: 'no-store', credentials: 'same-origin'})
+          .then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); });
       }
 
-      function refreshAuth() {
-        return fetch('api/auth/me', {cache: 'no-store', credentials: 'same-origin'})
-          .then(function (r) { if (!r.ok) throw new Error('auth unavailable'); return r.json(); })
-          .then(applyAuth)
-          .catch(function () {
-            $('global-err').textContent = '无法连接知识库认证服务，请刷新重试。';
-            $('global-err').hidden = false;
-          });
+      function loadBadges() {
+        return apiJson('api/workbench/summary').then(function (res) {
+          if (res.status === 401) {
+            $('auth-card').hidden = false;
+            $('main-work').hidden = true;
+            return;
+          }
+          if (!res.ok || !res.data || !res.data.ok) return;
+          if (Array.isArray(res.data.groups) && res.data.groups.length) state.groups = res.data.groups;
+          var c = res.data.counts || {};
+          $('cnt-feedback').textContent = c.feedback_open != null ? c.feedback_open : 0;
+          $('cnt-audit').textContent = c.audit_open != null ? c.audit_open : 0;
+          $('cnt-reviews').textContent = c.reviews_pending != null ? c.reviews_pending : 0;
+        }).catch(function () {});
       }
 
-      function loadOverview() {
-        $('global-err').hidden = true;
-        $('fb-days').value = String(state.days);
-        return fetch('api/workbench/overview?days=' + encodeURIComponent(state.days), {cache: 'no-store', credentials: 'same-origin'})
-          .then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); })
-          .then(function (res) {
-            if (res.status === 401) {
-              $('auth-card').hidden = false;
-              $('main-work').hidden = true;
-              return;
-            }
-            if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '加载协作数据失败');
-            state.overview = res.data;
-            if (Array.isArray(res.data.groups) && res.data.groups.length) state.groups = res.data.groups;
-            renderAll();
-          })
-          .catch(function (err) {
-            $('global-err').textContent = (err && err.message) || '加载失败';
-            $('global-err').hidden = false;
-          });
-      }
-
-      function renderGroupPills(containerId, items, groupGetter) {
-        var counts = {};
-        var hasUngrouped = false;
-        items.forEach(function (it) {
-          var g = groupGetter(it) || '未分组';
-          if (g === '未分组') hasUngrouped = true;
-          counts[g] = (counts[g] || 0) + 1;
-        });
+      function renderGroupPills(containerId, groupCounts, totalStatus) {
+        var counts = groupCounts || {};
         var ordered = [];
         state.groups.forEach(function (g) { if (ordered.indexOf(g) < 0) ordered.push(g); });
         Object.keys(counts).forEach(function (g) { if (g !== '未分组' && ordered.indexOf(g) < 0) ordered.push(g); });
-        if (hasUngrouped) ordered.push('未分组');
+        if (counts['未分组']) ordered.push('未分组');
         if (state.selectedGroup !== 'all' && ordered.indexOf(state.selectedGroup) < 0) {
           state.selectedGroup = 'all';
         }
 
-        var html = '<button type="button" class="pill' + (state.selectedGroup === 'all' ? ' active' : '') + '" data-g="all">全部 (' + items.length + ')</button>';
+        var html = '<button type="button" class="pill' + (state.selectedGroup === 'all' ? ' active' : '') + '" data-g="all">全部 (' + (totalStatus || 0) + ')</button>';
         ordered.forEach(function (g) {
           html += '<button type="button" class="pill' + (state.selectedGroup === g ? ' active' : '') + '" data-g="' + esc(g) + '">' + esc(g) + ' (' + (counts[g] || 0) + ')</button>';
         });
@@ -359,48 +335,232 @@
         Array.prototype.forEach.call(el.querySelectorAll('.pill'), function (btn) {
           btn.addEventListener('click', function () {
             state.selectedGroup = btn.getAttribute('data-g') || 'all';
+            state.page = 1;
             writeHash();
-            renderAll();
+            loadActiveTab();
           });
         });
       }
 
-      function switchTab(tab) {
-        state.tab = tab;
-        writeHash();
-        Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
-          b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+      function renderPager(containerId, total, page, pageSize) {
+        var el = $(containerId);
+        if (!total) {
+          el.hidden = true;
+          return;
+        }
+        var pages = Math.max(1, Math.ceil(total / pageSize));
+        var cur = Math.min(page, pages);
+        el.hidden = false;
+        el.innerHTML =
+          '<span>共 <strong>' + total + '</strong> 条 · 第 <strong>' + cur + ' / ' + pages + '</strong> 页</span>' +
+          '<div class="pager-controls">' +
+            '<label style="margin:0;font-weight:400;font-size:12px;">每页</label>' +
+            '<select data-pg="size" style="width:auto;padding:4px 8px;font-size:12px;">' +
+              [15, 30, 50].map(function (n) { return '<option value="' + n + '"' + (n === pageSize ? ' selected' : '') + '>' + n + ' 条</option>'; }).join('') +
+            '</select>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-pg="first"' + (cur <= 1 ? ' disabled' : '') + '>首页</button>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-pg="prev"' + (cur <= 1 ? ' disabled' : '') + '>上一页</button>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-pg="next"' + (cur >= pages ? ' disabled' : '') + '>下一页</button>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-pg="last"' + (cur >= pages ? ' disabled' : '') + '>末页</button>' +
+          '</div>';
+
+        el.querySelector('[data-pg="size"]').addEventListener('change', function (e) {
+          state.pageSize = Number(e.target.value) || 15;
+          state.page = 1;
+          writeHash();
+          loadActiveTab();
         });
-        $('pane-feedback').hidden = tab !== 'feedback';
-        $('pane-audit').hidden = tab !== 'audit';
-        $('pane-reviews').hidden = tab !== 'reviews';
-        renderAll();
+        function go(nextPage) {
+          state.page = Math.max(1, Math.min(nextPage, pages));
+          writeHash();
+          loadActiveTab();
+          window.scrollTo({top: 0, behavior: 'smooth'});
+        }
+        el.querySelector('[data-pg="first"]').addEventListener('click', function () { go(1); });
+        el.querySelector('[data-pg="prev"]').addEventListener('click', function () { go(cur - 1); });
+        el.querySelector('[data-pg="next"]').addEventListener('click', function () { go(cur + 1); });
+        el.querySelector('[data-pg="last"]').addEventListener('click', function () { go(pages); });
       }
 
-      function renderFeedback() {
-        var items = (state.overview && state.overview.feedback_items) || [];
-        var openCount = items.filter(function (x) { return x.status !== 'archived'; }).length;
-        $('cnt-feedback').textContent = openCount;
+      function attachLazyActions(card, opts) {
+        var bar = document.createElement('div');
+        bar.className = 'card-actions-bar';
+        bar.innerHTML =
+          '<button type="button" class="btn btn-sm" data-lazy="open">处理 / 补充答案</button>' +
+          '<button type="button" class="btn btn-outline btn-sm" data-lazy="dismiss">忽略 / 问错群</button>';
+        var drawer = document.createElement('div');
+        drawer.hidden = true;
+        var fb = document.createElement('div');
+        card.appendChild(bar);
+        card.appendChild(drawer);
+        card.appendChild(fb);
+
+        var openBtn = bar.querySelector('[data-lazy="open"]');
+        var mounted = false;
+        openBtn.addEventListener('click', function () {
+          if (!mounted) {
+            mountActionDrawer(drawer, opts);
+            mounted = true;
+          }
+          drawer.hidden = !drawer.hidden;
+          openBtn.textContent = drawer.hidden ? '处理 / 补充答案' : '收起表单';
+        });
+
+        var dismissBtn = bar.querySelector('[data-lazy="dismiss"]');
+        dismissBtn.addEventListener('click', function () {
+          if (!confirm('确认忽略该条目（如问错群、运维指令或无需入库）？')) return;
+          dismissBtn.disabled = true; dismissBtn.textContent = '正在忽略…'; fb.textContent = ''; fb.className = '';
+          fetch(opts.endpoint, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+            body: JSON.stringify({mode: 'dismiss'})
+          }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+            .then(function (res) {
+              if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '忽略失败');
+              return refreshCurrentView();
+            }).catch(function (err) {
+              fb.className = 'msg-err'; fb.textContent = (err && err.message) || '忽略失败';
+              dismissBtn.disabled = false; dismissBtn.textContent = '忽略 / 问错群';
+            });
+        });
+      }
+
+      function mountActionDrawer(wrap, opts) {
+        var userGroup = state.user && state.user.group ? state.user.group : '';
+        var defaultGroup = userGroup || (opts.suggestedGroup && state.groups.indexOf(opts.suggestedGroup) >= 0 ? opts.suggestedGroup : (state.groups[0] || ''));
+        var groupOptions = state.groups.map(function (g) {
+          return '<option value="' + esc(g) + '"' + (g === defaultGroup ? ' selected' : '') + '>' + esc(g) + '</option>';
+        }).join('');
+        var uid = 'm-' + Math.random().toString(36).slice(2, 9);
+
+        wrap.innerHTML =
+          '<div class="mode-switch">' +
+            '<button type="button" class="mode-btn active" data-pane="text">直接写标准答案</button>' +
+            '<button type="button" class="mode-btn" data-pane="file">上传事实文档 (.md)</button>' +
+          '</div>' +
+          '<div data-panel="text">' +
+            '<label>标准问法（可微调）</label>' +
+            '<input type="text" data-f="q" value="' + esc(opts.question) + '">' +
+            '<label>正确标准答案</label>' +
+            '<textarea data-f="ans" placeholder="直接写明准确结论、数值、开启阶段、条件等事实…">' + esc(opts.draftAnswer || '') + '</textarea>' +
+            '<div class="radio-row">' +
+              '<label><input type="radio" name="' + uid + '" value="text_archive" checked> 写入归档问答库 (qa_archive，即时生效，不改 Git)</label>' +
+              (opts.allowDocDraft ? '<label><input type="radio" name="' + uid + '" value="doc_draft"> 生成规范 .md 文档进知识库（入 Git）</label>' : '') +
+            '</div>' +
+            '<div data-f="draft-wrap" class="grid-2" hidden style="margin-bottom:8px;">' +
+              '<div><label style="margin-top:0;">文档组别</label><select data-f="draft-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
+              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="draft-x"> 跨组补充（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
+              '<div><label style="margin-top:0;">文档标题</label><input type="text" data-f="draft-t" value="' + esc(opts.defaultTitle) + '"></div>' +
+            '</div>' +
+            '<button type="button" class="btn" data-act="text">提交标准答案</button>' +
+          '</div>' +
+          '<div data-panel="file" hidden>' +
+            '<div class="grid-2">' +
+              '<div><label>选择补充/修改后的 .md 文档</label><input type="file" data-f="file" accept=".md,text/markdown"></div>' +
+              '<div><label>归属组别</label><select data-f="file-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
+              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="file-x"> 跨组上传（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
+            '</div>' +
+            '<label>作者（可选，默认当前登录人）</label>' +
+            '<input type="text" data-f="owner" placeholder="' + esc(state.user ? state.user.name : '例如 张三') + '" style="margin-bottom:10px;">' +
+            '<button type="button" class="btn" data-act="file">上传事实文档</button>' +
+          '</div>' +
+          '<div data-f="fb"></div>';
+
+        var modeBtns = wrap.querySelectorAll('.mode-btn');
+        var pText = wrap.querySelector('[data-panel="text"]');
+        var pFile = wrap.querySelector('[data-panel="file"]');
+        var fb = wrap.querySelector('[data-f="fb"]');
+        Array.prototype.forEach.call(modeBtns, function (b) {
+          b.addEventListener('click', function () {
+            Array.prototype.forEach.call(modeBtns, function (x) { x.classList.remove('active'); });
+            b.classList.add('active');
+            var pane = b.getAttribute('data-pane');
+            pText.hidden = pane !== 'text';
+            pFile.hidden = pane !== 'file';
+          });
+        });
+
+        var draftWrap = wrap.querySelector('[data-f="draft-wrap"]');
+        Array.prototype.forEach.call(wrap.querySelectorAll('input[name="' + uid + '"]'), function (r) {
+          r.addEventListener('change', function () { draftWrap.hidden = r.value !== 'doc_draft'; });
+        });
+        var dx = wrap.querySelector('[data-f="draft-x"]'), dg = wrap.querySelector('[data-f="draft-g"]');
+        if (dx) dx.addEventListener('change', function () { dg.disabled = !dx.checked; if (!dx.checked && userGroup) dg.value = userGroup; });
+        var fx = wrap.querySelector('[data-f="file-x"]'), fg = wrap.querySelector('[data-f="file-g"]');
+        if (fx) fx.addEventListener('change', function () { fg.disabled = !fx.checked; if (!fx.checked && userGroup) fg.value = userGroup; });
+
+        wrap.querySelector('[data-act="text"]').addEventListener('click', function (ev) {
+          var btn = ev.currentTarget;
+          var submode = wrap.querySelector('input[name="' + uid + '"]:checked').value;
+          var ans = wrap.querySelector('[data-f="ans"]').value.trim();
+          var q = wrap.querySelector('[data-f="q"]').value.trim();
+          if (!ans) { fb.className = 'msg-err'; fb.textContent = '请先填写标准答案'; return; }
+          var body = {mode: submode, canonical_question: q || opts.question, answer: ans};
+          if (submode === 'doc_draft') {
+            body.group = dg.value;
+            body.title = wrap.querySelector('[data-f="draft-t"]').value.trim();
+            body.allow_cross_group = Boolean(dx && dx.checked);
+          }
+          btn.disabled = true; btn.textContent = '正在提交…'; fb.textContent = ''; fb.className = '';
+          fetch(opts.endpoint, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+            body: JSON.stringify(body)
+          }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+            .then(function (res) {
+              if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '提交失败');
+              return refreshCurrentView();
+            }).catch(function (err) {
+              fb.className = 'msg-err'; fb.textContent = (err && err.message) || '提交失败';
+              btn.disabled = false; btn.textContent = '提交标准答案';
+            });
+        });
+
+        wrap.querySelector('[data-act="file"]').addEventListener('click', function (ev) {
+          var btn = ev.currentTarget;
+          var file = wrap.querySelector('[data-f="file"]').files[0];
+          if (!file) { fb.className = 'msg-err'; fb.textContent = '请选择 .md 文件'; return; }
+          if (!/\.md$/i.test(file.name)) { fb.className = 'msg-err'; fb.textContent = '仅支持 .md 格式'; return; }
+          if (file.size > 3 * 1024 * 1024) { fb.className = 'msg-err'; fb.textContent = '文件不能超过 3MB'; return; }
+          btn.disabled = true; btn.textContent = '上传中…'; fb.textContent = ''; fb.className = '';
+          var reader = new FileReader();
+          reader.onload = function () {
+            var buf = new Uint8Array(reader.result), bin = '';
+            for (var i = 0; i < buf.length; i += 8192) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+            var body = {
+              mode: 'upload_review', group: fg.value,
+              owner: wrap.querySelector('[data-f="owner"]').value.trim(),
+              allow_cross_group: Boolean(fx && fx.checked),
+              files: [{name: file.name, content: btoa(bin)}]
+            };
+            fetch(opts.endpoint, {
+              method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+              body: JSON.stringify(body)
+            }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+              .then(function (res) {
+                if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '上传失败');
+                return refreshCurrentView();
+              }).catch(function (err) {
+                fb.className = 'msg-err'; fb.textContent = (err && err.message) || '上传失败';
+                btn.disabled = false; btn.textContent = '上传事实文档';
+              });
+          };
+          reader.readAsArrayBuffer(file);
+        });
+      }
+
+      function renderFeedbackPage(data) {
+        $('fb-days').value = String(state.days);
         $('fb-status').value = state.fbStatus;
-
-        var statusFiltered = items.filter(function (x) {
-          if (state.fbStatus === 'open' && x.status === 'archived') return false;
-          if (state.fbStatus === 'archived' && x.status !== 'archived') return false;
-          return true;
-        });
-        renderGroupPills('fb-group-pills', statusFiltered, function (x) { return (x.group || '').trim() || '未分组'; });
-
-        var list = statusFiltered.filter(function (x) {
-          var g = (x.group || '').trim() || '未分组';
-          return state.selectedGroup === 'all' || g === state.selectedGroup;
-        });
+        if (data.open_count != null && state.days === 0) $('cnt-feedback').textContent = data.open_count;
+        renderGroupPills('fb-group-pills', data.group_counts || {}, data.total_status || 0);
+        renderPager('fb-pager', data.total || 0, data.page || 1, data.page_size || state.pageSize);
 
         var wrap = $('fb-list');
+        var list = data.items || [];
         if (!list.length) {
           wrap.innerHTML = '<div class="empty">当前时间范围与分组下没有点踩或异常记录。</div>';
           return;
         }
-        wrap.innerHTML = '';
+        var frag = document.createDocumentFragment();
         list.forEach(function (it) {
           var card = document.createElement('div');
           card.className = 'item-card';
@@ -421,50 +581,40 @@
             (srcs ? '<div class="meta-line">引用来源：' + srcs + '</div>' : '');
 
           if (it.status !== 'archived') {
-            var actions = document.createElement('div');
-            attachActionPanel(actions, {
+            attachLazyActions(card, {
               endpoint: 'api/workbench/feedback/' + encodeURIComponent(it.id) + '/confirm',
               question: it.question,
               suggestedGroup: it.group || '',
               defaultTitle: String(it.question || '').slice(0, 40),
               allowDocDraft: false
             });
-            card.appendChild(actions);
           }
-          wrap.appendChild(card);
+          frag.appendChild(card);
         });
+        wrap.innerHTML = '';
+        wrap.appendChild(frag);
       }
 
-      function renderAudit() {
-        var audit = (state.overview && state.overview.audit) || {report: null, items: []};
-        var items = audit.items || [];
-        var rep = audit.report;
-        var openCount = items.filter(function (x) { return (x.status || 'open') === 'open'; }).length;
-        var revCount = items.filter(function (x) { return x.status === 'reviewing'; }).length;
-        var resCount = items.filter(function (x) { return x.status === 'resolved'; }).length;
-        var disCount = items.filter(function (x) { return x.status === 'dismissed'; }).length;
-        var activeCount = openCount + revCount + resCount;
-        $('cnt-audit').textContent = openCount;
+      function renderAuditPage(data) {
+        var rep = data.report;
+        var sc = data.summary_counts || {active: 0, open: 0, reviewing: 0, resolved: 0, dismissed: 0};
+        $('cnt-audit').textContent = sc.open || 0;
 
         var summaryCards = [
           {k: '巡检批次', v: rep ? rep.report_id : '暂无'},
-          {k: '有效总数', v: activeCount},
-          {k: '待处理', v: openCount},
-          {k: '审核中', v: revCount},
-          {k: '已解决', v: resCount}
+          {k: '有效总数', v: sc.active || 0},
+          {k: '待处理', v: sc.open || 0},
+          {k: '审核中', v: sc.reviewing || 0},
+          {k: '已解决', v: sc.resolved || 0}
         ];
-        if (disCount > 0) summaryCards.push({k: '已忽略', v: disCount});
+        if (sc.dismissed > 0) summaryCards.push({k: '已忽略', v: sc.dismissed});
         $('audit-summary').innerHTML = summaryCards.map(function (c) {
           return '<div class="stat-card"><div class="stat-label">' + esc(c.k) + '</div><div class="stat-val" style="' + (typeof c.v === 'string' && c.v.length > 10 ? 'font-size:14px;' : '') + '">' + esc(c.v) + '</div></div>';
         }).join('');
 
         $('audit-status').value = state.auditStatus;
-        var statusFiltered = items.filter(function (x) {
-          var st = x.status || 'open';
-          if (state.auditStatus === 'all') return st !== 'dismissed';
-          return st === state.auditStatus;
-        });
-        renderGroupPills('audit-group-pills', statusFiltered, function (x) { return (x.suggested_group || '').trim() || '未分组'; });
+        renderGroupPills('audit-group-pills', data.group_counts || {}, data.total_status || 0);
+        renderPager('audit-pager', data.total || 0, data.page || 1, data.page_size || state.pageSize);
 
         var stParam = state.auditStatus !== 'all' ? '&status=' + encodeURIComponent(state.auditStatus) : '';
         var grpParam = state.selectedGroup !== 'all' ? '&group=' + encodeURIComponent(state.selectedGroup) : '';
@@ -472,18 +622,14 @@
         $('export-all-csv').href = 'api/workbench/audit/export?format=csv' + stParam;
         $('export-all-md').href = 'api/workbench/audit/export?format=md' + stParam + grpParam;
 
-        var filtered = statusFiltered.filter(function (x) {
-          var g = (x.suggested_group || '').trim() || '未分组';
-          return state.selectedGroup === 'all' || g === state.selectedGroup;
-        });
-
         var wrap = $('audit-list');
-        if (!filtered.length) {
+        var list = data.items || [];
+        if (!list.length) {
           wrap.innerHTML = '<div class="empty">当前筛选条件下没有巡检条目。</div>';
           return;
         }
-        wrap.innerHTML = '';
-        filtered.forEach(function (it) {
+        var frag = document.createDocumentFragment();
+        list.forEach(function (it) {
           var st = it.status || 'open';
           var grp = (it.suggested_group || '').trim() || '未分组';
           var card = document.createElement('div');
@@ -521,8 +667,7 @@
             dis.textContent = '已忽略（无关/问错群/无需入库）' + (it.submitted_by ? ' · 操作人：' + it.submitted_by : '');
             card.appendChild(dis);
           } else {
-            var actions = document.createElement('div');
-            attachActionPanel(actions, {
+            attachLazyActions(card, {
               endpoint: 'api/workbench/audit/items/' + it.item_id + '/confirm',
               question: it.question,
               draftAnswer: it.draft_answer || '',
@@ -530,34 +675,26 @@
               defaultTitle: String(it.question || '').slice(0, 40),
               allowDocDraft: true
             });
-            card.appendChild(actions);
           }
-          wrap.appendChild(card);
+          frag.appendChild(card);
         });
+        wrap.innerHTML = '';
+        wrap.appendChild(frag);
       }
 
-      function renderReviews() {
-        var revs = (state.overview && state.overview.reviews) || {pending: [], rejected: []};
-        var pending = revs.pending || [];
-        var rejected = revs.rejected || [];
-        $('cnt-reviews').textContent = pending.length;
-
-        var combined = pending.concat(rejected);
+      function renderReviewsPage(data) {
         $('rev-filter').value = state.revFilter;
-
-        var source = state.revFilter === 'pending' ? pending : (state.revFilter === 'rejected' ? rejected : combined);
-        renderGroupPills('rev-group-pills', source, function (x) { return (x.group_name || '').trim() || '未分组'; });
-        var list = source.filter(function (x) {
-          var g = (x.group_name || '').trim() || '未分组';
-          return state.selectedGroup === 'all' || g === state.selectedGroup;
-        });
+        if (state.revFilter === 'pending') $('cnt-reviews').textContent = data.total_status || 0;
+        renderGroupPills('rev-group-pills', data.group_counts || {}, data.total_status || 0);
+        renderPager('rev-pager', data.total || 0, data.page || 1, data.page_size || state.pageSize);
 
         var wrap = $('rev-list');
+        var list = data.items || [];
         if (!list.length) {
           wrap.innerHTML = '<div class="empty">当前分组下暂无' + (state.revFilter === 'pending' ? '待审核' : '相关') + '文档。</div>';
           return;
         }
-        wrap.innerHTML = '';
+        var frag = document.createDocumentFragment();
         list.forEach(function (rv) {
           var card = document.createElement('div');
           card.className = 'item-card';
@@ -579,171 +716,117 @@
             (rv.status === 'rejected'
               ? '<div class="status-banner err">驳回人：' + esc(rv.decided_by || '管理员') + ' · 理由：' + esc(rv.note || '未填写理由') + ' · <a href="upload.html">重新上传修改版</a></div>'
               : '<div class="status-banner info">等待管理员在管理后台确认放行；放行后会自动合并至 Git 正式库并重建索引。</div>');
-          wrap.appendChild(card);
+          frag.appendChild(card);
         });
+        wrap.innerHTML = '';
+        wrap.appendChild(frag);
       }
 
-      function attachActionPanel(wrap, opts) {
-        var userGroup = state.user && state.user.group ? state.user.group : '';
-        var defaultGroup = userGroup || (opts.suggestedGroup && state.groups.indexOf(opts.suggestedGroup) >= 0 ? opts.suggestedGroup : (state.groups[0] || ''));
-        var groupOptions = state.groups.map(function (g) {
-          return '<option value="' + esc(g) + '"' + (g === defaultGroup ? ' selected' : '') + '>' + esc(g) + '</option>';
-        }).join('');
-        var uid = 'm-' + Math.random().toString(36).slice(2, 9);
+      function loadActiveTab() {
+        $('global-err').hidden = true;
+        var seq = ++state.reqSeq;
+        var listId = state.tab === 'feedback' ? 'fb-list' : (state.tab === 'audit' ? 'audit-list' : 'rev-list');
+        $(listId).innerHTML = '<div class="loading-box">正在异步加载第 ' + state.page + ' 页…</div>';
 
-        wrap.innerHTML =
-          '<div class="mode-switch" style="justify-content:space-between;align-items:center;">' +
-            '<div style="display:flex;gap:8px;">' +
-              '<button type="button" class="mode-btn active" data-pane="text">直接写标准答案</button>' +
-              '<button type="button" class="mode-btn" data-pane="file">上传事实文档 (.md)</button>' +
-            '</div>' +
-            '<button type="button" class="btn btn-outline btn-sm" data-act="dismiss">忽略 / 问错群</button>' +
-          '</div>' +
-          '<div data-panel="text">' +
-            '<label>标准问法（可微调）</label>' +
-            '<input type="text" data-f="q" value="' + esc(opts.question) + '">' +
-            '<label>正确标准答案</label>' +
-            '<textarea data-f="ans" placeholder="直接写明准确结论、数值、开启阶段、条件等事实…">' + esc(opts.draftAnswer || '') + '</textarea>' +
-            '<div class="radio-row">' +
-              '<label><input type="radio" name="' + uid + '" value="text_archive" checked> 写入归档问答库 (qa_archive，即时生效，不改 Git)</label>' +
-              (opts.allowDocDraft ? '<label><input type="radio" name="' + uid + '" value="doc_draft"> 生成规范 .md 文档进待审核队列（过审入 Git）</label>' : '') +
-            '</div>' +
-            '<div data-f="draft-wrap" class="grid-2" hidden style="margin-bottom:8px;">' +
-              '<div><label style="margin-top:0;">文档组别</label><select data-f="draft-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
-              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="draft-x"> 跨组补充（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
-              '<div><label style="margin-top:0;">文档标题</label><input type="text" data-f="draft-t" value="' + esc(opts.defaultTitle) + '"></div>' +
-            '</div>' +
-            '<button type="button" class="btn" data-act="text">提交标准答案</button>' +
-          '</div>' +
-          '<div data-panel="file" hidden>' +
-            '<div class="grid-2">' +
-              '<div><label>选择补充/修改后的 .md 文档</label><input type="file" data-f="file" accept=".md,text/markdown"></div>' +
-              '<div><label>归属组别</label><select data-f="file-g"' + (userGroup ? ' disabled' : '') + '>' + groupOptions + '</select>' +
-              (userGroup ? '<label class="inline-check"><input type="checkbox" data-f="file-x"> 跨组上传（当前锁定 ' + esc(userGroup) + '）</label>' : '') + '</div>' +
-            '</div>' +
-            '<label>作者（可选，默认当前登录人）</label>' +
-            '<input type="text" data-f="owner" placeholder="' + esc(state.user ? state.user.name : '例如 张三') + '" style="margin-bottom:10px;">' +
-            '<button type="button" class="btn" data-act="file">上传并进待审核队列</button>' +
-          '</div>' +
-          '<div data-f="fb"></div>';
-
-        var modeBtns = wrap.querySelectorAll('.mode-btn');
-        var pText = wrap.querySelector('[data-panel="text"]');
-        var pFile = wrap.querySelector('[data-panel="file"]');
-        var fb = wrap.querySelector('[data-f="fb"]');
-        Array.prototype.forEach.call(modeBtns, function (b) {
-          b.addEventListener('click', function () {
-            Array.prototype.forEach.call(modeBtns, function (x) { x.classList.remove('active'); });
-            b.classList.add('active');
-            var pane = b.getAttribute('data-pane');
-            pText.hidden = pane !== 'text';
-            pFile.hidden = pane !== 'file';
-          });
-        });
-
-        var draftWrap = wrap.querySelector('[data-f="draft-wrap"]');
-        Array.prototype.forEach.call(wrap.querySelectorAll('input[name="' + uid + '"]'), function (r) {
-          r.addEventListener('change', function () { draftWrap.hidden = r.value !== 'doc_draft'; });
-        });
-        var dx = wrap.querySelector('[data-f="draft-x"]'), dg = wrap.querySelector('[data-f="draft-g"]');
-        if (dx) dx.addEventListener('change', function () { dg.disabled = !dx.checked; if (!dx.checked && userGroup) dg.value = userGroup; });
-        var fx = wrap.querySelector('[data-f="file-x"]'), fg = wrap.querySelector('[data-f="file-g"]');
-        if (fx) fx.addEventListener('change', function () { fg.disabled = !fx.checked; if (!fx.checked && userGroup) fg.value = userGroup; });
-
-        var dismissBtn = wrap.querySelector('[data-act="dismiss"]');
-        if (dismissBtn) {
-          dismissBtn.addEventListener('click', function () {
-            if (!confirm('确认忽略该条目（如问错群、运维指令或无需入库）？')) return;
-            dismissBtn.disabled = true; dismissBtn.textContent = '正在忽略…'; fb.textContent = ''; fb.className = '';
-            fetch(opts.endpoint, {
-              method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
-              body: JSON.stringify({mode: 'dismiss'})
-            }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
-              .then(function (res) {
-                if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '忽略失败');
-                return loadOverview();
-              }).catch(function (err) {
-                fb.className = 'msg-err'; fb.textContent = (err && err.message) || '忽略失败';
-                dismissBtn.disabled = false; dismissBtn.textContent = '忽略 / 问错群';
-              });
-          });
+        var url;
+        if (state.tab === 'feedback') {
+          url = 'api/workbench/feedback?days=' + encodeURIComponent(state.days)
+            + '&status=' + encodeURIComponent(state.fbStatus)
+            + '&group=' + encodeURIComponent(state.selectedGroup)
+            + '&page=' + state.page + '&page_size=' + state.pageSize;
+        } else if (state.tab === 'audit') {
+          url = 'api/workbench/audit?status=' + encodeURIComponent(state.auditStatus)
+            + '&group=' + encodeURIComponent(state.selectedGroup)
+            + '&page=' + state.page + '&page_size=' + state.pageSize;
+        } else {
+          url = 'api/workbench/reviews?status=' + encodeURIComponent(state.revFilter)
+            + '&group=' + encodeURIComponent(state.selectedGroup)
+            + '&page=' + state.page + '&page_size=' + state.pageSize;
         }
 
-        wrap.querySelector('[data-act="text"]').addEventListener('click', function (ev) {
-          var btn = ev.currentTarget;
-          var submode = wrap.querySelector('input[name="' + uid + '"]:checked').value;
-          var ans = wrap.querySelector('[data-f="ans"]').value.trim();
-          var q = wrap.querySelector('[data-f="q"]').value.trim();
-          if (!ans) { fb.className = 'msg-err'; fb.textContent = '请先填写标准答案'; return; }
-          var body = {mode: submode, canonical_question: q || opts.question, answer: ans};
-          if (submode === 'doc_draft') {
-            body.group = dg.value;
-            body.title = wrap.querySelector('[data-f="draft-t"]').value.trim();
-            body.allow_cross_group = Boolean(dx && dx.checked);
+        return apiJson(url).then(function (res) {
+          if (seq !== state.reqSeq) return;
+          if (res.status === 401) {
+            $('auth-card').hidden = false;
+            $('main-work').hidden = true;
+            return;
           }
-          btn.disabled = true; btn.textContent = '正在提交…'; fb.textContent = ''; fb.className = '';
-          fetch(opts.endpoint, {
-            method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
-            body: JSON.stringify(body)
-          }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
-            .then(function (res) {
-              if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '提交失败');
-              return loadOverview();
-            }).catch(function (err) {
-              fb.className = 'msg-err'; fb.textContent = (err && err.message) || '提交失败';
-              btn.disabled = false; btn.textContent = '提交标准答案';
-            });
-        });
-
-        wrap.querySelector('[data-act="file"]').addEventListener('click', function (ev) {
-          var btn = ev.currentTarget;
-          var file = wrap.querySelector('[data-f="file"]').files[0];
-          if (!file) { fb.className = 'msg-err'; fb.textContent = '请选择 .md 文件'; return; }
-          if (!/\.md$/i.test(file.name)) { fb.className = 'msg-err'; fb.textContent = '仅支持 .md 格式'; return; }
-          if (file.size > 3 * 1024 * 1024) { fb.className = 'msg-err'; fb.textContent = '文件不能超过 3MB'; return; }
-          btn.disabled = true; btn.textContent = '上传中…'; fb.textContent = ''; fb.className = '';
-          var reader = new FileReader();
-          reader.onload = function () {
-            var buf = new Uint8Array(reader.result), bin = '';
-            for (var i = 0; i < buf.length; i += 8192) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
-            var body = {
-              mode: 'upload_review', group: fg.value,
-              owner: wrap.querySelector('[data-f="owner"]').value.trim(),
-              allow_cross_group: Boolean(fx && fx.checked),
-              files: [{name: file.name, content: btoa(bin)}]
-            };
-            fetch(opts.endpoint, {
-              method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
-              body: JSON.stringify(body)
-            }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
-              .then(function (res) {
-                if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '上传失败');
-                return loadOverview();
-              }).catch(function (err) {
-                fb.className = 'msg-err'; fb.textContent = (err && err.message) || '上传失败';
-                btn.disabled = false; btn.textContent = '上传并进待审核队列';
-              });
-          };
-          reader.readAsArrayBuffer(file);
+          if (!res.ok || !res.data || !res.data.ok) {
+            throw new Error((res.data && res.data.error) || '加载数据失败');
+          }
+          if (Array.isArray(res.data.groups) && res.data.groups.length) state.groups = res.data.groups;
+          $('meta-clock').textContent = '上次同步：' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
+          if (state.tab === 'feedback') renderFeedbackPage(res.data);
+          else if (state.tab === 'audit') renderAuditPage(res.data);
+          else renderReviewsPage(res.data);
+        }).catch(function (err) {
+          if (seq !== state.reqSeq) return;
+          $('global-err').textContent = (err && err.message) || '加载失败';
+          $('global-err').hidden = false;
+          $(listId).innerHTML = '';
         });
       }
 
-      function renderAll() {
-        if (!state.overview) return;
-        $('meta-clock').textContent = '上次同步：' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
-        renderFeedback();
-        renderAudit();
-        renderReviews();
+      function refreshCurrentView() {
+        return Promise.all([loadBadges(), loadActiveTab()]);
+      }
+
+      function switchTab(tab, skipFetch) {
+        if (state.tab !== tab) {
+          state.tab = tab;
+          state.page = 1;
+          state.selectedGroup = 'all';
+        }
+        writeHash();
+        Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
+          b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+        });
+        $('pane-feedback').hidden = tab !== 'feedback';
+        $('pane-audit').hidden = tab !== 'audit';
+        $('pane-reviews').hidden = tab !== 'reviews';
+        if (!skipFetch) loadActiveTab();
+      }
+
+      function applyAuth(data) {
+        state.authRequired = Boolean(data.auth_required);
+        state.groups = data.groups || [];
+        state.user = data.authenticated ? data.user : null;
+        if (state.user) {
+          $('user-display').textContent = state.user.name + (state.user.group ? '（' + state.user.group + '）' : '');
+          $('user-bar').hidden = false;
+          $('auth-card').hidden = true;
+          $('main-work').hidden = false;
+          return refreshCurrentView();
+        }
+        $('user-bar').hidden = true;
+        if (state.authRequired) {
+          $('auth-card').hidden = false;
+          $('main-work').hidden = true;
+        } else {
+          $('auth-card').hidden = true;
+          $('main-work').hidden = false;
+          return refreshCurrentView();
+        }
+      }
+
+      function refreshAuth() {
+        return fetch('api/auth/me', {cache: 'no-store', credentials: 'same-origin'})
+          .then(function (r) { if (!r.ok) throw new Error('auth unavailable'); return r.json(); })
+          .then(applyAuth)
+          .catch(function () {
+            $('global-err').textContent = '无法连接知识库认证服务，请刷新重试。';
+            $('global-err').hidden = false;
+          });
       }
 
       Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
-        b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+        b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab'), false); });
       });
-      $('fb-days').addEventListener('change', function () { state.days = Number($('fb-days').value); writeHash(); loadOverview(); });
-      $('fb-status').addEventListener('change', function () { state.fbStatus = $('fb-status').value; renderFeedback(); });
-      $('audit-status').addEventListener('change', function () { state.auditStatus = $('audit-status').value; renderAudit(); });
-      $('rev-filter').addEventListener('change', function () { state.revFilter = $('rev-filter').value; renderReviews(); });
-      $('refresh-all-btn').addEventListener('click', loadOverview);
+      $('fb-days').addEventListener('change', function () { state.days = Number($('fb-days').value); state.page = 1; writeHash(); loadActiveTab(); });
+      $('fb-status').addEventListener('change', function () { state.fbStatus = $('fb-status').value; state.page = 1; loadActiveTab(); });
+      $('audit-status').addEventListener('change', function () { state.auditStatus = $('audit-status').value; state.page = 1; loadActiveTab(); });
+      $('rev-filter').addEventListener('change', function () { state.revFilter = $('rev-filter').value; state.page = 1; loadActiveTab(); });
+      $('refresh-all-btn').addEventListener('click', refreshCurrentView);
 
       $('auth-form').addEventListener('submit', function (e) {
         e.preventDefault();
@@ -777,7 +860,7 @@
       });
 
       readHash();
-      switchTab(state.tab);
+      switchTab(state.tab, true);
       refreshAuth();
     })();
   </script>
