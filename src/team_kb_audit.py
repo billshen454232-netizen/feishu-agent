@@ -14,7 +14,7 @@ from typing import Any, Optional
 from .operation_message import _lark_md_safe, mask_sensitive_operation_data
 from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
 
-AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous"})
+AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous", "irrelevant"})
 AUDIT_ITEM_STATUSES = frozenset({"open", "reviewing", "resolved", "dismissed"})
 _CONFIRM_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+(?:/[^\s<>\"']*)?$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
@@ -626,7 +626,7 @@ class TeamKbAuditStore:
             raise AuditError("items must be a list")
 
         cleaned_items: list[dict[str, Any]] = []
-        counts = {"gap": 0, "retrieved": 0, "ambiguous": 0, "cards_updated": 0, "total_hits": 0}
+        counts = {"gap": 0, "retrieved": 0, "ambiguous": 0, "irrelevant": 0, "cards_updated": 0, "total_hits": 0}
         for entry in raw_items[:200]:
             if not isinstance(entry, dict):
                 continue
@@ -675,20 +675,21 @@ class TeamKbAuditStore:
             )
             conn.execute("DELETE FROM team_kb_audit_items WHERE report_id = ?", (report_id,))
             for entry in cleaned_items:
+                init_status = "dismissed" if entry["category"] == "irrelevant" else "open"
                 conn.execute(
                     """
                     INSERT INTO team_kb_audit_items (
                         report_id, norm_question, question, hit_count, failure_types, category,
                         diagnosis, matched_paths_json, suggested_group, suggested_owner, sample_answer, draft_answer,
                         card_updated, status, archive_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         report_id, entry["norm_question"], entry["question"], entry["hit_count"],
                         entry["failure_types"], entry["category"], entry["diagnosis"],
                         json.dumps(entry["matched_paths"], ensure_ascii=False),
                         entry["suggested_group"], entry["suggested_owner"], entry["sample_answer"], entry["draft_answer"],
-                        entry["card_updated"], ts, ts,
+                        entry["card_updated"], init_status, ts, ts,
                     ),
                 )
             conn.execute(
@@ -719,7 +720,7 @@ class TeamKbAuditStore:
     ) -> dict[str, Any]:
         with closing(self._connect()) as conn:
             rep = conn.execute(
-                "SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC LIMIT 1"
+                "SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC, rowid DESC LIMIT 1"
             ).fetchone()
             req_row = conn.execute(
                 "SELECT value FROM team_kb_audit_control WHERE key = 'run_requested_at'"
@@ -821,7 +822,7 @@ class TeamKbAuditStore:
     def list_for_confirm(self, *, limit: int = 200) -> dict[str, Any]:
         """Return latest report summary plus all latest-report and still-active items for intranet triage."""
         with closing(self._connect()) as conn:
-            rep = conn.execute("SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC LIMIT 1").fetchone()
+            rep = conn.execute("SELECT * FROM team_kb_audit_reports ORDER BY run_at DESC, rowid DESC LIMIT 1").fetchone()
             if rep is None:
                 return {"report": None, "items": []}
             report = {
@@ -890,6 +891,9 @@ class TeamKbAuditStore:
                 clean_rev = ""
             elif mode == "upload_review":
                 new_status = "reviewing" if clean_rev else "resolved"
+            elif mode == "dismiss":
+                new_status = "dismissed"
+                clean_rev = ""
             else:
                 raise AuditError("unknown confirm mode")
             with conn:
@@ -951,6 +955,7 @@ class TeamKbAuditStore:
                 rows = conn.execute(
                     f"SELECT r.*, {q_cols} FROM qa_records r {q_join} "
                     "WHERE r.domain = ? "
+                    "  AND r.status != 'dismissed' "
                     "  AND (r.feedback = 'down' OR r.status IN ('correcting', 'imported')) "
                     "  AND COALESCE(NULLIF(r.feedback_at, 0), r.created_at) >= ? "
                     "ORDER BY COALESCE(NULLIF(r.feedback_at, 0), r.created_at) DESC LIMIT ?",
@@ -986,10 +991,16 @@ class TeamKbAuditStore:
                     })
 
             if has_questions:
+                has_qa_records = self._has_table(conn, "qa_records")
+                dismiss_clause = (
+                    "  AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND r.status = 'dismissed') "
+                    if has_qa_records else ""
+                )
                 rows = conn.execute(
                     "SELECT * FROM team_kb_questions "
                     "WHERE source = 'team_kb' AND status = 'failed' "
                     "  AND COALESCE(error, '') != 'cached_timeout' "
+                    f"{dismiss_clause}"
                     "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ? "
                     "ORDER BY COALESCE(NULLIF(answered_at, 0), asked_at) DESC LIMIT ?",
                     (cutoff, cap),
@@ -1096,6 +1107,22 @@ class TeamKbAuditStore:
                     now=ts,
                 )
             return {"id": mid, "status": "correcting" if clean_rev else "archived", "review_id": clean_rev, "submitted_by": clean_op}
+        if mode == "dismiss":
+            if rec is not None:
+                qa_store.set_record_status(mid, "dismissed", now=ts)
+            else:
+                qa_store.record(
+                    mid,
+                    orig_q,
+                    str(q_row["answer"] or ""),
+                    sources={"team_kb": []},
+                    model="intranet-dismiss",
+                    elapsed_ms=0,
+                    status="dismissed",
+                    domain=DOMAIN_TEAM_KB,
+                    now=ts,
+                )
+            return {"id": mid, "status": "dismissed", "submitted_by": clean_op}
         raise AuditError("unknown confirm mode")
 
     def export_report(

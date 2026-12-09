@@ -781,6 +781,44 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             assert st == 200 and fb_res["ok"] is True and fb_res["item"]["status"] == "archived"
             assert qa_store.get_record("om_down_today")["status"] == "archived"
             assert any("12块" in x["answer"] for x in qa_store.team_kb_sync_items())
+
+            # Dismiss failed feedback item and audit item from workbench
+            st, dis_fb_raw = call("POST", "/api/workbench/feedback/om_fail_today/confirm", {"mode": "dismiss"})
+            assert st == 200 and json.loads(dis_fb_raw)["item"]["status"] == "dismissed"
+            audit_id = ov["audit"]["items"][0]["item_id"]
+            st, dis_au_raw = call("POST", f"/api/workbench/audit/items/{audit_id}/confirm", {"mode": "dismiss"})
+            assert st == 200 and json.loads(dis_au_raw)["item"]["status"] == "dismissed"
+
+            st, ov2_raw = call("GET", "/api/workbench/overview?days=3")
+            ov2 = json.loads(ov2_raw)
+            assert all(x["id"] != "om_fail_today" for x in ov2["feedback_items"])
+            assert ov2["audit"]["items"][0]["status"] == "dismissed"
+
+            # Wrong-group ops command is auto-classified irrelevant & auto-dismissed on save
+            verdict, model_used = nightly_audit.triage_cluster(
+                {"question": "国服2003清档 改开服时间为 11月28日10:00 然后起服", "failure_types": "超时 1"},
+                evidence=[],
+                audit_ai=None,
+            )
+            assert verdict["category"] == "irrelevant" and model_used == ""
+            assert nightly_audit._is_wrong_group_ops_command("清档的流程是什么") is False
+            saved_irr = gw_client.post("/internal/team-kb/nightly-report", headers=gw_headers, json={
+                "report_id": "audit-wb-irr",
+                "window_start": now - 100,
+                "window_end": now,
+                "model": "m",
+                "raw_count": 1,
+                "items": [{
+                    "norm_question": "国服2003清档",
+                    "question": "国服2003清档 改开服时间为 11月28日10:00 然后起服",
+                    "hit_count": 1,
+                    "category": "irrelevant",
+                    "diagnosis": "运维指令问错群",
+                }],
+            })
+            assert saved_irr.status_code == 200 and saved_irr.json()["summary"]["irrelevant"] == 1
+            irr_items = gw_client.get("/internal/team-kb/audit/items", headers=gw_headers).json()["items"]
+            assert irr_items[0]["category"] == "irrelevant" and irr_items[0]["status"] == "dismissed"
         finally:
             httpd.shutdown()
             httpd.server_close()

@@ -2049,7 +2049,7 @@ async function kbBackupAction(button) {
   }
 }
 
-const AUDIT_CAT = { gap: "缺失资料", retrieved: "已找到 · 已补卡提权", ambiguous: "问法残缺" };
+const AUDIT_CAT = { gap: "缺失资料", retrieved: "已找到 · 已补卡提权", ambiguous: "问法残缺", irrelevant: "无关/问错群" };
 function renderAudit(data) {
   const rep = data.report;
   const s = rep?.summary || {};

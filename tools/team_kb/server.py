@@ -1498,6 +1498,18 @@ class Handler(BaseHTTPRequestHandler):
         mode = str(payload.get("mode") or "").strip()
         operator = (session["name"] if session else str(payload.get("operator") or "").strip()) or "管理员"
 
+        if mode == "dismiss":
+            try:
+                res = self._call_gateway(
+                    "POST",
+                    gateway_path,
+                    {"mode": "dismiss", "operator": operator},
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("confirm dismiss failed path=%s: %s", gateway_path, exc)
+                return self._json(502, {"ok": False, "error": f"忽略操作失败：{exc}"})
+            return self._json(200, res)
+
         if mode == "text_archive":
             answer = str(payload.get("answer") or "").strip()
             if not answer:

@@ -195,10 +195,11 @@
         <div id="audit-group-pills" class="pills"></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <select id="audit-status" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="open" selected>仅看待处理</option>
             <option value="all">全部状态</option>
-            <option value="open">仅看待处理</option>
             <option value="reviewing">审核中</option>
             <option value="resolved">已确认</option>
+            <option value="dismissed">已忽略</option>
           </select>
           <a id="export-group-csv" class="btn btn-outline btn-sm" href="#">导出当前分组 CSV</a>
           <a id="export-all-csv" class="btn btn-outline btn-sm" href="#">导出全部 CSV</a>
@@ -235,7 +236,7 @@
         days: 3,
         selectedGroup: 'all',
         fbStatus: 'open',
-        auditStatus: 'all',
+        auditStatus: 'open',
         revFilter: 'pending',
         overview: null
       };
@@ -478,8 +479,8 @@
           card.innerHTML =
             '<div class="item-head"><div class="badges">' +
               '<span class="badge">#' + esc(it.item_id) + '</span>' +
-              '<span class="badge ' + esc(st) + '">' + esc(st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : '已确认')) + '</span>' +
-              '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? '已召回 · 已补卡' : '知识缺口') + '</span>' +
+              '<span class="badge ' + esc(st) + '">' + esc(st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : (st === 'dismissed' ? '已忽略' : '已确认'))) + '</span>' +
+              '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? '已召回 · 已补卡' : (it.category === 'irrelevant' ? '无关/问错群' : '知识缺口')) + '</span>' +
               '<span class="badge">归属组：' + esc(grp) + '</span>' +
               (it.suggested_owner ? '<span class="badge">建议对接：' + esc(it.suggested_owner) + '</span>' : '') +
               '<span class="badge">触发 ' + esc(it.hit_count || 1) + ' 次 · ' + esc(it.failure_types || '') + '</span>' +
@@ -500,6 +501,11 @@
             ok.className = 'status-banner ok';
             ok.textContent = '已完成确认：' + (it.submitted_mode === 'text_archive' ? '写入归档问答库 (qa_archive)' : '文档审核通过入库') + (it.submitted_by ? ' · ' + it.submitted_by : '');
             card.appendChild(ok);
+          } else if (st === 'dismissed') {
+            var dis = document.createElement('div');
+            dis.className = 'status-banner info';
+            dis.textContent = '已忽略（无关/问错群/无需入库）' + (it.submitted_by ? ' · 操作人：' + it.submitted_by : '');
+            card.appendChild(dis);
           } else {
             var actions = document.createElement('div');
             attachActionPanel(actions, {
@@ -572,9 +578,12 @@
         var uid = 'm-' + Math.random().toString(36).slice(2, 9);
 
         wrap.innerHTML =
-          '<div class="mode-switch">' +
-            '<button type="button" class="mode-btn active" data-pane="text">直接写标准答案</button>' +
-            '<button type="button" class="mode-btn" data-pane="file">上传事实文档 (.md)</button>' +
+          '<div class="mode-switch" style="justify-content:space-between;align-items:center;">' +
+            '<div style="display:flex;gap:8px;">' +
+              '<button type="button" class="mode-btn active" data-pane="text">直接写标准答案</button>' +
+              '<button type="button" class="mode-btn" data-pane="file">上传事实文档 (.md)</button>' +
+            '</div>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-act="dismiss">忽略 / 问错群</button>' +
           '</div>' +
           '<div data-panel="text">' +
             '<label>标准问法（可微调）</label>' +
@@ -626,6 +635,25 @@
         if (dx) dx.addEventListener('change', function () { dg.disabled = !dx.checked; if (!dx.checked && userGroup) dg.value = userGroup; });
         var fx = wrap.querySelector('[data-f="file-x"]'), fg = wrap.querySelector('[data-f="file-g"]');
         if (fx) fx.addEventListener('change', function () { fg.disabled = !fx.checked; if (!fx.checked && userGroup) fg.value = userGroup; });
+
+        var dismissBtn = wrap.querySelector('[data-act="dismiss"]');
+        if (dismissBtn) {
+          dismissBtn.addEventListener('click', function () {
+            if (!confirm('确认忽略该条目（如问错群、运维指令或无需入库）？')) return;
+            dismissBtn.disabled = true; dismissBtn.textContent = '正在忽略…'; fb.textContent = ''; fb.className = '';
+            fetch(opts.endpoint, {
+              method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+              body: JSON.stringify({mode: 'dismiss'})
+            }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+              .then(function (res) {
+                if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || '忽略失败');
+                return loadOverview();
+              }).catch(function (err) {
+                fb.className = 'msg-err'; fb.textContent = (err && err.message) || '忽略失败';
+                dismissBtn.disabled = false; dismissBtn.textContent = '忽略 / 问错群';
+              });
+          });
+        }
 
         wrap.querySelector('[data-act="text"]').addEventListener('click', function (ev) {
           var btn = ev.currentTarget;

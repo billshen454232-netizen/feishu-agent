@@ -23,13 +23,15 @@ logger = logging.getLogger(__name__)
 
 _ASCII_TOKENS = re.compile(r"[a-z0-9_.-]{2,}", re.I)
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+_OPS_COMMAND_RE = re.compile(r"(清档|起服|停服|重启服|关服|改开服时间|修改开服时间|合服|导表热更|拉起服务)")
+_KNOWLEDGE_ASK_RE = re.compile(r"(怎么|如何|流程|规则|什么意思|是什么|步骤|文档|介绍|为什么|哪里)")
 
 AUDIT_SYSTEM_PROMPT = """你是游戏测试组知识库的夜间质量巡检员。
 我会给你一个「高频失败/差评问题」以及后台解除截断限制后全库扫描到的「候选文档原文片段」。
 请严格依据这些片段判断，只输出一个合法 JSON 对象，不要输出任何额外解释或代码块以外的文字：
 {
-  "category": "retrieved" 或 "gap" 或 "ambiguous",
-  "diagnosis": "一句话说明结论（为何找不到或命中了哪份文档）",
+  "category": "retrieved" 或 "gap" 或 "ambiguous" 或 "irrelevant",
+  "diagnosis": "一句话说明结论（为何找不到、命中了哪份文档、或为何属于无关/问错群）",
   "matched_paths": ["仅填写能直接回答该问题的候选文档 path；没有就填 []"],
   "draft_answer": "仅当 category=retrieved 时填写，严格依据片段写出简洁可直接回复的中文答案（<=280字）；否则填 \"\"",
   "card_keywords": ["仅当 category=retrieved 时补充 2-6 个用户口语同义词/模块关键词，提升卡片检索权重；否则填 []"],
@@ -41,7 +43,8 @@ AUDIT_SYSTEM_PROMPT = """你是游戏测试组知识库的夜间质量巡检员�
 1. 只有在候选片段里确实能找到可核实答案时，才把 category 设为 "retrieved" 并填 matched_paths。
 2. 片段不相关或证据不足以回答问题，就设为 "gap"（确认知识库缺这类资料）。
 3. 问题本身没有主语或只是残缺追问（如“这个呢”“为什么报错”），设为 "ambiguous"。
-4. 绝不编造片段里没有的数值、规则、人员；*** 为脱敏打码，不要猜测还原。"""
+4. 如果明显不是知识库问答（例如发错群的开服/清档/起服/改时间等具体服务器运维操作指令、纯闲聊、无意义测试打字），设为 "irrelevant"（系统会自动忽略，不再进入待处理）。
+5. 绝不编造片段里没有的数值、规则、人员；*** 为脱敏打码，不要猜测还原。"""
 
 
 def select_audit_models(ai: Optional[cards.CardAI]) -> list[dict]:
@@ -256,6 +259,13 @@ def _normalize_suggested_group(group: str, active_groups: Optional[list[str]] = 
     return value
 
 
+def _is_wrong_group_ops_command(question: str) -> bool:
+    text = str(question or "").strip()
+    if not text:
+        return False
+    return bool(_OPS_COMMAND_RE.search(text) and not _KNOWLEDGE_ASK_RE.search(text))
+
+
 def triage_cluster(
     cluster: dict[str, Any],
     evidence: list[dict[str, Any]],
@@ -263,6 +273,17 @@ def triage_cluster(
     active_groups: Optional[list[str]] = None,
 ) -> tuple[dict[str, Any], str]:
     """Classify one cluster and draft answer/card keywords using cheap/free model."""
+    if _is_wrong_group_ops_command(cluster.get("question", "")):
+        return {
+            "category": "irrelevant",
+            "diagnosis": "属于具体服务器运维操作指令（疑似问错群），非知识库资料问题，已自动忽略。",
+            "matched_paths": [],
+            "draft_answer": "",
+            "card_keywords": [],
+            "card_questions": [],
+            "suggested_group": "",
+            "suggested_owner": "",
+        }, ""
     valid_paths = {doc["path"] for doc in evidence}
     if not evidence:
         return {
@@ -304,7 +325,7 @@ def triage_cluster(
     raw, used_model = audit_ai.complete(AUDIT_SYSTEM_PROMPT, user_prompt, max_tokens=700)
     parsed = _parse_audit_json(raw)
     category = str(parsed.get("category") or "gap").strip()
-    if category not in ("retrieved", "gap", "ambiguous"):
+    if category not in ("retrieved", "gap", "ambiguous", "irrelevant"):
         category = "gap"
     matched_paths = [str(p) for p in (parsed.get("matched_paths") or []) if str(p) in valid_paths][:4]
     draft_answer = normalize.mask_text(str(parsed.get("draft_answer") or "").strip())[:3000]
