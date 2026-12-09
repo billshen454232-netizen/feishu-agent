@@ -544,7 +544,7 @@ def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, t
         sync_spy = FakeSync()
         monkeypatch.setattr(server.Handler, "kb", kb)
         monkeypatch.setattr(server.Handler, "auth", auth)
-        monkeypatch.setattr(server.Handler, "gateway_call", staticmethod(gw_bridge))
+        monkeypatch.setattr(server.Handler, "gateway_call", gw_bridge)
         monkeypatch.setattr(server.Handler, "sync", sync_spy)
         monkeypatch.setattr(server.KnowledgeBase, "_git_commit", lambda self, *a, **kw: None)
 

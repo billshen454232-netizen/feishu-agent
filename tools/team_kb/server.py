@@ -1226,6 +1226,14 @@ class Handler(BaseHTTPRequestHandler):
     gateway_call: Optional[Callable[..., Any]] = None
     sync: Optional["GatewaySync"] = None
 
+    def _call_gateway(self, method: str, path: str, payload: Optional[Dict] = None) -> Any:
+        fn = type(self).__dict__.get("gateway_call")
+        if isinstance(fn, staticmethod):
+            fn = fn.__func__
+        if fn is None:
+            fn = self.gateway_call
+        return fn(method, path, payload)
+
     def log_message(self, fmt: str, *args) -> None:  # one line per request in journald
         logger.info("%s %s", self.address_string(), fmt % args)
 
@@ -1313,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.gateway_call is None:
                 return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法读取夜间巡检条目"})
             try:
-                data = dict(self.gateway_call("GET", "/internal/team-kb/audit/items") or {})
+                data = dict(self._call_gateway("GET", "/internal/team-kb/audit/items") or {})
             except Exception as exc:  # noqa: BLE001
                 logger.warning("fetch audit items failed: %s", exc)
                 return self._json(502, {"ok": False, "error": f"读取网关巡检条目失败：{exc}"})
@@ -1410,7 +1418,7 @@ class Handler(BaseHTTPRequestHandler):
             if not answer:
                 return self._json(400, {"ok": False, "error": "请填写标准答案后再提交归档"})
             try:
-                res = self.gateway_call(
+                res = self._call_gateway(
                     "POST",
                     f"/internal/team-kb/audit/items/{item_id}/confirm",
                     {
@@ -1488,7 +1496,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"ok": False, "error": "待审核记录缺少 review_id", "upload": upload_res})
 
         try:
-            confirm_res = self.gateway_call(
+            confirm_res = self._call_gateway(
                 "POST",
                 f"/internal/team-kb/audit/items/{item_id}/confirm",
                 {
@@ -2294,7 +2302,7 @@ def main() -> None:
         return
     if gateway:
         sync_thread = GatewaySync(kb, *gateway)
-        Handler.gateway_call = lambda method, path, payload=None: gateway_request(*gateway, method, path, payload)
+        Handler.gateway_call = staticmethod(lambda method, path, payload=None: gateway_request(*gateway, method, path, payload))
         Handler.sync = sync_thread
         sync_thread.start()
         ModelTaskPoller(kb, *gateway, sync=sync_thread).start()
