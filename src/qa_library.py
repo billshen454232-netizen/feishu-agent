@@ -238,6 +238,34 @@ class QaStore:
                     ",".join("?" * len(_UNRESOLVED))), _UNRESOLVED).fetchone()[0])
         return counts
 
+    def lookup_user_name(self, user_id: str) -> str:
+        """Best-effort historical display name for a Feishu open_id across restarts."""
+        clean_uid = str(user_id or "").strip()
+        if not clean_uid:
+            return ""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT feedback_name FROM qa_records "
+                "WHERE feedback_user = ? AND TRIM(COALESCE(feedback_name, '')) != '' "
+                "ORDER BY feedback_at DESC LIMIT 1",
+                (clean_uid,),
+            ).fetchone()
+            if row and row["feedback_name"]:
+                return str(row["feedback_name"]).strip()
+            has_jobs = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_jobs'"
+            ).fetchone()
+            if has_jobs:
+                jrow = conn.execute(
+                    "SELECT user_name FROM message_jobs "
+                    "WHERE user_id = ? AND TRIM(COALESCE(user_name, '')) != '' "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (clean_uid,),
+                ).fetchone()
+                if jrow and jrow["user_name"]:
+                    return str(jrow["user_name"]).strip()
+        return ""
+
     def set_feedback(self, message_id: str, vote: str, *, user_id: str = "", user_name: str = "",
                      now: int | None = None) -> bool:
         """Record 👍 (``up``) / 👎 (``down``) / cleared (``""``) for an answer; the latest vote wins."""

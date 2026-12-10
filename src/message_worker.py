@@ -1273,6 +1273,10 @@ class MessageJobProcessor:
             return False
         try:
             user_name = self._member_names.get(user_id, "")
+            if not user_name:
+                user_name = store.lookup_user_name(user_id)
+                if user_name:
+                    self._member_names[user_id] = user_name
             ok = store.set_feedback(message_id, vote, user_id=user_id, user_name=user_name)
             if ok and vote in ("up", "down"):
                 store.promote_team_kb_feedback(message_id, vote, operator=user_name or user_id)

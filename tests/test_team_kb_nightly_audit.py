@@ -952,3 +952,28 @@ def test_admin_review_toggle_syncs_to_jks_and_allows_direct_upload(monkeypatch, 
         assert admin.put("/api/team-kb/reviews/settings", headers=adm_hdr, json={"require_review": True}).status_code == 200
         sync.sync_once()
         assert kb.require_review is True
+
+
+def test_qa_feedback_recovers_user_name_from_db_after_restart(tmp_path):
+    from types import SimpleNamespace
+    from src.message_worker import MessageJobProcessor
+
+    db_path = tmp_path / "qa.sqlite3"
+    qa_store = QaStore(db_path)
+    qa_store.initialize()
+    qa_store.record("om_hist", "历史问题", "历史回答", sources={}, model="m", elapsed_ms=10, domain=DOMAIN_TEAM_KB, now=100)
+    qa_store.set_feedback("om_hist", "down", user_id="ou_abc123", user_name="沈涛", now=110)
+
+    qa_store.record("om_new", "新问题", "新回答", sources={}, model="m", elapsed_ms=10, domain=DOMAIN_TEAM_KB, now=200)
+
+    # Simulate cold _member_names cache right after Gateway restart
+    proc = object.__new__(MessageJobProcessor)
+    proc._qa_service = SimpleNamespace(store=qa_store)
+    proc._member_names = {}
+
+    assert proc.record_qa_feedback("om_new", "up", "ou_abc123") is True
+    assert proc._member_names["ou_abc123"] == "沈涛"
+    rec = qa_store.get_record("om_new")
+    assert rec["feedback_name"] == "沈涛"
+    archives, _ = qa_store.list_archive("active", limit=20, offset=0)
+    assert any(a["canonical_question"] == "新问题" and a["operator"] == "沈涛" for a in archives)
