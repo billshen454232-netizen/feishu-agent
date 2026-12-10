@@ -173,6 +173,22 @@ class TeamKbAuditStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS team_kb_resolved_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL UNIQUE,
+                    source_type TEXT NOT NULL DEFAULT 'audit',
+                    question TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    submitter TEXT NOT NULL DEFAULT '',
+                    submit_mode TEXT NOT NULL DEFAULT '',
+                    doc_path TEXT NOT NULL DEFAULT '',
+                    answer_summary TEXT NOT NULL DEFAULT '',
+                    resolved_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_resolved_log_time
+                    ON team_kb_resolved_log (resolved_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_resolved_log_group
+                    ON team_kb_resolved_log (group_name, resolved_at DESC);
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_audit_items)")}
@@ -181,6 +197,7 @@ class TeamKbAuditStore:
                 ("review_id", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_by", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("submitted_doc", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE team_kb_audit_items ADD COLUMN {col} {col_def}")
@@ -817,6 +834,19 @@ class TeamKbAuditStore:
                     "UPDATE team_kb_audit_items SET status = ?, archive_id = ?, updated_at = ? WHERE item_id = ?",
                     (new_status, archive_id, ts, int(item_id)),
                 )
+                if new_status == "resolved":
+                    self._upsert_resolved(
+                        conn,
+                        source_key=f"audit:{int(item_id)}",
+                        source_type="audit",
+                        question=item["question"],
+                        group_name=item["suggested_group"],
+                        submitter=operator[:100] or "管理员",
+                        submit_mode="text_archive" if action == "accept" else "manual_resolve",
+                        doc_path=", ".join(item["matched_paths"]),
+                        answer_summary=(answer if action == "accept" else ""),
+                        resolved_at=ts,
+                    )
         return {"item_id": int(item_id), "status": new_status, "archive_id": archive_id}
 
     def list_for_confirm(self, *, limit: int = 200) -> dict[str, Any]:
@@ -854,12 +884,14 @@ class TeamKbAuditStore:
         answer: str = "",
         canonical_question: str = "",
         review_id: str = "",
+        doc_path: str = "",
         operator: str = "",
         now: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Record an intranet confirmation (text_archive or upload_review) against one audit item."""
+        """Record an intranet confirmation (text_archive, upload_review, or dismiss) against one audit item."""
         ts = int(time.time()) if now is None else int(now)
         clean_op = str(operator or "").strip()[:100]
+        clean_doc = str(doc_path or "").strip()[:400]
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM team_kb_audit_items WHERE item_id = ?", (int(item_id),)).fetchone()
             if row is None:
@@ -867,6 +899,7 @@ class TeamKbAuditStore:
             item = self._row_to_item(row)
             archive_id = int(item["archive_id"] or 0)
             clean_rev = str(review_id or "").strip()[:80]
+            clean_answer = ""
             if mode == "text_archive":
                 if qa_store is None:
                     raise AuditError("qa_store unavailable")
@@ -894,14 +927,29 @@ class TeamKbAuditStore:
             elif mode == "dismiss":
                 new_status = "dismissed"
                 clean_rev = ""
+                clean_doc = ""
             else:
                 raise AuditError("unknown confirm mode")
             with conn:
                 conn.execute(
                     "UPDATE team_kb_audit_items SET status = ?, archive_id = ?, review_id = ?, "
-                    "submitted_by = ?, submitted_mode = ?, updated_at = ? WHERE item_id = ?",
-                    (new_status, archive_id, clean_rev, clean_op, mode, ts, int(item_id)),
+                    "submitted_by = ?, submitted_mode = ?, submitted_doc = ?, updated_at = ? WHERE item_id = ?",
+                    (new_status, archive_id, clean_rev, clean_op, mode, clean_doc, ts, int(item_id)),
                 )
+                if new_status == "resolved":
+                    grp = item["suggested_group"] or (clean_doc.split("/", 1)[0] if "/" in clean_doc else "")
+                    self._upsert_resolved(
+                        conn,
+                        source_key=f"audit:{int(item_id)}",
+                        source_type="audit",
+                        question=item["question"],
+                        group_name=grp,
+                        submitter=clean_op or "intranet-audit",
+                        submit_mode="upload_doc" if mode == "upload_review" else mode,
+                        doc_path=clean_doc,
+                        answer_summary=clean_answer,
+                        resolved_at=ts,
+                    )
             updated = conn.execute("SELECT * FROM team_kb_audit_items WHERE item_id = ?", (int(item_id),)).fetchone()
         return self._row_to_item(updated)
 
@@ -913,16 +961,45 @@ class TeamKbAuditStore:
         ts = int(time.time()) if now is None else int(now)
         with closing(self._connect()) as conn, conn:
             if action == "approve":
+                rows = conn.execute(
+                    "SELECT * FROM team_kb_audit_items WHERE review_id = ? AND status = 'reviewing'",
+                    (clean_id,),
+                ).fetchall()
+                rev_doc = ""
+                if self._has_table(conn, "team_kb_reviews"):
+                    rrow = conn.execute(
+                        "SELECT target_path FROM team_kb_reviews WHERE review_id = ?",
+                        (clean_id,),
+                    ).fetchone()
+                    if rrow and rrow["target_path"]:
+                        rev_doc = str(rrow["target_path"])
                 cur = conn.execute(
-                    "UPDATE team_kb_audit_items SET status = 'resolved', updated_at = ? "
-                    "WHERE review_id = ? AND status = 'reviewing'",
-                    (ts, clean_id),
+                    "UPDATE team_kb_audit_items SET status = 'resolved', "
+                    "submitted_doc = CASE WHEN submitted_doc = '' THEN ? ELSE submitted_doc END, "
+                    "updated_at = ? WHERE review_id = ? AND status = 'reviewing'",
+                    (rev_doc, ts, clean_id),
                 )
+                for row in rows:
+                    doc = str(row["submitted_doc"] or "") if "submitted_doc" in row.keys() else ""
+                    doc = doc or rev_doc
+                    grp = str(row["suggested_group"] or "") or (doc.split("/", 1)[0] if "/" in doc else "")
+                    self._upsert_resolved(
+                        conn,
+                        source_key=f"audit:{int(row['item_id'])}",
+                        source_type="audit",
+                        question=str(row["question"] or ""),
+                        group_name=grp,
+                        submitter=str(row["submitted_by"] or ""),
+                        submit_mode="upload_doc",
+                        doc_path=doc,
+                        answer_summary="",
+                        resolved_at=ts,
+                    )
                 return cur.rowcount
             if action == "reject":
                 cur = conn.execute(
                     "UPDATE team_kb_audit_items SET status = 'open', review_id = '', submitted_by = '', "
-                    "submitted_mode = '', updated_at = ? WHERE review_id = ? AND status = 'reviewing'",
+                    "submitted_mode = '', submitted_doc = '', updated_at = ? WHERE review_id = ? AND status = 'reviewing'",
                     (ts, clean_id),
                 )
                 return cur.rowcount
@@ -1089,6 +1166,13 @@ class TeamKbAuditStore:
                 archived_qids = {
                     str(r[0]) for r in conn.execute(
                         "SELECT DISTINCT source_message_id FROM qa_archive WHERE status = 'active' AND source_message_id != ''"
+                    ).fetchall()
+                }
+            if has_qa_records:
+                archived_qids |= {
+                    str(r[0]) for r in conn.execute(
+                        "SELECT message_id FROM qa_records WHERE domain = ? AND status = 'archived'",
+                        (DOMAIN_TEAM_KB,),
                     ).fetchall()
                 }
             if has_qa_records:
@@ -1331,6 +1415,10 @@ class TeamKbAuditStore:
         """Lightweight badge counts for workbench tabs without loading record bodies."""
         with closing(self._connect()) as conn:
             audit_open = int(conn.execute("SELECT COUNT(*) FROM team_kb_audit_items WHERE status = 'open'").fetchone()[0])
+            resolved_total = (
+                int(conn.execute("SELECT COUNT(*) FROM team_kb_resolved_log").fetchone()[0])
+                if self._has_table(conn, "team_kb_resolved_log") else 0
+            )
             fb_open = 0
             has_qa = self._has_table(conn, "qa_records")
             has_q = self._has_table(conn, "team_kb_questions")
@@ -1344,7 +1432,7 @@ class TeamKbAuditStore:
                 ).fetchone()[0])
             if has_q:
                 excl_qa = (
-                    " AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND (r.status = 'dismissed' OR r.feedback = 'down' OR r.status IN ('correcting', 'imported'))) "
+                    " AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND (r.status IN ('archived', 'dismissed') OR r.feedback = 'down' OR r.status IN ('correcting', 'imported'))) "
                     if has_qa else ""
                 )
                 excl_arc = (
@@ -1357,7 +1445,214 @@ class TeamKbAuditStore:
                     "  AND COALESCE(error, '') != 'cached_timeout'"
                     f"{excl_qa}{excl_arc}"
                 ).fetchone()[0])
-        return {"feedback_open": fb_open, "audit_open": audit_open}
+        return {"feedback_open": fb_open, "audit_open": audit_open, "resolved_total": resolved_total}
+
+    @staticmethod
+    def _upsert_resolved(
+        conn: sqlite3.Connection,
+        *,
+        source_key: str,
+        source_type: str,
+        question: str,
+        group_name: str,
+        submitter: str,
+        submit_mode: str,
+        doc_path: str,
+        answer_summary: str,
+        resolved_at: int,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO team_kb_resolved_log (
+                source_key, source_type, question, group_name, submitter, submit_mode,
+                doc_path, answer_summary, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_key) DO UPDATE SET
+                question=excluded.question,
+                group_name=CASE WHEN excluded.group_name != '' THEN excluded.group_name ELSE team_kb_resolved_log.group_name END,
+                submitter=CASE WHEN excluded.submitter != '' THEN excluded.submitter ELSE team_kb_resolved_log.submitter END,
+                submit_mode=excluded.submit_mode,
+                doc_path=CASE WHEN excluded.doc_path != '' THEN excluded.doc_path ELSE team_kb_resolved_log.doc_path END,
+                answer_summary=CASE WHEN excluded.answer_summary != '' THEN excluded.answer_summary ELSE team_kb_resolved_log.answer_summary END,
+                resolved_at=excluded.resolved_at
+            """,
+            (
+                str(source_key)[:120],
+                str(source_type or "audit")[:30],
+                str(question or "").strip()[:500],
+                str(group_name or "").strip()[:60],
+                str(submitter or "").strip()[:100],
+                str(submit_mode or "").strip()[:40],
+                str(doc_path or "").strip()[:400],
+                str(answer_summary or "").strip()[:1000],
+                int(resolved_at),
+            ),
+        )
+
+    def workbench_resolved_page(
+        self,
+        *,
+        days: int = 0,
+        group: str = "all",
+        submitter: str = "",
+        page: int = 1,
+        page_size: int = 15,
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Server-side paginated list of resolved Team KB problems with submitter, doc path, and timestamp."""
+        ts = int(time.time()) if now is None else int(now)
+        raw_days = int(days or 0)
+        window_days = 0 if raw_days <= 0 else min(raw_days, 365)
+        cutoff = 0 if window_days == 0 else max(0, ts - window_days * 86400)
+        p = max(1, int(page or 1))
+        ps = max(1, min(int(page_size or 15), 50))
+        clean_group = str(group or "all").strip()
+        clean_sub = str(submitter or "").strip()
+
+        base_clauses = ["resolved_at >= ?"]
+        base_params: list[Any] = [cutoff]
+        if clean_sub:
+            base_clauses.append("submitter = ?")
+            base_params.append(clean_sub)
+        base_where = " AND ".join(base_clauses)
+
+        with closing(self._connect()) as conn:
+            if not self._has_table(conn, "team_kb_resolved_log"):
+                return {
+                    "items": [], "total": 0, "total_status": 0, "group_counts": {},
+                    "submitters": [], "page": p, "page_size": ps, "days": window_days,
+                }
+            sub_rows = conn.execute(
+                "SELECT DISTINCT submitter FROM team_kb_resolved_log "
+                "WHERE resolved_at >= ? AND TRIM(submitter) != '' ORDER BY submitter ASC",
+                (cutoff,),
+            ).fetchall()
+            submitters = [str(r["submitter"]) for r in sub_rows]
+
+            grp_rows = conn.execute(
+                f"SELECT COALESCE(NULLIF(TRIM(group_name), ''), '未分组') AS grp, COUNT(*) AS n "
+                f"FROM team_kb_resolved_log WHERE {base_where} GROUP BY grp",
+                base_params,
+            ).fetchall()
+            group_counts = {str(r["grp"]): int(r["n"]) for r in grp_rows}
+            total_status = sum(group_counts.values())
+
+            where = base_where
+            params = list(base_params)
+            if clean_group and clean_group != "all":
+                if clean_group == "未分组":
+                    where += " AND TRIM(COALESCE(group_name, '')) = ''"
+                else:
+                    where += " AND TRIM(COALESCE(group_name, '')) = ?"
+                    params.append(clean_group)
+            total = int(conn.execute(f"SELECT COUNT(*) FROM team_kb_resolved_log WHERE {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT * FROM team_kb_resolved_log WHERE {where} "
+                "ORDER BY resolved_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, ps, (p - 1) * ps),
+            ).fetchall()
+        items = [
+            {
+                "id": int(r["id"]),
+                "source_key": str(r["source_key"]),
+                "source_type": str(r["source_type"]),
+                "question": str(r["question"]),
+                "group_name": str(r["group_name"]),
+                "submitter": str(r["submitter"]),
+                "submit_mode": str(r["submit_mode"]),
+                "doc_path": str(r["doc_path"]),
+                "answer_summary": str(r["answer_summary"]),
+                "resolved_at": int(r["resolved_at"]),
+            }
+            for r in rows
+        ]
+        return {
+            "items": items,
+            "total": total,
+            "total_status": total_status,
+            "group_counts": group_counts,
+            "submitters": submitters,
+            "page": p,
+            "page_size": ps,
+            "days": window_days,
+        }
+
+    def export_resolved(
+        self,
+        *,
+        days: int = 0,
+        group: str = "all",
+        submitter: str = "",
+        fmt: str = "csv",
+        now: Optional[int] = None,
+    ) -> tuple[str, str, str]:
+        ts = int(time.time()) if now is None else int(now)
+        raw_days = int(days or 0)
+        window_days = 0 if raw_days <= 0 else min(raw_days, 365)
+        cutoff = 0 if window_days == 0 else max(0, ts - window_days * 86400)
+        clean_group = str(group or "all").strip()
+        clean_sub = str(submitter or "").strip()
+
+        clauses = ["resolved_at >= ?"]
+        params: list[Any] = [cutoff]
+        if clean_sub:
+            clauses.append("submitter = ?")
+            params.append(clean_sub)
+        if clean_group and clean_group != "all":
+            if clean_group == "未分组":
+                clauses.append("TRIM(COALESCE(group_name, '')) = ''")
+            else:
+                clauses.append("TRIM(COALESCE(group_name, '')) = ?")
+                params.append(clean_group)
+        where = " AND ".join(clauses)
+        with closing(self._connect()) as conn:
+            rows = (
+                conn.execute(
+                    f"SELECT * FROM team_kb_resolved_log WHERE {where} ORDER BY resolved_at DESC, id DESC LIMIT 2000",
+                    params,
+                ).fetchall()
+                if self._has_table(conn, "team_kb_resolved_log") else []
+            )
+
+        src_map = {"audit": "夜间巡检", "feedback": "点踩/异常", "archive": "知识归档"}
+        mode_map = {"text_archive": "标准答案归档", "upload_doc": "提交文档", "doc_draft": "生成文档", "manual_resolve": "人工标已补录"}
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts))
+        if fmt == "md":
+            lines = [f"# 知识库已处理问题记录（共 {len(rows)} 条）", ""]
+            lines.append("| # | 来源 | 已解决问题 | 归属组 | 提交者 | 处理方式 | 提交文档 | 提交时间 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+            for r in rows:
+                t_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(r["resolved_at"])))
+                cells = [
+                    str(r["id"]),
+                    src_map.get(str(r["source_type"]), str(r["source_type"])),
+                    str(r["question"]).replace("|", "/").replace("\n", " "),
+                    str(r["group_name"] or "-"),
+                    str(r["submitter"] or "-"),
+                    mode_map.get(str(r["submit_mode"]), str(r["submit_mode"]) or "-"),
+                    str(r["doc_path"] or "-").replace("|", "/"),
+                    t_str,
+                ]
+                lines.append("| " + " | ".join(cells) + " |")
+            return "\n".join(lines) + "\n", "text/markdown; charset=utf-8", f"resolved-problems-{stamp}.md"
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["ID", "来源", "已解决问题", "归属组", "提交者", "处理方式", "提交文档", "补充答案摘要", "提交时间"])
+        for r in rows:
+            t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(r["resolved_at"])))
+            writer.writerow([
+                int(r["id"]),
+                src_map.get(str(r["source_type"]), str(r["source_type"])),
+                str(r["question"]),
+                str(r["group_name"]),
+                str(r["submitter"]),
+                mode_map.get(str(r["submit_mode"]), str(r["submit_mode"])),
+                str(r["doc_path"]),
+                str(r["answer_summary"]),
+                t_str,
+            ])
+        return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"resolved-problems-{stamp}.csv"
 
     def resolve_feedback_item(
         self,
@@ -1368,6 +1663,7 @@ class TeamKbAuditStore:
         answer: str = "",
         canonical_question: str = "",
         review_id: str = "",
+        doc_path: str = "",
         operator: str = "",
         now: Optional[int] = None,
     ) -> dict[str, Any]:
@@ -1377,17 +1673,27 @@ class TeamKbAuditStore:
             raise AuditError("invalid feedback item or qa_store unavailable")
         ts = int(time.time()) if now is None else int(now)
         clean_op = str(operator or "").strip()[:100] or "intranet-member"
+        clean_doc = str(doc_path or "").strip()[:400]
         rec = qa_store.get_record(mid)
         q_row = None
-        if rec is None:
-            with closing(self._connect()) as conn:
-                if self._has_table(conn, "team_kb_questions"):
-                    q_row = conn.execute("SELECT * FROM team_kb_questions WHERE question_id = ?", (mid,)).fetchone()
+        with closing(self._connect()) as conn:
+            if self._has_table(conn, "team_kb_questions"):
+                q_row = conn.execute("SELECT * FROM team_kb_questions WHERE question_id = ?", (mid,)).fetchone()
         if rec is None and q_row is None:
             raise AuditError("feedback item not found")
 
         orig_q = str(rec["question"] if rec else q_row["text"])
         q_text = (str(canonical_question or "").strip() or orig_q)[:300]
+        inferred_group = ""
+        if clean_doc and "/" in clean_doc:
+            inferred_group = clean_doc.split("/", 1)[0].strip()
+        if not inferred_group and q_row is not None and "group_hint" in q_row.keys():
+            inferred_group = str(q_row["group_hint"] or "").strip()
+        if not inferred_group and rec is not None:
+            srcs = (rec.get("sources") or {}).get("team_kb") if isinstance(rec.get("sources"), dict) else []
+            if isinstance(srcs, list) and srcs and isinstance(srcs[0], dict):
+                inferred_group = str(srcs[0].get("group") or "").strip()
+
         if mode == "text_archive":
             clean_ans = str(answer or "").strip()[:3000]
             if not clean_ans:
@@ -1406,11 +1712,25 @@ class TeamKbAuditStore:
             )
             if rec is not None:
                 qa_store.set_record_status(mid, "archived", now=ts)
+            with closing(self._connect()) as conn, conn:
+                self._upsert_resolved(
+                    conn,
+                    source_key=f"feedback:{mid}",
+                    source_type="feedback",
+                    question=orig_q,
+                    group_name=inferred_group,
+                    submitter=clean_op,
+                    submit_mode="text_archive",
+                    doc_path="",
+                    answer_summary=clean_ans,
+                    resolved_at=ts,
+                )
             return {"id": mid, "status": "archived", "archive_id": archive_id, "submitted_by": clean_op}
         if mode == "upload_review":
             clean_rev = str(review_id or "").strip()[:80]
             if rec is not None:
-                note = f"内网组员上传补充文档（审核单：{clean_rev or '已直接入库'}，提交人：{clean_op}）"
+                doc_label = f"（文档：{clean_doc}）" if clean_doc else ""
+                note = f"内网组员上传补充文档{doc_label}（审核单：{clean_rev or '已直接入库'}，提交人：{clean_op}）"
                 qa_store.add_revision(
                     mid,
                     note,
@@ -1421,7 +1741,33 @@ class TeamKbAuditStore:
                     status="correcting" if clean_rev else "archived",
                     now=ts,
                 )
-            return {"id": mid, "status": "correcting" if clean_rev else "archived", "review_id": clean_rev, "submitted_by": clean_op}
+            elif not clean_rev:
+                qa_store.record(
+                    mid,
+                    orig_q,
+                    f"已通过补充文档解决：{clean_doc}" if clean_doc else "已通过补充文档解决",
+                    sources={"team_kb": []},
+                    model="intranet-upload",
+                    elapsed_ms=0,
+                    status="archived",
+                    domain=DOMAIN_TEAM_KB,
+                    now=ts,
+                )
+            if not clean_rev:
+                with closing(self._connect()) as conn, conn:
+                    self._upsert_resolved(
+                        conn,
+                        source_key=f"feedback:{mid}",
+                        source_type="feedback",
+                        question=orig_q,
+                        group_name=inferred_group,
+                        submitter=clean_op,
+                        submit_mode="upload_doc",
+                        doc_path=clean_doc,
+                        answer_summary="",
+                        resolved_at=ts,
+                    )
+            return {"id": mid, "status": "correcting" if clean_rev else "archived", "review_id": clean_rev, "doc_path": clean_doc, "submitted_by": clean_op}
         if mode == "dismiss":
             if rec is not None:
                 qa_store.set_record_status(mid, "dismissed", now=ts)

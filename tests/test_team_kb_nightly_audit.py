@@ -772,7 +772,7 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             # Server-side paginated per-tab endpoints + summary counts
             st, sum_raw = call("GET", "/api/workbench/summary")
             sum_data = json.loads(sum_raw)
-            assert st == 200 and sum_data["counts"] == {"feedback_open": 2, "audit_open": 1, "reviews_pending": 1}
+            assert st == 200 and sum_data["counts"] == {"feedback_open": 2, "audit_open": 1, "reviews_pending": 1, "resolved_total": 0}
 
             st, fbp1_raw = call("GET", "/api/workbench/feedback?days=0&status=open&page=1&page_size=1")
             fbp1 = json.loads(fbp1_raw)
@@ -802,16 +802,43 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             assert qa_store.get_record("om_down_today")["status"] == "archived"
             assert any("12块" in x["answer"] for x in qa_store.team_kb_sync_items())
 
-            # Dismiss failed feedback item and audit item from workbench
-            st, dis_fb_raw = call("POST", "/api/workbench/feedback/om_fail_today/confirm", {"mode": "dismiss"})
-            assert st == 200 and json.loads(dis_fb_raw)["item"]["status"] == "dismissed"
+            # Direct doc upload (require_review=False) resolves failed question and logs doc_path
+            kb.require_review = False
+            import base64
+            md_b64 = base64.b64encode("# 迁城规则\n\n## 用例\n| 模块 | 用例标题 | 预期结果 |\n| --- | --- | --- |\n| 迁城 | 冷却时间 | 迁城冷却时间为 24 小时 |\n".encode("utf-8")).decode("ascii")
+            st, up_fb_raw = call("POST", "/api/workbench/feedback/om_fail_today/confirm", {
+                "mode": "upload_review",
+                "group": "系统组",
+                "files": [{"name": "迁城冷却规则.md", "content": md_b64}],
+            })
+            up_fb = json.loads(up_fb_raw)
+            assert st == 200 and up_fb["ok"] is True and up_fb["item"]["status"] == "archived"
+
+            # Verify resolved problems tab API + filters + CSV/MD export
+            st, sum2_raw = call("GET", "/api/workbench/summary")
+            assert st == 200 and json.loads(sum2_raw)["counts"]["resolved_total"] == 2
+            st, res_list_raw = call("GET", "/api/workbench/resolved?days=0&page=1&page_size=15")
+            res_list = json.loads(res_list_raw)
+            assert st == 200 and res_list["total"] == 2 and "沈涛" in res_list["submitters"]
+            doc_entry = next(x for x in res_list["items"] if x["question"] == "迁城冷却多久")
+            assert doc_entry["submitter"] == "沈涛" and doc_entry["doc_path"].endswith("迁城冷却规则.md") and doc_entry["submit_mode"] == "upload_doc"
+            txt_entry = next(x for x in res_list["items"] if x["question"] == "内城地转化可以转化多少块")
+            assert txt_entry["submitter"] == "沈涛" and txt_entry["submit_mode"] == "text_archive" and "12块" in txt_entry["answer_summary"]
+
+            st, res_csv = call("GET", "/api/workbench/resolved/export?format=csv&submitter=%E6%B2%88%E6%B6%9B")
+            assert st == 200 and "已解决问题" in res_csv and "提交者" in res_csv and "提交文档" in res_csv and "迁城冷却规则.md" in res_csv
+            st, res_md = call("GET", "/api/workbench/resolved/export?format=md&group=%E7%B3%BB%E7%BB%9F%E7%BB%84")
+            assert st == 200 and "知识库已处理问题记录" in res_md and "迁城冷却规则.md" in res_md
+
+            # Dismiss audit item from workbench (should NOT appear in resolved log)
             audit_id = ov["audit"]["items"][0]["item_id"]
             st, dis_au_raw = call("POST", f"/api/workbench/audit/items/{audit_id}/confirm", {"mode": "dismiss"})
             assert st == 200 and json.loads(dis_au_raw)["item"]["status"] == "dismissed"
+            st, sum3_raw = call("GET", "/api/workbench/summary")
+            assert st == 200 and json.loads(sum3_raw)["counts"]["resolved_total"] == 2
 
             st, ov2_raw = call("GET", "/api/workbench/overview?days=3")
             ov2 = json.loads(ov2_raw)
-            assert all(x["id"] != "om_fail_today" for x in ov2["feedback_items"])
             assert ov2["audit"]["items"][0]["status"] == "dismissed"
 
             # Wrong-group ops command is auto-classified irrelevant & auto-dismissed on save

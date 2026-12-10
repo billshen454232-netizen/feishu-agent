@@ -1326,6 +1326,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/workbench/feedback",
             "/api/workbench/audit",
             "/api/workbench/reviews",
+            "/api/workbench/resolved",
         ):
             return self._proxy_workbench_get(url)
         if url.path == "/api/workbench/overview":
@@ -1378,6 +1379,43 @@ class Handler(BaseHTTPRequestHandler):
             body = str(res.get("content") or "").encode("utf-8")
             media_type = str(res.get("media_type") or ("text/markdown; charset=utf-8" if fmt == "md" else "text/csv; charset=utf-8"))
             filename = re.sub(r'[^A-Za-z0-9._-]+', "-", str(res.get("filename") or f"nightly-audit.{fmt}")).strip("-") or f"nightly-audit.{fmt}"
+            self.send_response(200)
+            self.send_header("Content-Type", media_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+        if url.path == "/api/workbench/resolved/export":
+            if self.auth is not None:
+                session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
+                if session is None:
+                    return self._json(401, {"ok": False, "error": "请先登录域账号后再导出"})
+            if self.gateway_call is None:
+                return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法导出"})
+            qs = parse_qs(url.query)
+            fmt = "md" if ((qs.get("format") or ["csv"])[0] == "md") else "csv"
+            try:
+                raw_days = int((qs.get("days") or ["0"])[0])
+                days = 0 if raw_days <= 0 else min(raw_days, 365)
+            except ValueError:
+                days = 0
+            group_val = str((qs.get("group") or [""])[0] or "").strip()
+            sub_val = str((qs.get("submitter") or [""])[0] or "").strip()
+            query_parts = [f"format={fmt}", f"days={days}"]
+            if group_val:
+                query_parts.append(f"group={quote(group_val, safe='')}")
+            if sub_val:
+                query_parts.append(f"submitter={quote(sub_val, safe='')}")
+            try:
+                res = dict(self._call_gateway("GET", "/internal/team-kb/workbench/resolved/export?" + "&".join(query_parts)) or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("export workbench resolved failed: %s", exc)
+                return self._json(502, {"ok": False, "error": f"导出失败：{exc}"})
+            body = str(res.get("content") or "").encode("utf-8")
+            media_type = str(res.get("media_type") or ("text/markdown; charset=utf-8" if fmt == "md" else "text/csv; charset=utf-8"))
+            filename = re.sub(r'[^A-Za-z0-9._-]+', "-", str(res.get("filename") or f"resolved-problems.{fmt}")).strip("-") or f"resolved-problems.{fmt}"
             self.send_response(200)
             self.send_header("Content-Type", media_type)
             self.send_header("Content-Length", str(len(body)))
@@ -1501,14 +1539,19 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(url.query)
         endpoint = url.path[len("/api/workbench/"):]
         parts: List[str] = []
-        if endpoint == "feedback":
+        if endpoint in ("feedback", "resolved"):
+            max_days = 365 if endpoint == "resolved" else 30
             try:
                 raw_days = int((qs.get("days") or ["0"])[0])
-                days = 0 if raw_days <= 0 else min(raw_days, 30)
+                days = 0 if raw_days <= 0 else min(raw_days, max_days)
             except ValueError:
                 days = 0
             parts.append(f"days={days}")
-        if endpoint in ("feedback", "audit", "reviews"):
+        if endpoint == "resolved":
+            sub = str((qs.get("submitter") or [""])[0] or "").strip()
+            if sub:
+                parts.append(f"submitter={quote(sub, safe='')}")
+        if endpoint in ("feedback", "audit", "reviews", "resolved"):
             st = str((qs.get("status") or [""])[0] or "").strip()
             grp = str((qs.get("group") or [""])[0] or "").strip()
             try:
@@ -1648,6 +1691,7 @@ class Handler(BaseHTTPRequestHandler):
         if any(f.get("status") == "held" for f in accepted) and not held_review_id:
             return self._json(500, {"ok": False, "error": "待审核记录缺少 review_id", "upload": upload_res})
 
+        doc_paths = ", ".join(str(f.get("path") or "").strip() for f in accepted if str(f.get("path") or "").strip())
         try:
             confirm_res = self._call_gateway(
                 "POST",
@@ -1655,6 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "mode": "upload_review",
                     "review_id": held_review_id,
+                    "doc_path": doc_paths,
                     "operator": upload_payload.get("uploader") or operator,
                 },
             )

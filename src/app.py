@@ -967,6 +967,7 @@ def _add_gateway_worker_routes(
                 answer=str(payload.get("answer") or ""),
                 canonical_question=str(payload.get("canonical_question") or ""),
                 review_id=str(payload.get("review_id") or ""),
+                doc_path=str(payload.get("doc_path") or ""),
                 operator=str(payload.get("operator") or ""),
             )
         except AuditError as exc:
@@ -1081,6 +1082,38 @@ def _add_gateway_worker_routes(
         data = team_kb_reviews.list_reviews_paged(status=status, group=group, page=page, page_size=page_size)
         return {"ok": True, **data}
 
+    @app.get("/internal/team-kb/workbench/resolved", include_in_schema=False)
+    async def get_internal_workbench_resolved(
+        days: int = 0,
+        group: str = "all",
+        submitter: str = "",
+        page: int = 1,
+        page_size: int = 15,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            return {"ok": True, "items": [], "total": 0, "total_status": 0, "group_counts": {}, "submitters": [], "page": 1, "page_size": 15}
+        data = team_kb_audit.workbench_resolved_page(days=days, group=group, submitter=submitter, page=page, page_size=page_size)
+        return {"ok": True, **data}
+
+    @app.get("/internal/team-kb/workbench/resolved/export", include_in_schema=False)
+    async def internal_export_resolved(
+        days: int = 0,
+        group: str = "all",
+        submitter: str = "",
+        format: str = "csv",
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        fmt = "md" if format == "md" else "csv"
+        content, media_type, filename = team_kb_audit.export_resolved(days=days, group=group, submitter=submitter, fmt=fmt)
+        return {"ok": True, "content": content, "media_type": media_type, "filename": filename}
+
     @app.post("/internal/team-kb/feedback/{message_id}/confirm", include_in_schema=False)
     async def confirm_internal_feedback_item(
         message_id: str,
@@ -1100,6 +1133,7 @@ def _add_gateway_worker_routes(
                 answer=str(payload.get("answer") or ""),
                 canonical_question=str(payload.get("canonical_question") or ""),
                 review_id=str(payload.get("review_id") or ""),
+                doc_path=str(payload.get("doc_path") or ""),
                 operator=str(payload.get("operator") or ""),
             )
         except AuditError as exc:

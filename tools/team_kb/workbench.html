@@ -120,6 +120,15 @@
       border-radius: 8px; font-size: 13px; color: var(--muted);
     }
     .pager-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .res-table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; }
+    .res-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .res-table th, .res-table td { padding: 10px 12px; border-bottom: 1px solid #eceef1; text-align: left; vertical-align: top; }
+    .res-table th { background: #f8fafc; color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+    .res-table tr:last-child td { border-bottom: none; }
+    .res-q { font-weight: 600; color: var(--text); margin-bottom: 4px; word-break: break-word; }
+    .res-ans { font-size: 12px; color: var(--muted); margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
+    .res-ans summary { cursor: pointer; color: #2b7a5b; }
+    .res-doc-list { display: flex; flex-direction: column; gap: 4px; word-break: break-all; }
     code { background: #eff2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
     [hidden] { display: none !important; }
   </style>
@@ -135,7 +144,7 @@
   </div>
 
   <h1>知识库组员协作工作台</h1>
-  <p class="subtitle">集中查看与处理：点踩与异常问答、夜间巡检缺口（含当时机器人原回答与 CSV 导出）、以及本组待审核上传文档进度。</p>
+  <p class="subtitle">集中查看与处理：点踩与异常问答、夜间巡检缺口（含当时机器人原回答与 CSV 导出）、待审核上传文档进度，以及已处理问题记录。</p>
 
   <div class="user-bar" id="user-bar" hidden>
     <span>已登录域账号：<strong id="user-display"></strong></span>
@@ -175,6 +184,7 @@
       <button type="button" class="main-tab active" data-tab="feedback">点踩与异常 <span class="tab-badge" id="cnt-feedback">–</span></button>
       <button type="button" class="main-tab" data-tab="audit">夜间巡检与导出 <span class="tab-badge" id="cnt-audit">–</span></button>
       <button type="button" class="main-tab" data-tab="reviews">待审核上传进度 <span class="tab-badge" id="cnt-reviews">–</span></button>
+      <button type="button" class="main-tab" data-tab="resolved">已处理问题 <span class="tab-badge" id="cnt-resolved">–</span></button>
     </div>
 
     <section id="pane-feedback">
@@ -235,6 +245,27 @@
       <div id="rev-list"></div>
       <div id="rev-pager" class="pager" hidden></div>
     </section>
+
+    <section id="pane-resolved" hidden>
+      <div class="toolbar">
+        <div id="res-group-pills" class="pills"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="res-days" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="0" selected>全部时间</option>
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+            <option value="90">近 90 天</option>
+          </select>
+          <select id="res-submitter" style="width:auto;padding:5px 10px;font-size:12px;">
+            <option value="">全部提交者</option>
+          </select>
+          <a id="export-res-csv" class="btn btn-outline btn-sm" href="#">导出 CSV</a>
+          <a id="export-res-md" class="btn btn-outline btn-sm" href="#">导出 MD</a>
+        </div>
+      </div>
+      <div id="res-list"></div>
+      <div id="res-pager" class="pager" hidden></div>
+    </section>
   </div>
 
   <script>
@@ -250,6 +281,8 @@
         fbStatus: 'open',
         auditStatus: 'open',
         revFilter: 'pending',
+        resDays: 0,
+        resSubmitter: '',
         page: 1,
         pageSize: 15,
         reqSeq: 0
@@ -273,10 +306,15 @@
         var tab = p.get('tab');
         var grp = p.get('group');
         var days = p.get('days');
+        var sub = p.get('submitter');
         var page = p.get('page');
-        if (tab && ['feedback', 'audit', 'reviews'].indexOf(tab) >= 0) state.tab = tab;
+        if (tab && ['feedback', 'audit', 'reviews', 'resolved'].indexOf(tab) >= 0) state.tab = tab;
         if (grp) state.selectedGroup = grp;
-        if (days && ['0', '1', '3', '7', '30'].indexOf(days) >= 0) state.days = Number(days);
+        if (days && ['0', '1', '3', '7', '30', '90'].indexOf(days) >= 0) {
+          if (state.tab === 'resolved') state.resDays = Number(days);
+          else if (['0', '1', '3', '7', '30'].indexOf(days) >= 0) state.days = Number(days);
+        }
+        if (sub) state.resSubmitter = sub;
         if (page && /^[0-9]+$/.test(page) && Number(page) >= 1) state.page = Number(page);
       }
 
@@ -284,7 +322,12 @@
         var p = new URLSearchParams();
         p.set('tab', state.tab);
         if (state.selectedGroup && state.selectedGroup !== 'all') p.set('group', state.selectedGroup);
-        if (state.days !== 0) p.set('days', String(state.days));
+        if (state.tab === 'resolved') {
+          if (state.resDays !== 0) p.set('days', String(state.resDays));
+          if (state.resSubmitter) p.set('submitter', state.resSubmitter);
+        } else if (state.days !== 0) {
+          p.set('days', String(state.days));
+        }
         if (state.page > 1) p.set('page', String(state.page));
         history.replaceState(null, '', '#' + p.toString());
       }
@@ -313,6 +356,7 @@
           $('cnt-feedback').textContent = c.feedback_open != null ? c.feedback_open : 0;
           $('cnt-audit').textContent = c.audit_open != null ? c.audit_open : 0;
           $('cnt-reviews').textContent = c.reviews_pending != null ? c.reviews_pending : 0;
+          $('cnt-resolved').textContent = c.resolved_total != null ? c.resolved_total : 0;
         }).catch(function () {});
       }
 
@@ -722,10 +766,81 @@
         wrap.appendChild(frag);
       }
 
+      function renderDocLinks(docPath) {
+        var raw = String(docPath || '').trim();
+        if (!raw) return '<span style="color:var(--muted);">—</span>';
+        var parts = raw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        return '<div class="res-doc-list">' + parts.map(function (p) {
+          var href = './#/' + p.split('/').map(encodeURIComponent).join('/');
+          return '<a href="' + href + '" target="_blank" rel="noopener"><code>' + esc(p) + '</code></a>';
+        }).join('') + '</div>';
+      }
+
+      function renderResolvedPage(data) {
+        $('res-days').value = String(state.resDays);
+        if (state.resDays === 0 && !state.resSubmitter && state.selectedGroup === 'all' && data.total != null) {
+          $('cnt-resolved').textContent = data.total;
+        }
+        var subs = Array.isArray(data.submitters) ? data.submitters : [];
+        if (state.resSubmitter && subs.indexOf(state.resSubmitter) < 0) state.resSubmitter = '';
+        $('res-submitter').innerHTML = '<option value="">全部提交者</option>' + subs.map(function (s) {
+          return '<option value="' + esc(s) + '"' + (s === state.resSubmitter ? ' selected' : '') + '>' + esc(s) + '</option>';
+        }).join('');
+
+        renderGroupPills('res-group-pills', data.group_counts || {}, data.total_status || 0);
+        renderPager('res-pager', data.total || 0, data.page || 1, data.page_size || state.pageSize);
+
+        var expParams = 'days=' + encodeURIComponent(state.resDays)
+          + (state.selectedGroup !== 'all' ? '&group=' + encodeURIComponent(state.selectedGroup) : '')
+          + (state.resSubmitter ? '&submitter=' + encodeURIComponent(state.resSubmitter) : '');
+        $('export-res-csv').href = 'api/workbench/resolved/export?format=csv&' + expParams;
+        $('export-res-md').href = 'api/workbench/resolved/export?format=md&' + expParams;
+
+        var wrap = $('res-list');
+        var list = data.items || [];
+        if (!list.length) {
+          wrap.innerHTML = '<div class="empty">当前筛选条件下暂无已处理问题记录。</div>';
+          return;
+        }
+        var srcMap = {audit: '夜间巡检', feedback: '点踩/异常', archive: '知识归档'};
+        var modeMap = {text_archive: '标准答案归档', upload_doc: '提交文档', doc_draft: '生成文档', manual_resolve: '人工标已补录'};
+        var rowsHtml = list.map(function (it) {
+          var srcLabel = srcMap[it.source_type] || it.source_type || '—';
+          var modeLabel = modeMap[it.submit_mode] || it.submit_mode || '—';
+          var ans = String(it.answer_summary || '').trim();
+          var ansHtml = '';
+          if (ans) {
+            if (ans.length > 100) {
+              ansHtml = '<details class="res-ans"><summary>补充答案摘要：' + esc(ans.slice(0, 70)) + '…</summary><div style="margin-top:4px;">' + esc(ans) + '</div></details>';
+            } else {
+              ansHtml = '<div class="res-ans">补充答案：' + esc(ans) + '</div>';
+            }
+          }
+          return '<tr>' +
+            '<td style="min-width:260px;">' +
+              '<div class="res-q">' + esc(it.question) + '</div>' +
+              '<div class="badges"><span class="badge">' + esc(srcLabel) + '</span></div>' +
+              ansHtml +
+            '</td>' +
+            '<td style="white-space:nowrap;">' + esc((it.group_name || '').trim() || '未分组') + '</td>' +
+            '<td style="white-space:nowrap;font-weight:500;">' + esc(it.submitter || '—') + '</td>' +
+            '<td style="white-space:nowrap;"><span class="badge resolved">' + esc(modeLabel) + '</span></td>' +
+            '<td style="min-width:180px;">' + renderDocLinks(it.doc_path) + '</td>' +
+            '<td style="white-space:nowrap;color:var(--muted);">' + esc(fmtTime(it.resolved_at)) + '</td>' +
+          '</tr>';
+        }).join('');
+        wrap.innerHTML =
+          '<div class="res-table-wrap"><table class="res-table">' +
+            '<thead><tr><th>已解决问题</th><th>归属组</th><th>提交者</th><th>处理方式</th><th>提交的文档</th><th>提交时间</th></tr></thead>' +
+            '<tbody>' + rowsHtml + '</tbody>' +
+          '</table></div>';
+      }
+
       function loadActiveTab() {
         $('global-err').hidden = true;
         var seq = ++state.reqSeq;
-        var listId = state.tab === 'feedback' ? 'fb-list' : (state.tab === 'audit' ? 'audit-list' : 'rev-list');
+        var listMap = {feedback: 'fb-list', audit: 'audit-list', reviews: 'rev-list', resolved: 'res-list'};
+        var listId = listMap[state.tab] || 'fb-list';
         $(listId).innerHTML = '<div class="loading-box">正在异步加载第 ' + state.page + ' 页…</div>';
 
         var url;
@@ -738,9 +853,14 @@
           url = 'api/workbench/audit?status=' + encodeURIComponent(state.auditStatus)
             + '&group=' + encodeURIComponent(state.selectedGroup)
             + '&page=' + state.page + '&page_size=' + state.pageSize;
-        } else {
+        } else if (state.tab === 'reviews') {
           url = 'api/workbench/reviews?status=' + encodeURIComponent(state.revFilter)
             + '&group=' + encodeURIComponent(state.selectedGroup)
+            + '&page=' + state.page + '&page_size=' + state.pageSize;
+        } else {
+          url = 'api/workbench/resolved?days=' + encodeURIComponent(state.resDays)
+            + '&group=' + encodeURIComponent(state.selectedGroup)
+            + '&submitter=' + encodeURIComponent(state.resSubmitter)
             + '&page=' + state.page + '&page_size=' + state.pageSize;
         }
 
@@ -758,7 +878,8 @@
           $('meta-clock').textContent = '上次同步：' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
           if (state.tab === 'feedback') renderFeedbackPage(res.data);
           else if (state.tab === 'audit') renderAuditPage(res.data);
-          else renderReviewsPage(res.data);
+          else if (state.tab === 'reviews') renderReviewsPage(res.data);
+          else renderResolvedPage(res.data);
         }).catch(function (err) {
           if (seq !== state.reqSeq) return;
           $('global-err').textContent = (err && err.message) || '加载失败';
@@ -784,6 +905,7 @@
         $('pane-feedback').hidden = tab !== 'feedback';
         $('pane-audit').hidden = tab !== 'audit';
         $('pane-reviews').hidden = tab !== 'reviews';
+        $('pane-resolved').hidden = tab !== 'resolved';
         if (!skipFetch) loadActiveTab();
       }
 
@@ -826,6 +948,8 @@
       $('fb-status').addEventListener('change', function () { state.fbStatus = $('fb-status').value; state.page = 1; loadActiveTab(); });
       $('audit-status').addEventListener('change', function () { state.auditStatus = $('audit-status').value; state.page = 1; loadActiveTab(); });
       $('rev-filter').addEventListener('change', function () { state.revFilter = $('rev-filter').value; state.page = 1; loadActiveTab(); });
+      $('res-days').addEventListener('change', function () { state.resDays = Number($('res-days').value); state.page = 1; writeHash(); loadActiveTab(); });
+      $('res-submitter').addEventListener('change', function () { state.resSubmitter = $('res-submitter').value; state.page = 1; writeHash(); loadActiveTab(); });
       $('refresh-all-btn').addEventListener('click', refreshCurrentView);
 
       $('auth-form').addEventListener('submit', function (e) {
