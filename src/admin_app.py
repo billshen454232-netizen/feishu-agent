@@ -388,7 +388,7 @@ def create_admin_app(
         return {**res, "snapshots": snapshots, "commits": commits, "total": len(snapshots) + len(commits)}
 
     @app.post("/api/team-kb/backups")
-    async def create_team_kb_backup(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def create_team_kb_backup(request: Request, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         if team_kb_model_broker is None:
             raise HTTPException(status_code=404, detail="team kb backup service unavailable")
         note = str((payload or {}).get("note") or "").strip() or f"由 {request.state.operator} 手动创建"

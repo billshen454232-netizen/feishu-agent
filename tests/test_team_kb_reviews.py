@@ -80,9 +80,9 @@ def test_gateway_internal_endpoints_need_worker_token(monkeypatch, tmp_path):
         assert client.post("/internal/team-kb/reviews", json={"items": [ITEM]}).status_code == 401
         assert client.post("/internal/team-kb/reviews", json={"items": [ITEM]}, headers=headers).json() == {"accepted": 1, "inserted": 1}
         assert client.post("/internal/team-kb/reviews", json={"items": [{**ITEM, "id": "bad/id"}]}, headers=headers).status_code == 422
-        assert client.get("/internal/team-kb/decisions", headers=headers).json() == {"items": []}
+        assert client.get("/internal/team-kb/decisions", headers=headers).json() == {"items": [], "require_review": True}
         store = TeamKbReviewStore(tmp_path / "jobs.sqlite3")
         store.decide(ITEM["id"], "reject", operator="boss")
         assert client.get("/internal/team-kb/decisions", headers=headers).json()["items"][0]["action"] == "reject"
         assert client.post(f"/internal/team-kb/reviews/{ITEM['id']}/applied", json={"ok": True, "message": "已拒绝"}, headers=headers).status_code == 200
-        assert client.get("/internal/team-kb/decisions", headers=headers).json() == {"items": []}
+        assert client.get("/internal/team-kb/decisions", headers=headers).json() == {"items": [], "require_review": True}
