@@ -201,6 +201,7 @@ class CardAI:
         self.pi_system_prompt: Optional[str] = None
         self.pi_settings: Dict = {}
         self.pi_embedding: Optional[Dict] = None
+        self.pi_reranker: Optional[Dict] = None
         self.pi_subagents = None
         self.pi_import_batch_size = 0
         self.pi_import_background: tuple[dict, ...] = ()
@@ -241,9 +242,11 @@ class CardAI:
         if ai.wiki_engine not in ("direct", "pi"):
             raise ValueError("ai.json 的 wiki_engine 必须是 direct 或 pi")
         from pi_context import import_background_from_config, settings_from_config
+        from reranker import parse_config as parse_reranker_config
 
         pi = data.get("pi", {})
         ai.pi_settings = settings_from_config(pi)
+        ai.pi_reranker = parse_reranker_config(pi.get("reranker"))
         ai.pi_import_background = import_background_from_config(pi.get("import_background", []))
         for model in models:
             if "context_window" in model:

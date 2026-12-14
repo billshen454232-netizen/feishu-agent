@@ -891,9 +891,11 @@ def main() -> None:
     try:
         wiki_agent = None
         if args.ask and ai is not None and ai.wiki_engine == "pi":
+            from reranker import Reranker
             from wiki_tools import Embeddings, WikiTools
 
-            wiki_agent = WikiTools(Path(args.root), search.qa, Embeddings.from_config(ai.pi_embedding))
+            wiki_agent = WikiTools(Path(args.root), search.qa, Embeddings.from_config(ai.pi_embedding),
+                                   reranker=Reranker.from_config(ai.pi_reranker))
         for question in args.ask:
             if wiki_agent is not None:
                 started = time.perf_counter()

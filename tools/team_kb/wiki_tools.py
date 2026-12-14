@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -46,6 +47,9 @@ MAX_DIMENSIONS = 4096
 MAX_EMBED_RESPONSE = 4 * 1024 * 1024
 EMBED_TIMEOUT = 8
 DB_NAME = ".wiki-tools.sqlite3"
+RRF_CONSTANT = 60
+MAX_RERANK_DOCUMENT = 1200
+logger = logging.getLogger(__name__)
 
 HAN = r"[㐀-鿿豈-﫿\U00020000-\U000323af]"
 TOKENS = re.compile(HAN + r"|(?:(?!" + HAN + r")[^\W_])+", re.UNICODE)
@@ -255,11 +259,12 @@ def _snippet(text: str, pattern: re.Pattern) -> tuple[int, str] | None:
 class WikiTools:
     """Dispatch the five retrieval tools using only the publish directory."""
 
-    def __init__(self, root: Path, index: qa.QAIndex, embedding=None) -> None:
+    def __init__(self, root: Path, index: qa.QAIndex, embedding=None, reranker=None) -> None:
         self.root = root.resolve()
         self.cases = self.root / "cases"
         self.index = index
         self.embedding = embedding
+        self._reranker = reranker
         self._cache_lock = threading.Lock()
         self._text_cache: dict[str, tuple[str, str]] = {}
         self._fts_signature: tuple[tuple[str, str, str], ...] | None = None
@@ -460,7 +465,55 @@ class WikiTools:
 
     def _search(self, args: dict) -> dict:
         query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
-        group = _string(args, "group").casefold()
+        group = _string(args, "group")
+        if self._reranker is None:
+            return self._bm25_candidates(query, limit, group)
+
+        candidate_k = self._reranker.candidate_k
+        lexical = self._bm25_candidates(query, candidate_k, group, loose=True)
+        vector = {"results": [], "sources": [], "partial": False}
+        if self._reranker.hybrid and self.embedding is not None:
+            try:
+                vector = self._semantic_candidates(query, candidate_k, group)
+            except Exception as exc:
+                logger.warning("Team KB hybrid vector recall failed (%s)", type(exc).__name__)
+        fused = self._fuse(lexical, vector, candidate_k)
+        return self._rerank_candidates(query, fused, limit)
+
+    @staticmethod
+    def _fuse(lexical: dict, vector: dict, limit: int) -> dict:
+        scores, representatives = {}, {}
+        for candidates in (lexical, vector):
+            for rank, (result, source) in enumerate(zip(candidates["results"], candidates["sources"]), 1):
+                doc_id = result["doc_id"]
+                scores[doc_id] = scores.get(doc_id, 0.0) + 1 / (RRF_CONSTANT + rank)
+                if doc_id not in representatives or rank < representatives[doc_id][0]:
+                    representatives[doc_id] = (rank, result, source)
+        ordered = sorted(scores, key=scores.__getitem__, reverse=True)[:limit]
+        return {"results": [representatives[key][1] for key in ordered],
+                "sources": [representatives[key][2] for key in ordered],
+                "partial": lexical["partial"] or vector["partial"]}
+
+    def _rerank_candidates(self, query: str, candidates: dict, limit: int) -> dict:
+        results = candidates["results"]
+        if not results:
+            return candidates
+        sources = candidates["sources"]
+        documents = []
+        for result in results:
+            # Reserve space for the fragment even if the path is very long.
+            header = " | ".join(result[key] for key in ("title", "group", "path"))
+            documents.append(f"{header[:720]}\n{result['snippet']}"[:MAX_RERANK_DOCUMENT])
+        scores = self._reranker.rerank(query, documents)
+        order = range(len(results))
+        if scores is not None:
+            order = sorted(order, key=scores.__getitem__, reverse=True)
+        selected = order[:limit]
+        return {**candidates, "results": [results[idx] for idx in selected],
+                "sources": [sources[idx] for idx in selected]}
+
+    def _bm25_candidates(self, query: str, limit: int, group: str, *, loose: bool = False) -> dict:
+        group = group.casefold()
         terms = [_tokens(term) for term in query.split()]
         phrases = [f'"{term}"' for term in terms if term]
         if not phrases:
@@ -472,34 +525,48 @@ class WikiTools:
         results, sources = [], []
         with closing(self._connect()) as db:
             partial = self._refresh_fts(db, list(docs.values()), features)
-            hits = db.execute("SELECT case_fts.doc_id, fts_stamps.stamp FROM case_fts JOIN fts_stamps USING (doc_id) "
-                              "WHERE case_fts MATCH ? ORDER BY bm25(case_fts, 0, 5, 1), case_fts.doc_id",
-                              (" AND ".join(phrases),))
-            for doc_id, stamp in hits:
-                doc = docs.get(doc_id)
-                if doc is None or doc.stamp != stamp:
-                    partial = True
-                    continue
-                if group and "/" in doc.rel and doc.rel.split("/", 1)[0].casefold() != group:
-                    # Only skip early if directory prefix differs and no frontmatter group override is likely;
-                    # still check source["group"] below when needed.
-                    feature = features.get(doc.rel)
-                    if feature is not None and str(feature.get("group") or "").casefold() != group:
-                        continue
-                text = self._read(doc)
-                if text is None:
-                    partial = True
-                    continue
-                source = self._source(doc, features, text)
-                if group and source["group"].casefold() != group:
-                    continue
-                if any(term not in source["title"] and term not in text for term in han_terms):
-                    continue
-                line, snippet = _snippet(text, visible) or (None, source["title"])
-                results.append(self._result(doc, source, line=line, snippet=snippet))
-                sources.append(source)
-                if len(results) == limit:
+            modes = [(" AND ".join(phrases), True, visible)]
+            if loose:
+                # Chinese questions often have no spaces. Reuse the KB's bigrams
+                # to match and locate passages containing part of the question.
+                loose_terms = qa.grams(query)
+                loose_phrases = list(dict.fromkeys(phrases + [f'"{tok}"' for term in loose_terms if (tok := _tokens(term))]))
+                if len(loose_phrases) > 1:
+                    snippet_terms = sorted(set(query.split() + loose_terms), key=lambda term: (-len(term), term))
+                    loose_visible = re.compile("|".join(map(re.escape, snippet_terms)), re.I)
+                    modes.append((" OR ".join(loose_phrases), False, loose_visible))
+            seen = set()
+            for match, strict, pattern in modes:
+                if len(results) >= limit:
                     break
+                hits = db.execute("SELECT case_fts.doc_id, fts_stamps.stamp FROM case_fts JOIN fts_stamps USING (doc_id) "
+                                  "WHERE case_fts MATCH ? ORDER BY bm25(case_fts, 0, 5, 1), case_fts.doc_id", (match,))
+                for doc_id, stamp in hits:
+                    if doc_id in seen:
+                        continue
+                    doc = docs.get(doc_id)
+                    if doc is None or doc.stamp != stamp:
+                        partial = True
+                        continue
+                    if group and "/" in doc.rel and doc.rel.split("/", 1)[0].casefold() != group:
+                        feature = features.get(doc.rel)
+                        if feature is not None and str(feature.get("group") or "").casefold() != group:
+                            continue
+                    text = self._read(doc)
+                    if text is None:
+                        partial = True
+                        continue
+                    source = self._source(doc, features, text)
+                    if group and source["group"].casefold() != group:
+                        continue
+                    if strict and any(term not in source["title"] and term not in text for term in han_terms):
+                        continue
+                    line, snippet = _snippet(text, pattern) or (None, source["title"])
+                    results.append(self._result(doc, source, line=line, snippet=snippet))
+                    sources.append(source)
+                    seen.add(doc_id)
+                    if len(results) == limit:
+                        break
         return {"results": results, "sources": sources, "partial": partial}
 
     def _recent(self, args: dict) -> dict:
@@ -802,10 +869,16 @@ class WikiTools:
     def _semantic(self, args: dict) -> dict:
         query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
         group = _string(args, "group")
+        if self._reranker is None:
+            return self._semantic_candidates(query, limit, group)
+        candidates = self._semantic_candidates(query, self._reranker.candidate_k, group)
+        return self._rerank_candidates(query, candidates, limit)
+
+    def _semantic_candidates(self, query: str, limit: int, group: str) -> dict:
         identity = self._embedding_identity()
         sources, chunks, partial = self._collect_chunks(group)
         if not chunks:
-            return {"results": [], "indexed_chunks": 0, "total_chunks": 0, "partial": partial}
+            return {"results": [], "sources": [], "indexed_chunks": 0, "total_chunks": 0, "partial": partial}
         with closing(self._connect()) as db:
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS vectors (identity TEXT, doc_id TEXT, chunk INTEGER, "

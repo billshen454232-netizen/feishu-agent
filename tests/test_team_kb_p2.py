@@ -845,8 +845,10 @@ def test_channel_concurrency_config_syncs_and_claims_by_limit(monkeypatch, tmp_p
     (kb_root / "cases").mkdir(parents=True)
     kb = server.KnowledgeBase(kb_root)
     ai_path = tmp_path / "team-kb.ai.json"
+    reranker_config = {"enabled": True, "timeout_ms": 1800, "candidate_k": 24, "hybrid": False}
     ai_path.write_text(json.dumps({
         "wiki_engine": "pi",
+        "pi": {"reranker": reranker_config},
         "models": [
             {"model": "MiniMax-M4", "base_url": "https://api.minimax.chat/v1", "api_key": "k1", "priority": 100, "enabled": True},
             {"model": "deepseek-v4.1-flash", "base_url": "https://llmapi.example/v1", "api_key": "k2", "priority": 90, "enabled": True},
@@ -881,6 +883,8 @@ def test_channel_concurrency_config_syncs_and_claims_by_limit(monkeypatch, tmp_p
         {"main": cfg_disk["pools"]["main"], "channel_concurrency": {cids["api.minimax.chat"]: 3, cids["llmapi.example"]: 2}},
     )
     assert kb.ai.pi_channel_concurrency == {cids["api.minimax.chat"]: 3, cids["llmapi.example"]: 2}
+    assert json.loads(ai_path.read_text(encoding="utf-8"))["pi"]["reranker"] == reranker_config
+    assert kb.wiki_tools()._reranker.config_key[2:] == (1800, 24, False)
     assert {ch["channel_id"]: ch.get("concurrency") for ch in kb.sanitized_model_pools()["channels"]} == pending_ch
 
     # Gateway /internal/team-kb/questions respects ?limit=N

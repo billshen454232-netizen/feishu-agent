@@ -330,6 +330,7 @@ class KnowledgeBase:
         self._wiki_tools = None
         self._wiki_index = None
         self._wiki_embedding = None
+        self._wiki_reranker_key = None
         self.qa_vectors: Optional[qa_vector_store.QaVectorStore] = None
         self.snapshots = snapshots.SnapshotManager(
             self.root,
@@ -343,16 +344,21 @@ class KnowledgeBase:
         if self.qa_vectors is not None:
             self.qa_vectors.clear_failure_cache()
 
-    def wiki_tools(self, embedding=None):
+    def wiki_tools(self, embedding=None, *, ai=None):
+        from reranker import Reranker
         from wiki_tools import WikiTools
 
-        index = self.index.qa
         with self._tools_lock:
+            index = self.index.qa
+            reranker = Reranker.from_config(getattr(ai if ai is not None else self.ai, "pi_reranker", None))
+            reranker_key = reranker.config_key if reranker is not None else None
             if (self._wiki_tools is None or self._wiki_index is not index
-                    or getattr(self._wiki_embedding, "identity", None) != getattr(embedding, "identity", None)):
-                self._wiki_tools = WikiTools(self.root, index, embedding)
+                    or getattr(self._wiki_embedding, "identity", None) != getattr(embedding, "identity", None)
+                    or self._wiki_reranker_key != reranker_key):
+                self._wiki_tools = WikiTools(self.root, index, embedding, reranker=reranker)
                 self._wiki_index = index
                 self._wiki_embedding = embedding
+                self._wiki_reranker_key = reranker_key
             return self._wiki_tools
 
     def _reload_index(self) -> None:
@@ -625,6 +631,7 @@ class KnowledgeBase:
                     if pool_changed:
                         data["models"] = rebuilt
                         changed = True
+                # Patch only the managed keys of the persisted Pi config, preserving pi.reranker.
                 pi_cfg = data.setdefault("pi", {}) if isinstance(data.get("pi"), dict) or "pi" not in data else {}
                 if isinstance(pi_cfg, dict):
                     if "subagents" in pool_overrides:
@@ -1976,9 +1983,6 @@ class QuestionPoller(threading.Thread):
         self._in_flight = 0
         self._channel_inflight: Dict[str, int] = {}
         self._last_error = ""
-        self._tools_lock = threading.Lock()
-        self._tools = None
-        self._tool_index = None
         self._session_locks = [threading.Lock() for _ in range(32)]
 
     @staticmethod
@@ -2079,11 +2083,7 @@ class QuestionPoller(threading.Thread):
         question, references = str(item.get("text") or ""), item.get("references") or []
         scope = item.get("scope")
         scoped = isinstance(scope, str) and re.fullmatch(r"feishu-v1-[a-f0-9]{32}-[a-f0-9]{32}", scope)
-        with self._tools_lock:
-            if self._tools is None or self._tool_index is not index:
-                self._tools = self.kb.wiki_tools(Embeddings.from_config(ai.pi_embedding))
-                self._tool_index = index
-            tools = self._tools
+        tools = self.kb.wiki_tools(Embeddings.from_config(ai.pi_embedding), ai=ai)
         session = None
         if scoped:
             lock = self._session_locks[hash(scope) % len(self._session_locks)]
