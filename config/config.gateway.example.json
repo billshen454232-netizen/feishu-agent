@@ -73,7 +73,8 @@
     "enabled": true,
     "port": 8901,
     "access_team_domain": "",
-    "access_aud": ""
+    "access_aud": "",
+    "ops_config_editor_email": ""
   },
   "clear_notification": {
     "enabled": false,

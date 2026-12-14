@@ -5,6 +5,7 @@ import hmac
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -23,6 +24,7 @@ from .conversation import ConversationStore
 from .conversation_log import ConversationLog
 from .access_auth import CloudflareAccessVerifier
 from .admin_app import AdminServer, create_admin_app
+from .ops_config_drafts import OpsConfigDraftStore
 from .clear_notifier import ClearNotifier
 from .plan_board import PlanStore
 from .hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
@@ -226,6 +228,18 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             )
             plan_store = PlanStore(config.job_queue.database_path)
             plan_store.initialize()
+            ops_config_drafts = None
+            if config.runtime.role == "gateway" and verifier is not None and config.admin.ops_config_editor_email:
+                try:
+                    drafts = OpsConfigDraftStore(
+                        config.job_queue.database_path,
+                        Path(config.execution_interpretation.server_environments_path).read_text(encoding="utf-8"),
+                        Path(config.muliu.script_catalog_path).read_text(encoding="utf-8"),
+                    )
+                    drafts.initialize()
+                    ops_config_drafts = drafts
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    logger.error("ops configuration drafts disabled; initialization failed (%s)", type(exc).__name__)
             gateway_ai_ctrl = (
                 _GatewayAIController(config_path, ai_targets)
                 if config.runtime.role == "gateway" and Path(config_path).is_file()
@@ -246,6 +260,8 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     wiki_chat_routing_available=config.runtime.role == "gateway",
                     gateway_ai=gateway_ai_ctrl,
                     team_kb_model_broker=team_kb_model_broker,
+                    ops_config_drafts=ops_config_drafts,
+                    ops_config_editor_email=config.admin.ops_config_editor_email,
                 ),
                 port=config.admin.port,
             )

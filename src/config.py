@@ -267,6 +267,8 @@ class AdminConfig:
     # Cloudflare Access: team domain (xxx.cloudflareaccess.com) and the application's AUD tag.
     access_team_domain: str = ""
     access_aud: str = ""
+    # Opt-in. The single editor must authenticate through Cloudflare Access.
+    ops_config_editor_email: str = ""
 
 
 @dataclass(frozen=True)
@@ -452,11 +454,13 @@ def _load_admin(raw: dict[str, Any]) -> AdminConfig:
         raise ConfigError("admin.access_team_domain 与 admin.access_aud 必须同时填写或同时留空")
     if team_domain and not team_domain.removeprefix("https://").endswith(".cloudflareaccess.com"):
         raise ConfigError("admin.access_team_domain 应形如 xxx.cloudflareaccess.com")
+    editor = raw.get("ops_config_editor_email", "")
     return AdminConfig(
         enabled=bool(raw.get("enabled", False)),
         port=_require_positive_integer(int(raw.get("port", 8901)), "admin.port"),
         access_team_domain=team_domain,
         access_aud=aud,
+        ops_config_editor_email=editor.strip().casefold() if isinstance(editor, str) else "",
     )
 
 
