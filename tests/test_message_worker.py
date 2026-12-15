@@ -1,4 +1,6 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,7 +21,12 @@ from src.message_jobs import MessageJobStore
 from src.execution_report import ExecutionReportStore
 from src.message_worker import MessageJobProcessor, MessageJobQueue
 from src.muliu_executor import MuliuExecutionResult, MuliuStepResult
-from src.operation_message import format_execution_result
+from src.muliu_firewall import MuliuFirewallError
+from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
+from src.muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError
+from src.muliu_routing import MuliuRoutingError
+from src.muliu_script_catalog import MuliuScriptCatalog
+from src.operation_message import format_execution_result, format_rejection
 
 
 class FakeAIClient:
@@ -80,6 +87,161 @@ def make_config(fallback_when_miss="answer_with_notice", **overrides):
     }
     defaults.update(overrides)
     return AppConfig(**defaults)
+
+
+@pytest.fixture
+def blocked_worker(tmp_path):
+    def build(result, *, chat_type="group", firewall=None, **kwargs):
+        store = MessageJobStore(tmp_path / "jobs.sqlite3")
+        store.initialize()
+        store.create_if_new(
+            "om_blocked", "evt_blocked", "oc_blocked", "ou_blocked",
+            "关闭国服 Weekly GVG 并将中心服 4 开服时间设为当前时间，重启 2016 服。Bearer user-secret",
+            chat_type=chat_type,
+        )
+        planner = SimpleNamespace(create_plan_with_trace=AsyncMock())
+        if isinstance(result, Exception):
+            planner.create_plan_with_trace.side_effect = result
+        else:
+            planner.create_plan_with_trace.return_value = result
+        ai, feishu, queue = FakeAIClient(), FakeFeishuClient(), MessageJobQueue()
+        audit = []
+        processor = MessageJobProcessor(
+            make_config(), store, ConversationStore(4), ai, feishu, queue=queue,
+            operation_planner=planner, muliu_firewall=firewall,
+            script_catalog=MuliuScriptCatalog.from_text(
+                "模式 F starttime：weeklygvg（中心号 4）→ 2022\n"
+                "<!-- MULIU_CALL_CONTRACTS\n{\"machine_only\":true}\nMULIU_CALL_CONTRACTS -->"
+            ),
+            conversation_log=SimpleNamespace(append=audit.append), **kwargs,
+        )
+        return processor, store, feishu, ai, queue, audit
+
+    return build
+
+
+def _assert_blocked_done(store, feishu, queue, audit, expected, *, kind="operation_rejected"):
+    job = store.get("om_blocked")
+    assert job.status == "done"
+    assert store.claim_next_worker_job("worker") is None
+    assert queue._queue.empty()
+    assert feishu.replies == [("om_blocked", expected)]
+    assert len(audit) == 1
+    assert audit[0].kind == kind
+    assert audit[0].reply_text == expected
+
+
+@pytest.mark.asyncio
+async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker):
+    reason = "请提供服号"
+    decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.CLARIFY), ())
+    ai_probe = FakeAIClient()
+    processor, store, feishu, ai, queue, audit = blocked_worker(decision, interpretation_ai_client=ai_probe)
+    await processor.process_one("om_blocked")
+    _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
+    assert ai.calls == ai_probe.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "generation_error", "clarify", "reject", MuliuPlanError, MuliuFirewallError, MuliuRoutingError,
+])
+async def test_blocked_guidance_preserves_reply_and_audit_contract(blocked_worker, scenario):
+    reason = "语义复核不合规：GVG 组合只允许先停服，再启动同一组 GVG。Bearer reason-secret"
+    trace = dict(raw_responses=("raw candidate", "raw review"), validation_errors=(None, reason),
+                 response_stages=("initial", "semantic_review"), repair_attempts=1)
+    firewall = None
+    if scenario == "generation_error":
+        result = MuliuPlanGenerationError(reason, **trace)
+    elif isinstance(scenario, str):
+        result = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind(scenario)), **trace)
+    else:
+        result = MuliuPlanGeneration(MuliuPlan("GVG 组合", []), **trace)
+
+        def reject(plan):
+            raise scenario(reason)
+
+        firewall = SimpleNamespace(validate=reject)
+    body = "这些操作要逐条发送。\n1. 关闭国服 weekly gvg\n2. 2022 服开服时间设置为当前时间"
+    guidance = SimpleNamespace(generate=AsyncMock(return_value=f"❌ 未执行\n❌ 未执行：\n{body}\nBearer response-secret"))
+    processor, store, feishu, ai, queue, audit = blocked_worker(
+        result, firewall=firewall, blocked_guidance_ai_client=guidance,
+    )
+
+    await processor.process_one("om_blocked")
+
+    expected = f"❌ 未执行\n{body}\nBearer [已脱敏]"
+    _assert_blocked_done(store, feishu, queue, audit, expected)
+    assert "语义复核不合规" not in feishu.replies[0][1]
+    assert guidance.generate.await_count == 1
+    history, prompt = guidance.generate.await_args.args
+    assert history == []
+    assert "weeklygvg（中心号 4）→ 2022" in prompt
+    assert "语义复核不合规：GVG 组合" in prompt
+    assert all(secret not in prompt for secret in ("machine_only", "MULIU_CALL_CONTRACTS", "user-secret", "reason-secret"))
+    assert ai.calls == []
+    assert audit[0].plan_raw_responses == trace["raw_responses"]
+    assert audit[0].plan_validation_errors == trace["validation_errors"]
+    assert audit[0].plan_response_stages == trace["response_stages"]
+    assert audit[0].plan_repair_attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["timeout", "error", "empty", "long", "420_chars", "cancelled"])
+async def test_blocked_guidance_handles_length_failures_and_cancellation(blocked_worker, outcome):
+    async def generate(history, prompt):
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        if outcome == "error":
+            raise RuntimeError("model unavailable")
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "long":
+            return "字" * 1201
+        if outcome == "420_chars":
+            return "字" * 420
+        return " ❌ 未执行\n "
+
+    reason = "GVG 启停需与其他操作分步发送"
+    decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.REJECT), ())
+    guidance = SimpleNamespace(generate=AsyncMock(side_effect=generate))
+    processor, store, feishu, _, queue, audit = blocked_worker(
+        decision, blocked_guidance_ai_client=guidance, blocked_guidance_timeout_seconds=0.01,
+    )
+    if outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await processor.process_one("om_blocked")
+        assert not feishu.replies and not audit
+    else:
+        await processor.process_one("om_blocked")
+        expected = "❌ 未执行\n" + "字" * 420 if outcome == "420_chars" else format_rejection(reason)
+        _assert_blocked_done(store, feishu, queue, audit, expected)
+    guidance.generate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["knowledge", "p2p", "no_firewall"])
+async def test_blocked_guidance_skips_non_planning_exits(blocked_worker, scenario):
+    qa = SimpleNamespace(store=None, answer=AsyncMock(return_value=SimpleNamespace(
+        text="已登记能力", doc_paths=(), archive_ids=(), reused_archive_id=None, elapsed_ms=0,
+    )))
+    guidance = SimpleNamespace(generate=AsyncMock())
+    kind = MuliuPlanKind.KNOWLEDGE if scenario == "knowledge" else MuliuPlanKind.OPERATION
+    processor, store, feishu, _, queue, audit = blocked_worker(
+        MuliuPlanGeneration(MuliuPlan("说明", [], kind), ()),
+        chat_type="p2p" if scenario == "p2p" else "group", qa_service=qa,
+        blocked_guidance_ai_client=guidance,
+    )
+    await processor.process_one("om_blocked")
+    guidance.generate.assert_not_awaited()
+    if scenario == "knowledge":
+        qa.answer.assert_awaited_once()
+        _assert_blocked_done(store, feishu, queue, audit,
+                             "📚 以下回答基于当前执行注册表生成。\n\n已登记能力", kind="script_knowledge")
+    else:
+        reason = ("测试服操作只能在群内发起并确认；请到指定运维群 @机器人重新发送该请求。"
+                  if scenario == "p2p" else "Muliu 防火墙尚未初始化")
+        _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
 
 
 @pytest.mark.asyncio

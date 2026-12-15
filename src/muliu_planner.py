@@ -447,6 +447,7 @@ class MuliuPlanner:
 - 仅当注册表明确声明范围路由的只读模式、且用户明确指定“国服”或“海外”时，根对象必须加入 `route_scope:"cn"` 或 `route_scope:"overseas"`；它只选择 Worker，绝不是脚本参数，不能写入 `args`。
 - 当前 `basic_info.sh ssinfo <scenario>` 是该类模式。例如“查询国服所有剧本为 1000 的服务器”必须生成 `args:["ssinfo","1000"]` 与 `route_scope:"cn"`；海外同理为 `overseas`。用户未指定国服或海外时，必须使用 `kind:"clarify"`，不能自行选择。
 - 国服 GVG 查询和启停使用模式 R，设置 `route_scope:"cn"`。Weekly、DEV、QA 分别对应 `weeklygvg`、`devgvg`、`qagvg`。未指定环境时返回 `clarify`。停服步骤包含先关拓扑关联游戏服，再关 GVG。关掉关联服后重启 GVG，应为同一环境依次生成 `preview-stop`、`preview-start` 两步。只生成预检参数，配置变更仍走对应专用入口。
+- 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
 - 其他未声明范围路由的调用不能输出 `route_scope`，必须从合同声明的服务器编号推导 Worker。
 
 成功时只能返回一个 JSON 对象，禁止 Markdown、代码围栏、解释文字、shell、command 字段或其他字段：
@@ -526,6 +527,7 @@ class MuliuPlanner:
 - 可以把用户明确要求的多个已登记动作拆成按顺序执行的多个步骤；任一脚本、参数或额外动作未登记时，必须拒绝整个组合，不得只保留其中一部分。
 - 不得调用未登记脚本、编造参数、使用 shell / command 字段或补充用户未要求的动作。
 - 对模式 R 的国服 GVG 请求，Weekly、DEV、QA 环境即确定国服路由。重启应保留同一环境的 `preview-stop`、`preview-start` 两步，不得把关联游戏服拆为独立关服脚本。
+- 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
 - 对其他明确声明范围路由的只读查询：用户明确指定国服或海外时，必须保留对应 `route_scope`；没有指定范围时必须返回 `kind:"clarify"`；不得把路由分类写入 `args`。
 
 原始用户请求：

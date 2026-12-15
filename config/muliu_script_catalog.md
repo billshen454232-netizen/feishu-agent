@@ -130,8 +130,9 @@
 - **用途**：检查或修改一个明确指定测试服的 Debug 开服时间配置。
 - **匹配的自然语言**：`检查 5000 服开服时间配置`、`5000 服使用当前开服时间`、`设置 5000 服开服时间戳 1790820000`、`设置 5000 服开服时的时间为 2026 年 12 月 1 日 10 点`。这里的「开服时的时间」指 Debug 模拟开服时间。
 - **精确脚本路径**：`/home/serverGeneralScript/starttime`
-- **精确参数数组模板**：`["<server_id>"]`、`["<server_id>", "ctime"]` 或 `["<server_id>", "<timestamp>", "--backup", "yes"]`
-- **参数顺序**：服务器编号必须为数字；修改时间时必须带 `--backup yes`。
+- **精确参数数组模板**：`["<server_id>"]`、`["<server_id>", "ctime", "--backup", "yes"]` 或 `["<server_id>", "<timestamp>", "--backup", "yes"]`
+- **参数顺序**：服务器编号必须为数字。使用 `ctime` 或指定时间均属写入，必须带 `--backup yes`。
+- **国服 GVG 修改开服时间的主节点服号**：`weeklygvg`（中心号 4）→ `2022`，`devgvg`（中心号 260005）→ `2026`，`qagvg`（中心号 260006）→ `2028`。
 - **时间参数**：`<timestamp>` 位置不要自行换算——用户说日期时间时写北京时间 `YYYY-MM-DDTHH:MM`（如 `2026-11-07T10:00`），由系统确定性换算为时间戳并在确认卡显示可读时间；用户直接给数字时间戳时原样填写；没说具体几点时先澄清。
 - **远端影响**：带时间参数时会改写远端配置或时间戳文件；仍必须先在群内确认。
 
@@ -393,10 +394,12 @@
 ### 模式 R：查询国服 GVG 拓扑及按批次启停
 
 - 查询示例「列出国服 Weekly GVG 连接了哪些游戏服」「国服 QA GVG 有哪些关联服」。支持 Weekly、DEV、QA，分别对应 `weeklygvg`、`devgvg`、`qagvg`。
+- **国服 GVG 修改开服时间的主节点服号（模式 F）**：`weeklygvg`（中心号 4）→ `2022`，`devgvg`（中心号 260005）→ `2026`，`qagvg`（中心号 260006）→ `2028`。模式 R 不得用这些主节点服号或中心号替代 `scope` 或动态预检。
 - 查询合同使用 `kind:"operation"`、`route_scope:"cn"`、单步 `path:"/home/serverGeneralScript/gvg_topology.py"` 和 `args:["list", "<scope>"]`，用用户明确给出的环境填充 `<scope>`。
 - Worker 经 Task 89 运行 GS-1 拓扑扫描，报告 GVG 侧运行态和关联服状态。
 - GVG 停服自动按拓扑先停关联游戏服，再停所选 GVG。AI 对停服和起服分别生成 `["preview-stop", "<scope>"]` 和 `["preview-start", "<scope>"]`，两种都沿用本模式的路径和 `route_scope:"cn"`。
 - 用户要求重启（如「关掉连着的游戏服，重启 Weekly GVG 中心服」）时，AI 按顺序为同一组 GVG 生成这两个预检步骤。系统会把起服预检调整为停服后的场景，展示两个批次的确认卡。执行器核实停服成功后才启动 GVG。停下的普通游戏服另行起服。`preview-start-after-stop`、`stop` 和 `start` 是系统参数，由模型之外的流程生成。
+- **分步发送**：GVG 启停不可和模式 F `starttime` 修改开服时间或普通服启停（如重启 2016）混在同一条消息。按顺序逐条发送，按提示确认并等待当前操作完成后再发下一条。例如「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」→ 另发「启动 2016 服」。
 - **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」或「恢复 GVG 变更单 <单号>」。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型只能规划本模式的 `list` 查询。`preview-keep`、`preview-restore` 和 `apply` 都由系统生成。配置改动检测 game 停服状态，不自动启停进程。
 
 ### 模式 S：修改测试服的 GMT 选服页签

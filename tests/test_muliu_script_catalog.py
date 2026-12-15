@@ -8,6 +8,24 @@ from src.muliu_routing import MuliuPlanRouteResolver
 from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
 
 
+def test_human_catalog_documents_gvg_starttime_backup_and_split_sequence():
+    catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+    human = MuliuScriptCatalog(catalog_path).read().split("<!-- MULIU_CALL_CONTRACTS", 1)[0]
+    mode_f = human.split("### 模式 F：", 1)[1].split("### 模式 ", 1)[0]
+    mode_r = human.split("### 模式 R：", 1)[1].split("### 模式 ", 1)[0]
+    assert '["<server_id>", "ctime", "--backup", "yes"]' in mode_f
+    assert "使用 `ctime` 或指定时间均属写入" in mode_f
+    for section in (mode_f, mode_r):
+        assert "`weeklygvg`（中心号 4）→ `2022`" in section
+        assert "`devgvg`（中心号 260005）→ `2026`" in section
+        assert "`qagvg`（中心号 260006）→ `2028`" in section
+    assert "替代 `scope` 或动态预检" in mode_r
+    assert (
+        "「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→"
+        "「启动国服 weekly gvg」→ 另发「启动 2016 服」"
+    ) in mode_r
+
+
 CATALOG = """
 # Muliu 测试服执行调用合同
 

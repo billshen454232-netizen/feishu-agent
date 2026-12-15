@@ -23,6 +23,26 @@ def write_config(tmp_path):
     return config_path
 
 
+def test_blocked_guidance_reuses_interpretation_proxy(monkeypatch, tmp_path):
+    import importlib
+
+    from src.ai_client import SwitchableAIClient
+
+    app_module = importlib.import_module("src.app")
+    original = app_module.MessageJobProcessor
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "MessageJobProcessor", capture)
+    create_app(write_config(tmp_path))
+
+    assert isinstance(captured["interpretation_ai_client"], SwitchableAIClient)
+    assert captured["blocked_guidance_ai_client"] is captured["interpretation_ai_client"]
+
+
 def test_health_endpoint_returns_ok(tmp_path):
     app = create_app(write_config(tmp_path))
     client = TestClient(app)

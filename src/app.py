@@ -159,6 +159,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         conversation_log=conversation_log,
         report_store=report_store,
         interpretation_ai_client=interpretation_ai_client,
+        blocked_guidance_ai_client=interpretation_ai_client,
         clear_notifier=ClearNotifier(config.clear_notification) if config.clear_notification.enabled else None,
         qa_service=QaService(
             answer_client=ai_client,

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from src.muliu_plan import MuliuPlanError
+from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
 from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner
 from src.muliu_script_catalog import parse_call_contracts
 
@@ -72,6 +72,23 @@ VALID_PATCH_PLAN = """
   ]
 }
 """
+
+
+def test_gvg_open_time_and_split_rules_are_in_both_planner_prompts():
+    request = "关闭国服 Weekly GVG 并修改中心服 4 的开服时间"
+    candidate = MuliuPlan("需拆步", [], MuliuPlanKind.REJECT)
+    prompts = (
+        MuliuPlanner._build_prompt(request, ""),
+        MuliuPlanner._build_semantic_review_prompt(request, "", candidate),
+    )
+    for prompt in prompts:
+        assert "`weeklygvg`（中心服 4）→ `2022`" in prompt
+        assert "`devgvg`（中心服 260005）→ `2026`" in prompt
+        assert "`qagvg`（中心服 260006）→ `2028`" in prompt
+        assert "模式 F `starttime`" in prompt
+        assert "不得把中心服 4 当成缺少普通服号" in prompt
+        assert "GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`" in prompt
+        assert "`summary` 说明需按顺序分步发送" in prompt
 
 
 @pytest.mark.asyncio
