@@ -337,6 +337,7 @@ async def test_production_catalog_exposes_generated_chinese_hotfix_routes(tmp_pa
     assert user_text.split("为")[0].split("热更")[-1] in ai.prompts[0][1]
 
 
+@pytest.mark.asyncio
 async def test_production_catalog_accepts_ordered_clear_then_config_plan():
     from pathlib import Path
 
@@ -611,25 +612,82 @@ async def test_semantic_review_cannot_downgrade_explicit_basic_info_query_to_cla
 
 
 @pytest.mark.asyncio
+async def test_semantic_review_repair_cannot_downgrade_explicit_basic_info_query(caplog):
+    candidate = json.dumps({
+        "kind": "operation",
+        "summary": "查询 2003 服基础信息",
+        "steps": {
+            "path": "/home/serverGeneralScript/basic_info.sh",
+            "args": ["2003"],
+            "description": "查询 2003 服基础信息",
+        },
+    }, ensure_ascii=False)
+    invalid_review = '{"kind":"clarify","summary":"请确认服号","steps":"bad"}'
+    repaired_review = '{"kind":"clarify","summary":"请确认服号","steps":[]}'
+    ai = FakeAIClient([candidate, invalid_review, repaired_review])
+    planner = MuliuPlanner(ai, FakeCatalog(), max_steps=1)
+
+    generation = await planner.create_plan_with_trace("2003服信息")
+
+    assert generation.plan.kind.value == "operation"
+    assert generation.plan.steps[0].path == "/home/serverGeneralScript/basic_info.sh"
+    assert generation.plan.steps[0].args == ["2003"]
+    assert generation.raw_responses == (candidate, invalid_review, repaired_review)
+    assert generation.validation_errors == (None, "steps 必须是数组", None)
+    assert generation.response_stages == ("initial", "semantic_review", "semantic_review_overridden")
+    assert generation.normalized_single_step is True
+    assert generation.repair_attempts == 1
+    assert len(ai.prompts) == 3
+    assert "keeping candidate plan" in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("user_text", "kind", "summary"),
+    ("user_text", "kind", "summary", "expected_stages"),
     [
-        ("Patch 查询支持什么参数？", "knowledge", "当前已登记 Patch 查询参数。"),
-        ("启动测试服", "clarify", "需要补充合法服务器编号。"),
-        ("重启 5000 服", "reject", "当前未登记重启组合操作。"),
+        ("Patch 查询支持什么参数？", "knowledge", "当前已登记 Patch 查询参数。", ("initial", "semantic_review")),
+        ("启动测试服", "clarify", "需要补充合法服务器编号。", ("initial",)),
+        ("重启 5000 服", "reject", "当前未登记重启组合操作。", ("initial", "semantic_review")),
     ],
 )
-async def test_accepts_non_operation_registry_decisions(user_text, kind, summary):
+async def test_accepts_non_operation_registry_decisions(user_text, kind, summary, expected_stages):
     response = json.dumps({"kind": kind, "summary": summary, "steps": []}, ensure_ascii=False)
     ai = FakeAIClient([response])
     planner = MuliuPlanner(ai, FakeCatalog(), max_steps=1)
 
-    plan = await planner.create_plan(user_text)
+    generation = await planner.create_plan_with_trace(user_text)
 
-    assert plan.kind.value == kind
-    assert plan.summary == summary
-    assert plan.steps == []
-    assert len(ai.prompts) == 2
+    assert generation.plan.kind.value == kind
+    assert generation.plan.summary == summary
+    assert generation.plan.steps == []
+    assert generation.response_stages == expected_stages
+    assert generation.validation_errors == (None,) * len(expected_stages)
+    assert len(ai.prompts) == len(generation.ai_calls) == len(expected_stages)
+
+
+@pytest.mark.asyncio
+async def test_initial_format_repair_accepts_clarify_without_semantic_review():
+    invalid_response = '{"kind":"operation","summary":"启动测试服","steps":[]}'
+    clarify = '{"kind":"clarify","summary":"需要补充服号","steps":[]}'
+    ai = FakeAIClient([invalid_response, clarify])
+    planner = MuliuPlanner(ai, FakeCatalog(), max_steps=1)
+
+    generation = await planner.create_plan_with_trace("启动测试服")
+
+    assert generation.plan.kind.value == "clarify"
+    assert generation.plan.steps == []
+    assert generation.raw_responses == (invalid_response, clarify)
+    assert generation.validation_errors[0] is not None
+    assert generation.validation_errors[1] is None
+    assert generation.response_stages == ("initial", "initial_repair")
+    assert generation.repair_attempts == 1
+    assert len(ai.prompts) == len(generation.ai_calls) == 2
+    repair_prompt = ai.prompts[1][1]
+    assert "缺少必要执行参数（如服号、赛季、剧本）时，输出 `clarify`" in repair_prompt
+    assert "`steps` 必须为空数组，不得因此输出 `reject`" in repair_prompt
+    assert "未指定范围时必须 `clarify`" in repair_prompt
+    assert "任一必要动作无法匹配时，拒绝整个组合" in repair_prompt
+    assert '其他 kind 必须为 `"steps":[]`' in repair_prompt
 
 
 @pytest.mark.asyncio

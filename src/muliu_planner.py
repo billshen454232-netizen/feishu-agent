@@ -68,8 +68,8 @@ class MuliuPlanner:
     """Generate, validate, and independently review one bounded request decision.
 
     The first model response classifies the user's request against the current
-    registry. A second independent response reviews the decision's semantics. Only
-    ``kind=operation`` can contain steps, and every step must exactly match a
+    registry. An independent response reviews decisions other than `clarify`.
+    Only ``kind=operation`` can contain steps, and every step must exactly match a
     registered path-and-argv contract before reaching the firewall or Muliu.
     """
 
@@ -135,6 +135,15 @@ class MuliuPlanner:
                 first_error=first_error,
             )
 
+        if plan.kind is MuliuPlanKind.CLARIFY:
+            return MuliuPlanGeneration(
+                plan=plan,
+                raw_responses=(raw_plan,),
+                validation_errors=(None,),
+                response_stages=("initial",),
+                normalized_single_step=normalized_single_step,
+            )
+
         return await self._review_valid_plan(
             user_text=user_text,
             script_catalog=script_catalog,
@@ -172,6 +181,7 @@ class MuliuPlanner:
                 user_text=user_text,
                 script_catalog=script_catalog,
                 call_contracts=call_contracts,
+                candidate_plan=candidate_plan,
                 candidate_response=candidate_response,
                 candidate_stage=candidate_stage,
                 candidate_normalized=normalized_single_step,
@@ -224,6 +234,7 @@ class MuliuPlanner:
         user_text: str,
         script_catalog: str,
         call_contracts: MuliuCallContracts,
+        candidate_plan: MuliuPlan,
         candidate_response: str,
         candidate_stage: str,
         candidate_normalized: bool,
@@ -256,12 +267,18 @@ class MuliuPlanner:
                     call_contracts,
                 )
                 validation_errors.append(None)
+                normalized_single_step = candidate_normalized or normalized_single_step
+                if self._must_keep_direct_basic_info(user_text, candidate_plan, plan):
+                    logger.warning("semantic review downgraded an unambiguous basic-info query; keeping candidate plan")
+                    plan = candidate_plan
+                    normalized_single_step = candidate_normalized
+                    stages[-1] = "semantic_review_overridden"
                 return MuliuPlanGeneration(
                     plan=plan,
                     raw_responses=tuple(raw_responses),
                     validation_errors=tuple(validation_errors),
                     response_stages=tuple(stages),
-                    normalized_single_step=candidate_normalized or normalized_single_step,
+                    normalized_single_step=normalized_single_step,
                     repair_attempts=attempt,
                 )
             except MuliuPlanError as error:
@@ -314,6 +331,15 @@ class MuliuPlanner:
                     call_contracts,
                 )
                 validation_errors.append(None)
+                if plan.kind is MuliuPlanKind.CLARIFY:
+                    return MuliuPlanGeneration(
+                        plan=plan,
+                        raw_responses=tuple(raw_responses),
+                        validation_errors=tuple(validation_errors),
+                        response_stages=tuple(stages),
+                        normalized_single_step=normalized_single_step,
+                        repair_attempts=attempt,
+                    )
                 reviewed = await self._review_valid_plan(
                     user_text=user_text,
                     script_catalog=script_catalog,
@@ -576,7 +602,8 @@ class MuliuPlanner:
 修复规则：
 - 必须重新理解原始用户的目标，而不是机械复用不合规参数；
 - 如果用户把环境标签和服号连写，例如 `HMT5000`，应将 `HMT` 视为环境描述，将尾部数字 `5000` 作为服务器编号；环境标签只能出现在 summary 或 description，绝不能放入 args；
-- 只要用户请求的每个动作都可精确映射到已登记模式，就按用户要求的顺序生成一个或多个 operation 步骤，进入一次群内确认；
+- 用户请求的每个动作都可精确映射到已登记模式，且必要执行参数齐全时，按用户要求的顺序生成一个或多个 operation 步骤，进入一次群内确认；
+- 有明确执行意图，动作已登记但缺少必要执行参数（如服号、赛季、剧本）时，输出 `clarify`，summary 只说明缺什么，`steps` 必须为空数组，不得因此输出 `reject`；
 - 询问能力、用途、风险、参数或“能否执行”时，应生成 knowledge 空步骤决策，不进入确认；
 - 询问游戏功能本身或测试用例（谁测过、要注意什么、有没有类似功能等）时，应生成 team_kb 空步骤决策；
 - 对注册表明确声明范围路由的只读查询，用户明确指定国服或海外时必须使用对应 `route_scope`；未指定范围时必须 `clarify`；`route_scope` 绝不能写入 `args`。
