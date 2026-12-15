@@ -309,13 +309,16 @@ def test_parallel_tool_execution_runs_same_turn_tools_concurrently(monkeypatch):
     not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",
 )
-@pytest.mark.parametrize(("hybrid", "batches", "reminders"), [
-    (True, [["repeat"], ["repeat"], ["repeat"], ["new"]], [4, 5]),
-    (False, [["a"], ["b"], ["c"], ["d"]], [5]),
-    (True, [["read"] * 3, ["read"] * 2], [3]),
-    (True, [["repeat"], ["repeat"], ["repeat", "new"]], []),
+@pytest.mark.parametrize(("hybrid", "batches", "reminders", "settings", "wiki_qa", "final_round"), [
+    (True, [["repeat"], ["repeat"], ["repeat"], ["new"]], [4, 5], {}, True, None),
+    (False, [["a"], ["b"], ["c"], ["d"]], [5], {}, True, None),
+    (True, [["read"] * 3, ["read"] * 2], [3], {}, True, None),
+    (True, [["repeat"], ["repeat"], ["repeat", "new"]], [], {}, True, None),
+    (False, [["repeat"]] * 15, list(range(4, 13)), {}, True, 13),
+    (False, [["repeat"]] * 5, [], {"max_wiki_retrieval_rounds": 1}, True, 2),
+    (False, [["repeat"]] * 5, [], {"max_wiki_retrieval_rounds": 1}, False, None),
 ])
-def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches, reminders):
+def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches, reminders, settings, wiki_qa, final_round):
     monkeypatch.syspath_prepend(str(TOOLS))
     import pi_qa
 
@@ -325,7 +328,7 @@ def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches
         def do_POST(self):
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             round_idx = len(requests) - 1
-            if round_idx < len(batches):
+            if round_idx < len(batches) and requests[-1].get("tools"):
                 calls = []
                 for i, doc in enumerate(batches[round_idx]):
                     name, args = (("read_wiki_doc", {"doc_id": f"doc-{i}"}) if doc == "read"
@@ -344,7 +347,10 @@ def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
 
+    calls = []
+
     def tool(name, args):
+        calls.append(name)
         if name == "search_wiki":
             return {"results": [{"doc_id": args["query"]}]}
         return {"document": {"doc_id": args["doc_id"]}, "text": "原文"}
@@ -355,23 +361,33 @@ def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches
         try:
             result = pi_qa.run_agent([
                 {"model": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "fixture"}
-            ], 15, "Wiki", "查证", tool, hybrid_search=hybrid,
-                tool_names=("search_wiki", "semantic_search_wiki", "read_wiki_doc", "get_task_time"))
+            ], 90, "Wiki", "查证", tool, hybrid_search=hybrid, settings=settings,
+                tool_names=("search_wiki", "semantic_search_wiki", "read_wiki_doc") +
+                (("get_task_time",) if wiki_qa else ()))
         finally:
             server.shutdown()
             thread.join()
 
     assert result == ("证据核实完成", "fixture")
+    assert len(requests) == (final_round or len(batches) + 1)
+    assert len(calls) == sum(map(len, batches[:len(requests) - 1]))
     actual_reminders = []
     for round_number, request in enumerate(requests, 1):
-        tools = {tool["function"]["name"]: tool["function"] for tool in request["tools"]}
+        tools = {tool["function"]["name"]: tool["function"] for tool in request.get("tools", [])}
+        user = next(message["content"] for message in request["messages"] if message["role"] == "user")
+        timing = json.loads(user)["task_timing"]
+        assert timing["answer_reserve_ms"] == (18000 if wiki_qa else 15000)
+        if round_number == final_round:
+            assert not tools and timing["phase"] == "answer"
+            assert "最终答案" in timing["notice"]
+            assert any(message["role"] == "tool" for message in request["messages"])
+            continue
         assert ("semantic_search_wiki" in tools) is not hybrid
         system = next(message["content"] for message in request["messages"] if message["role"] == "system")
         assert ("融合关键词、向量语义和本地重排" in system) is hybrid
-        assert "同一轮内并行" in tools["read_wiki_doc"]["description"] and "同一轮内并行" in system
-        assert "2-3 轮检索" in system and "Wiki 未记载该规则" in system
-        user = next(message["content"] for message in request["messages"] if message["role"] == "user")
-        notice = json.loads(user)["task_timing"]["notice"]
+        assert ("同一轮内并行" in tools["read_wiki_doc"]["description"]) is wiki_qa
+        assert ("2-3 轮检索" in system and "Wiki 未记载该规则" in system) is wiki_qa
+        notice = timing["notice"]
         if "收敛提醒" in notice:
             assert notice.count("收敛提醒") == 1 and notice.startswith("倒计时")
             assert request.get("tool_choice") != "none"

@@ -257,10 +257,13 @@ async function run(config) {
     let compacted = false;
     let calls = 0;
     const maxCalls = settings.max_tool_calls ?? Infinity;
-    const answerTime = Math.min(15000, config.timeout_ms * 0.2);
-    const taskTiming = () => {
+    let wikiRetrievalRounds = 0;
+    const wikiRoundLimit = settings.max_wiki_retrieval_rounds ?? 12;
+    const answerTime = Math.min(wikiQa ? 18000 : 15000, config.timeout_ms * 0.2);
+    const wikiRoundLimitReached = () => wikiQa && wikiRetrievalRounds >= wikiRoundLimit;
+    const taskTiming = (final = false) => {
       const remaining = Math.max(0, deadline - Date.now());
-      const retrieval = calls >= maxCalls ? 0 : Math.max(0, remaining - answerTime);
+      const retrieval = final || calls >= maxCalls ? 0 : Math.max(0, remaining - answerTime);
       const remSec = Math.ceil(remaining / 1000);
       const retSec = Math.ceil(retrieval / 1000);
       const notice = retSec > 0
@@ -362,8 +365,13 @@ async function run(config) {
           searchedThisRound = false;
           foundNewDoc = false;
           const remind = wikiQa && (searchRoundsWithoutNewDocs >= 2 || readCount >= 5 || requestCount >= 4);
-          const timing = remind ? taskTiming() : staticTiming;
-          if (remind) timing.notice += convergenceReminder;
+          const wikiFinal = wikiQa && (wikiRoundLimitReached() || taskTiming().phase === 'answer');
+          const timing = wikiFinal || remind ? taskTiming(wikiFinal) : staticTiming;
+          if (wikiFinal) {
+            timing.notice = '检索阶段已结束，请直接根据已查证的资料给出最终答案。证据不足时说明已核实的范围。';
+          } else if (remind) {
+            timing.notice += convergenceReminder;
+          }
           const applyInput = (item) => item.role === 'user'
             ? { ...item, content: messageText(carriedEvidence, initialEvidence, timing) } : item;
           let messages = foldEarlierToolResults(context.messages.map(applyInput));
@@ -402,25 +410,30 @@ async function run(config) {
         },
         streamFn(model, transcript, opts) {
           callsExhausted = calls >= maxCalls;
-          finalTurn = callsExhausted || Date.now() >= deadline - answerTime;
+          finalTurn = callsExhausted || wikiRoundLimitReached() || Date.now() >= deadline - answerTime;
+          if (wikiQa && !finalTurn) wikiRetrievalRounds++;
           requestCount++;
           modelStarted = Date.now();
           event('model_start', { round: requestCount, final: finalTurn });
           let sawStreamEvent = false;
           const remaining = Math.max(1, deadline - Date.now());
-          const turnTimeoutMs = hasFallback
+          const withoutTools = wikiQa && finalTurn;
+          const turnTimeoutMs = hasFallback && !withoutTools
             ? Math.min(25000, Math.max(1000, Math.floor(remaining * 0.5)), remaining)
             : remaining;
-          return streamForModel(model, transcript, {
+          // Tool declarations live in system messages. Keep the earlier calls and their evidence.
+          const modelTranscript = withoutTools ? { ...transcript, messages: transcript.messages.map((message) =>
+            message.role === 'system' ? { ...message, toolsAdded: undefined, toolsRemoved: undefined } : message) } : transcript;
+          return streamForModel(model, modelTranscript, {
             ...opts, maxTokens: reserve, maxRetries: 0,
-            ...(callsExhausted ? { toolChoice: 'none' } : {}),
+            ...(callsExhausted && !withoutTools ? { toolChoice: 'none' } : {}),
             timeoutMs: turnTimeoutMs,
             onPayload(payload) {
               if (!trace) return;
               const names = Array.isArray(payload.tools) ? payload.tools.map((tool) => tool.function?.name || tool.name) : [];
               const disabled = payload.tool_choice === 'none' || payload.tool_choice?.type === 'none';
               event('model_payload', { round: requestCount,
-                delegate_listed: names.includes('delegate_wiki_research'), tools_disabled: disabled });
+                delegate_listed: names.includes('delegate_wiki_research'), tools_disabled: withoutTools || disabled });
             },
             onResponse(response) {
               event('model_http', { round: requestCount, status: response.status, elapsed_ms: Date.now() - modelStarted });
@@ -445,7 +458,8 @@ async function run(config) {
             );
           }
           event('model_end', details);
-          if (importComplete || ((callsExhausted || blockedCount >= 2) && message.stopReason === 'toolUse')) return { action: 'end' };
+          if (importComplete || (((wikiQa && finalTurn) || callsExhausted || blockedCount >= 2) &&
+              message.stopReason === 'toolUse')) return { action: 'end' };
         },
       });
       const timer = setTimeout(() => agent.abort(), Math.max(1, deadline - Date.now()));

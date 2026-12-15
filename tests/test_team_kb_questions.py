@@ -14,7 +14,8 @@ from src.message_worker import MessageJobProcessor, MessageJobQueue
 from src.muliu_plan import MuliuPlan, MuliuPlanKind, parse_plan
 from src.muliu_planner import MuliuPlanGeneration, MuliuPlanner
 from src.team_kb_questions import (
-    FAILED_REPLY, UNAVAILABLE_REPLY, QuestionError, TeamKbQuestionStore, format_reply, parse_answer, strip_prefix,
+    CLAIMED_TIMEOUT_REPLY, FAILED_REPLY, UNAVAILABLE_REPLY, QuestionError, TeamKbQuestionStore,
+    format_reply, parse_answer, strip_prefix,
 )
 from tests.test_message_worker import FakeAIClient, FakeFeishuClient, make_config
 
@@ -41,13 +42,11 @@ def test_store_claims_once_answers_only_claimed_and_expires_slow_questions(tmp_p
     store.ask("om_2", "oc_1", "领了没答", now=2000)
     store.ask("om_3", "oc_1", "没人领", now=2001)
     assert [q["id"] for q in store.claim(limit=1, now=2001)] == ["om_2"]  # oldest first
-    assert store.expire(now=2060) == []
-    unclaimed = store.expire(now=2061)
-    assert [q["question_id"] for q in unclaimed] == ["om_3"] and unclaimed[0]["error"] == "timeout: nobody claimed it"
-    assert store.expire(now=2120) == []
-    late = store.expire(now=2121)
-    assert [q["question_id"] for q in late] == ["om_2"] and late[0]["error"] == "timeout: no answer in time"
-    assert store.finish("om_2", parse_answer(ANSWER), now=2122) is None  # a late answer is dropped
+    assert store.expire(now=2150) == []
+    expired = {q["question_id"]: q for q in store.expire(now=2151)}
+    assert expired["om_3"]["error"] == "timeout: nobody claimed it"
+    assert expired["om_2"]["error"] == "timeout: no answer in time"
+    assert store.finish("om_2", parse_answer(ANSWER), now=2152) is None
 
 
 def test_failed_wiki_question_keeps_partial_result_and_citations(tmp_path):
@@ -250,12 +249,16 @@ async def test_without_a_gateway_store_the_asker_is_told_it_is_off(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_expired_questions_get_the_unavailable_reply(tmp_path):
+async def test_expired_questions_distinguish_unclaimed_and_claimed_replies(tmp_path):
     questions = _store(tmp_path)
-    processor, store, feishu = _processor(tmp_path, _Planner(MuliuPlanKind.TEAM_KB), questions)
-    questions.ask("om_9", "oc_1", "浮桥", now=1)
+    processor, _, feishu = _processor(tmp_path, _Planner(MuliuPlanKind.TEAM_KB), questions)
+    questions.ask("om_claimed", "oc_1", "浮桥", now=1)
+    assert questions.claim(now=2)
+    questions.ask("om_unclaimed", "oc_1", "浮桥", now=2)
     await _deliver_expired_team_kb_questions(questions, processor)
-    assert feishu.replies == [("om_9", UNAVAILABLE_REPLY)]
+    assert dict(feishu.replies) == {"om_unclaimed": UNAVAILABLE_REPLY, "om_claimed": CLAIMED_TIMEOUT_REPLY}
+    assert "内网知识库服务没有响应" in UNAVAILABLE_REPLY
+    assert "整理超时" in CLAIMED_TIMEOUT_REPLY and "没有响应" not in CLAIMED_TIMEOUT_REPLY
 
 
 def test_gateway_question_endpoints_long_poll_and_deliver(monkeypatch, tmp_path):
@@ -270,19 +273,27 @@ def test_gateway_question_endpoints_long_poll_and_deliver(monkeypatch, tmp_path)
     monkeypatch.setattr("src.app.create_ai_client", lambda _cfg: object())
     monkeypatch.setattr("src.app.FeishuClient", lambda _cfg: feishu)
     headers = {"Authorization": "Bearer secret-token", "X-Feishu-Worker-Id": "team-kb"}
+    clock = [2000]
+    monkeypatch.setattr("src.team_kb_questions.time", type("Clock", (), {"time": staticmethod(lambda: clock[0])}))
     with TestClient(create_app(config_path)) as client:
         assert client.get("/internal/team-kb/questions").status_code == 401
         assert client.get("/internal/team-kb/questions?wait=0", headers=headers).json() == {"items": []}
         questions = TeamKbQuestionStore(tmp_path / "jobs.sqlite3")
-        questions.ask("om_1", "oc_1", "浮桥谁测的")
+        questions.ask("om_expired", "oc_1", "已错过认领窗口", now=1850)
+        questions.ask("om_1", "oc_1", "浮桥谁测的", now=1851)
         questions.ask("om_scoped", "oc_1", "追问", scope="opaque-scope", user_id="ou_private")
         claimed = {item["id"]: item for item in client.get("/internal/team-kb/questions?wait=5", headers=headers).json()["items"]}
+        assert set(claimed) == {"om_1", "om_scoped"}
         assert set(claimed["om_1"]) == {"id", "text", "asked_at", "references"}
         assert set(claimed["om_scoped"]) == {"id", "text", "asked_at", "references", "scope"}
         assert claimed["om_scoped"]["scope"] == "opaque-scope"
         assert client.post("/internal/team-kb/questions/om_1/answer", json={"ok": True}, headers=headers).status_code == 422
+        clock[0] = 2123
+        assert questions.expire() and questions.get("om_1")["status"] == "claimed"
         assert client.post("/internal/team-kb/questions/om_1/answer", json=ANSWER, headers=headers).json() == {"status": "ok"}
         assert client.post("/internal/team-kb/questions/om_1/answer", json=ANSWER, headers=headers).status_code == 404
+        clock[0] = 2150
+        assert client.post("/internal/team-kb/questions/om_scoped/answer", json=ANSWER, headers=headers).status_code == 404
     assert feishu.replies == [("om_1", format_reply(parse_answer(ANSWER)))]
 
 

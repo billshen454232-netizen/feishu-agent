@@ -32,7 +32,8 @@ from .execution_routes import ExecutionRouteStore
 from .team_kb_reviews import ReviewError, TeamKbReviewStore, parse_review_item
 from .team_kb_audit import AuditError, TeamKbAuditStore, build_nightly_report_card, parse_chat_ids
 from .team_kb_questions import (
-    ANSWER_TIMEOUT_SECONDS, CLAIM_TIMEOUT_SECONDS, MAX_ANSWER_CHARS, TABLE_QUESTION_SOURCE, TABLE_UNAVAILABLE, UNAVAILABLE_REPLY,
+    ANSWER_TIMEOUT_SECONDS, CLAIM_TIMEOUT_SECONDS, CLAIMED_TIMEOUT_REPLY, MAX_ANSWER_CHARS,
+    TABLE_QUESTION_SOURCE, TABLE_UNAVAILABLE, TEAM_KB_TIMEOUT_SECONDS, UNAVAILABLE_REPLY,
     QuestionError, TeamKbQuestionStore, format_reply, parse_answer,
 )
 from .baye_check import (
@@ -737,7 +738,7 @@ def _add_gateway_worker_routes(
         claim_limit = max(1, min(int(limit), 20))
         deadline = time.monotonic() + max(0.0, min(wait, TEAM_KB_MAX_WAIT_SECONDS))
         while True:
-            items = store.claim(limit=claim_limit)
+            items = store.claim(limit=claim_limit, max_age=TEAM_KB_TIMEOUT_SECONDS)
             if items:
                 logger.warning("team kb questions claimed ids=%s", [item["id"] for item in items])
                 return {"items": items}
@@ -1169,7 +1170,7 @@ def _add_gateway_worker_routes(
             answer = parse_answer(payload)
         except QuestionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        question = store.finish(question_id, answer)
+        question = store.finish(question_id, answer, max_age=TEAM_KB_TIMEOUT_SECONDS)
         if question is None:
             raise HTTPException(status_code=404, detail="question not found, already answered or timed out")
         logger.warning("team kb answer received id=%s ok=%s model=%s sources=%s error=%s", question_id, answer["ok"],
@@ -1292,7 +1293,10 @@ async def _deliver_expired_team_kb_questions(store: TeamKbQuestionStore, job_pro
     for question in expired:
         logger.warning("team kb question expired id=%s error=%s", question["question_id"], question["error"])
         try:
-            await job_processor.deliver_team_kb_answer(question, UNAVAILABLE_REPLY, kind="team_kb_unavailable")
+            claimed = question["claimed_at"] > 0
+            reply = CLAIMED_TIMEOUT_REPLY if claimed else UNAVAILABLE_REPLY
+            kind = "team_kb_timeout" if claimed else "team_kb_unavailable"
+            await job_processor.deliver_team_kb_answer(question, reply, kind=kind)
         except Exception:  # noqa: BLE001
             logger.exception("team kb timeout reply failed id=%s", question["question_id"])
 

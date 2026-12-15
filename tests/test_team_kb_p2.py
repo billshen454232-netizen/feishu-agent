@@ -900,7 +900,7 @@ def test_channel_concurrency_config_syncs_and_claims_by_limit(monkeypatch, tmp_p
     with TestClient(create_app(cfg_path)) as gw_client:
         questions = TeamKbQuestionStore(db_path)
         for i in range(4):
-            questions.ask(f"om_lim_{i}", "oc_1", f"问题{i}", now=1000 + i)
+            questions.ask(f"om_lim_{i}", "oc_1", f"问题{i}")
         claimed = gw_client.get(
             "/internal/team-kb/questions?wait=0&limit=2",
             headers={"Authorization": "Bearer tok-kb", "X-Feishu-Worker-Id": "team-kb"},

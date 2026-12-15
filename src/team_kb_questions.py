@@ -2,7 +2,7 @@
 
 Design: docs/superpowers/specs/2026-11-10-team-knowledge-base.md §5. The Gateway stores only the question and the
 final answer; the team-kb service long-polls ``claim``, retrieves and answers on the Worker, and posts the answer back.
-Questions that nobody claims, or that are not answered in time, fail with a generic reply.
+Unclaimed questions and claims that time out receive distinct replies.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ QUESTION_FAILED = "failed"
 
 CLAIM_TIMEOUT_SECONDS = 60
 ANSWER_TIMEOUT_SECONDS = 120
+TEAM_KB_TIMEOUT_SECONDS = 150
 MAX_QUESTION_CHARS = 500
 MAX_ANSWER_CHARS = 3000
 MAX_SOURCES = 5
@@ -34,6 +35,7 @@ TABLE_PREFIX = re.compile(r"^\s*(?:@_user_[0-9]+\s*)*查表(?:\s*[:：,，]\s*|\
 TABLE_UNAVAILABLE = "企微查表暂时不可用，请稍后再试。"
 REPLY_HEADER = "📒 组内知识库"
 UNAVAILABLE_REPLY = "📒 组内知识库暂时不可用（内网知识库服务没有响应），请稍后再问，或到内网知识库站点搜索。"
+CLAIMED_TIMEOUT_REPLY = "📒 这道问题整理超时了，请换个更具体的问法再试，或到内网知识库站点直接搜索。"
 FAILED_REPLY = "📒 组内知识库这次没能生成回答，请稍后再问一次，或到内网知识库站点搜索。"
 
 
@@ -220,9 +222,13 @@ class TeamKbQuestionStore:
                 return None
         return self.get(question_id)
 
-    def expire(self, now: Optional[int] = None, *, claim_timeout: int = CLAIM_TIMEOUT_SECONDS,
-               answer_timeout: int = ANSWER_TIMEOUT_SECONDS, source: str = "team_kb") -> list[dict[str, Any]]:
+    def expire(self, now: Optional[int] = None, *, claim_timeout: Optional[int] = None,
+               answer_timeout: Optional[int] = None, source: str = "team_kb") -> list[dict[str, Any]]:
         """Fail questions nobody claimed or answered in time; returns them so the asker can be told."""
+        if claim_timeout is None:
+            claim_timeout = TEAM_KB_TIMEOUT_SECONDS if source == "team_kb" else CLAIM_TIMEOUT_SECONDS
+        if answer_timeout is None:
+            answer_timeout = TEAM_KB_TIMEOUT_SECONDS if source == "team_kb" else ANSWER_TIMEOUT_SECONDS
         timestamp = int(time.time()) if now is None else now
         expired = []
         with self._connect() as conn:
