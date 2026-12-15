@@ -309,6 +309,80 @@ def test_parallel_tool_execution_runs_same_turn_tools_concurrently(monkeypatch):
     not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",
 )
+@pytest.mark.parametrize(("hybrid", "batches", "reminders"), [
+    (True, [["repeat"], ["repeat"], ["repeat"], ["new"]], [4, 5]),
+    (False, [["a"], ["b"], ["c"], ["d"]], [5]),
+    (True, [["read"] * 3, ["read"] * 2], [3]),
+    (True, [["repeat"], ["repeat"], ["repeat", "new"]], []),
+])
+def test_wiki_qa_hybrid_prompt_and_soft_convergence(monkeypatch, hybrid, batches, reminders):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import pi_qa
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            round_idx = len(requests) - 1
+            if round_idx < len(batches):
+                calls = []
+                for i, doc in enumerate(batches[round_idx]):
+                    name, args = (("read_wiki_doc", {"doc_id": f"doc-{i}"}) if doc == "read"
+                                  else ("search_wiki", {"query": doc}))
+                    calls.append({"index": i, "id": f"call_{round_idx}_{i}", "type": "function",
+                                  "function": {"name": name, "arguments": json.dumps(args)}})
+                delta, finish = {"tool_calls": calls}, "tool_calls"
+            else:
+                delta, finish = {"content": "证据核实完成"}, "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for payload, reason in [({"role": "assistant", **delta}, None), ({}, finish)]:
+                chunk = {"id": "p", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                         "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def tool(name, args):
+        if name == "search_wiki":
+            return {"results": [{"doc_id": args["query"]}]}
+        return {"document": {"doc_id": args["doc_id"]}, "text": "原文"}
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = pi_qa.run_agent([
+                {"model": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "fixture"}
+            ], 15, "Wiki", "查证", tool, hybrid_search=hybrid,
+                tool_names=("search_wiki", "semantic_search_wiki", "read_wiki_doc", "get_task_time"))
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert result == ("证据核实完成", "fixture")
+    actual_reminders = []
+    for round_number, request in enumerate(requests, 1):
+        tools = {tool["function"]["name"]: tool["function"] for tool in request["tools"]}
+        assert ("semantic_search_wiki" in tools) is not hybrid
+        system = next(message["content"] for message in request["messages"] if message["role"] == "system")
+        assert ("融合关键词、向量语义和本地重排" in system) is hybrid
+        assert "同一轮内并行" in tools["read_wiki_doc"]["description"] and "同一轮内并行" in system
+        assert "2-3 轮检索" in system and "Wiki 未记载该规则" in system
+        user = next(message["content"] for message in request["messages"] if message["role"] == "user")
+        notice = json.loads(user)["task_timing"]["notice"]
+        if "收敛提醒" in notice:
+            assert notice.count("收敛提醒") == 1 and notice.startswith("倒计时")
+            assert request.get("tool_choice") != "none"
+            actual_reminders.append(round_number)
+    assert actual_reminders == reminders
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
+    reason="Pi Node dependencies not installed",
+)
 def test_pi_agent_fails_over_when_primary_model_stalls(monkeypatch):
     import time
 

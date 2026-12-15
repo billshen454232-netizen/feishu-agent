@@ -428,7 +428,8 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
     tool_names = ["search_wiki", "list_wiki_docs", "read_wiki_doc", "get_context_usage", "get_task_time"]
     if shutil.which("rg") is not None:
         tool_names.append("search_recent_wiki")
-    if ai.pi_embedding:
+    hybrid_search = getattr(wiki, "hybrid_search", False) is True
+    if ai.pi_embedding and not hybrid_search:
         tool_names.append("semantic_search_wiki")
     research_tools = tuple(tool_names)
     subagents = getattr(ai, "pi_subagents", None)
@@ -470,10 +471,10 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             args["end_line"] = args.get("start_line", 1) + args.pop("limit") - 1
         call_started = time.perf_counter()
         result = wiki.call(name, args)
-        hits = len(result.get("results") or result.get("documents") or [])
-        logger.info("Pi wiki_call tool=%s group=%s ok=%s hits=%d ms=%d",
-                    name, args.get("group") or args.get("category") or "-",
-                    bool(result.get("ok", True)), hits, int((time.perf_counter() - call_started) * 1000))
+        if name not in ("search_wiki", "semantic_search_wiki", "read_wiki_doc"):
+            hits = len(result.get("results") or result.get("documents") or [])
+            logger.info("Pi wiki_call tool=%s ok=%s hits=%d elapsed_ms=%d", name,
+                        bool(result.get("ok", True)), hits, int((time.perf_counter() - call_started) * 1000))
         if name != "list_wiki_docs":
             evidence = [*result.get("results", [])]
             if result.get("document"):
@@ -520,6 +521,7 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             research_tools, ai.pi_settings,
             pool=getattr(subagents, "_agent_pool", None),
             max_tool_calls=getattr(subagents, "_max_tool_calls", None),
+            hybrid_search=hybrid_search,
         )
         citations = dict.fromkeys(WIKI_CITATION.findall(report["findings"]))
         report["findings"] = WIKI_CITATION.sub(lambda match: match[0] if match[1] in found_sources else "", report["findings"])
@@ -580,7 +582,7 @@ def answer_with_agent(question, ai, references, wiki, session=None, question_id=
             f"\n{group_hint}仅在涉及跨分组/多模块独立查证需要并行时才使用 delegate_wiki_research，"
             "可用 {\"task\":\"查证目标\",\"group\":\"分组名\"} 为子代理限定分组范围；单点简单问题自行查证或直接作答，不要多余委派。"
         )
-    agent_options = {}
+    agent_options = {"hybrid_search": True} if hybrid_search else {}
     clean_group_hint = normalize.mask_text(str(group_hint or "").strip())[:40]
     if clean_group_hint:
         agent_options["group_hint"] = clean_group_hint

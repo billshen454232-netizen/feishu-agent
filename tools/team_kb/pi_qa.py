@@ -37,7 +37,7 @@ def answer(models: List[Dict], timeout: float, system: str, question: str, refer
 
 def run_agent(models, timeout, system, question, tool, *, tool_names=(), settings=None, history=None,
               references="", max_runtime=90.0, pool=None, retrieval_trace_id=None, initial_evidence=None,
-              timings=None, group_hint=None):
+              timings=None, group_hint=None, hybrid_search=False):
     budget = min(timeout, max_runtime)
     settings = pi_context.settings_from_config(settings or {})
     model_keys = ("model", "base_url", "api_key", "context_window", "provider")
@@ -45,6 +45,9 @@ def run_agent(models, timeout, system, question, tool, *, tool_names=(), setting
                "scoped": history is not None, "settings": settings, "tool_names": list(tool_names),
                "models": [{key: row[key] for key in model_keys if key in row} for row in models],
                "timeout_ms": int(budget * 1000)}
+    if hybrid_search:
+        payload["hybrid_search"] = True
+        payload["tool_names"] = [name for name in payload["tool_names"] if name != "semantic_search_wiki"]
     if initial_evidence:
         payload["initial_evidence"] = initial_evidence
     if isinstance(group_hint, str) and group_hint.strip():

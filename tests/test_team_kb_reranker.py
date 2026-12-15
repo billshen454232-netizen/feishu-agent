@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import sqlite3
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler
@@ -165,6 +166,49 @@ def test_lexical_only_chinese_or_and_empty_candidates(modules, tmp_path, mode):
     assert wiki.call("search_wiki", {"query": "武将举荐", "group": "missing"})["results"] == []
     assert wiki.call("search_wiki", {"query": "nohit"})["results"] == []
     assert len(ranker.calls) == 1
+
+
+@pytest.mark.parametrize("cfg, status", [({}, "off"), ({"enabled": True, "hybrid": False}, "ok"),
+                                         ({"enabled": True}, "fallback")])
+def test_wiki_diagnostics_and_qa_tool_registration(modules, tmp_path, monkeypatch, caplog, cfg, status):
+    from types import SimpleNamespace
+
+    client, kb = modules
+    publish(tmp_path, "G/rules.md", "alpha beta vector first\n" + "line\n" * 100)
+    ranker = client.Reranker.from_config(cfg)
+    if ranker is not None:
+        monkeypatch.setattr(ranker, "rerank", lambda query, docs: None if ranker.hybrid else [0.0] * len(docs))
+    class MatchingEmbedding(Embedding):
+        def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    wiki = kb.WikiTools(tmp_path, index(kb), MatchingEmbedding(), ranker)
+    caplog.set_level(logging.INFO, logger=kb.__name__)
+    search = wiki.call("search_wiki", {"query": "alpha beta", "group": "G"})
+    doc_id = search["results"][0]["doc_id"]
+    read = wiki.call("read_wiki_doc", {"doc_id": doc_id, "start_line": 2, "end_line": 200})
+    assert (read["start_line"], read["end_line"], read["truncated"]) == (2, 81, True)
+    secret = "do-not-log-this-fixture"
+    semantic = wiki.call("semantic_search_wiki", {"query": f"api_key={secret} " + "长" * 70, "group": "G"})
+    assert semantic["ok"] and semantic["results"]
+    search_log, read_log, semantic_log = [r.message for r in caplog.records if "wiki_call" in r.message]
+    assert "query='alpha beta' group='G' ok=True hits=1 partial=False" in search_log
+    assert f"doc_id={doc_id} start_line=2 end_line=81" in read_log
+    assert f"query='*** {'长' * 46}'" in semantic_log and secret not in caplog.text
+    for log in (search_log, semantic_log):
+        assert f"rerank_status={status} rerank_ms=" in log and "elapsed_ms=" in log
+    assert "elapsed_ms=" in read_log
+    assert not {"rerank_status", "rerank_ms", "elapsed_ms"} & search.keys()
+
+    ai = SimpleNamespace(pi_embedding=True, pi_system_prompt=None, models=[], timeout=20, pi_settings={})
+
+    def agent(models, timeout, system, question, tool, **options):
+        assert options.get("hybrid_search", False) is (status == "fallback")
+        assert ("semantic_search_wiki" in options["tool_names"]) is (status != "fallback")
+        return "请明确规则范围。", "fixture"
+
+    monkeypatch.setattr(kb.qa.pi_qa, "run_agent", agent)
+    assert kb.qa.answer_with_agent("查证问题", ai, [], wiki)["ok"]
 
 
 def test_card_ai_parsing_and_wiki_cache_refresh(modules, tmp_path):

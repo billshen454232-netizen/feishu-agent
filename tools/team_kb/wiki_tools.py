@@ -92,6 +92,11 @@ def _mask(text: str) -> str:
     return normalize.mask_text(SENSITIVE_LITERAL.sub("***", CONTROL.sub(" ", text)))
 
 
+def _log_label(value: object) -> str:
+    # Redact before truncation so a credential crossing the cutoff is still masked.
+    return " ".join(_mask(value).split())[:50] if isinstance(value, str) else ""
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -272,6 +277,10 @@ class WikiTools:
         self._preindexing = threading.Event()
         self._preindex_lock = threading.Lock()
 
+    @property
+    def hybrid_search(self) -> bool:
+        return self._reranker is not None and self._reranker.hybrid
+
     def initial_evidence(self, question: str, group_hint: str = "") -> list[dict]:
         lookup, paths = self.index.initial_candidates(question, preferred_group=group_hint)
         if not paths:
@@ -311,6 +320,10 @@ class WikiTools:
             "list_wiki_docs": (self._list, {"offset", "limit", "title", "category"}),
             "read_wiki_doc": (self._read_slice, {"doc_id", "start_line", "end_line", "char_offset", "max_chars"}),
         }
+        search = name in ("search_wiki", "semantic_search_wiki")
+        observed = search or name == "read_wiki_doc"
+        started = time.perf_counter() if observed else None
+        diagnostics = {"rerank_status": "off"} if search else None
         try:
             tool = tools.get(name) if isinstance(name, str) else None
             if tool is None:
@@ -318,14 +331,36 @@ class WikiTools:
             method, allowed = tool
             if not isinstance(args, dict) or args.keys() - allowed:
                 raise _ToolError("invalid_arguments")
-            return {"ok": True, "sources": [], **method(args)}
+            payload = method(args, diagnostics) if search else method(args)
+            result = {"ok": True, "sources": [], **payload}
         except _ToolError as exc:
-            return {"ok": False, "error": str(exc), "sources": []}
+            result = {"ok": False, "error": str(exc), "sources": []}
         except sqlite3.Error as exc:
             error = "fts5_unavailable" if "no such module: fts5" in str(exc) else "wiki_index_failed"
-            return {"ok": False, "error": error, "sources": []}
+            result = {"ok": False, "error": error, "sources": []}
         except OSError:
-            return {"ok": False, "error": "wiki_io_failed", "sources": []}
+            result = {"ok": False, "error": "wiki_io_failed", "sources": []}
+        if observed and logger.isEnabledFor(logging.INFO):
+            self._log_call(name, args, result, diagnostics, int((time.perf_counter() - started) * 1000))
+        return result
+
+    @staticmethod
+    def _log_call(name, args, result, diagnostics, elapsed_ms):
+        args = args if isinstance(args, dict) else {}
+        if diagnostics is not None:
+            logger.info("Team KB wiki_call tool=%s query=%r group=%r ok=%s hits=%d partial=%s "
+                        "rerank_status=%s rerank_ms=%d elapsed_ms=%d", name,
+                        _log_label(args.get("query")), _log_label(args.get("group")), result["ok"],
+                        len(result.get("results", [])), diagnostics.get("vector_failed", False) or
+                        result.get("partial", not result["ok"]),
+                        diagnostics["rerank_status"], diagnostics.get("rerank_ms", 0), elapsed_ms)
+        else:
+            doc_id = args.get("doc_id")
+            if not isinstance(doc_id, str) or not re.fullmatch(r"[0-9a-f]{32}", doc_id):
+                doc_id = "-"
+            logger.info("Team KB wiki_call tool=%s doc_id=%s start_line=%s end_line=%s ok=%s elapsed_ms=%d",
+                        name, doc_id, result.get("start_line", "-"), result.get("end_line", "-"),
+                        result["ok"], elapsed_ms)
 
     def _catalog(self) -> list[_Doc]:
         try:
@@ -463,7 +498,7 @@ class WikiTools:
                 self._fts_signature = signature
         return partial
 
-    def _search(self, args: dict) -> dict:
+    def _search(self, args: dict, diagnostics: dict) -> dict:
         query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
         group = _string(args, "group")
         if self._reranker is None:
@@ -476,9 +511,10 @@ class WikiTools:
             try:
                 vector = self._semantic_candidates(query, candidate_k, group)
             except Exception as exc:
+                diagnostics["vector_failed"] = True
                 logger.warning("Team KB hybrid vector recall failed (%s)", type(exc).__name__)
         fused = self._fuse(lexical, vector, candidate_k)
-        return self._rerank_candidates(query, fused, limit)
+        return self._rerank_candidates(query, fused, limit, diagnostics)
 
     @staticmethod
     def _fuse(lexical: dict, vector: dict, limit: int) -> dict:
@@ -494,7 +530,7 @@ class WikiTools:
                 "sources": [representatives[key][2] for key in ordered],
                 "partial": lexical["partial"] or vector["partial"]}
 
-    def _rerank_candidates(self, query: str, candidates: dict, limit: int) -> dict:
+    def _rerank_candidates(self, query: str, candidates: dict, limit: int, diagnostics: dict) -> dict:
         results = candidates["results"]
         if not results:
             return candidates
@@ -504,7 +540,10 @@ class WikiTools:
             # Reserve space for the fragment even if the path is very long.
             header = " | ".join(result[key] for key in ("title", "group", "path"))
             documents.append(f"{header[:720]}\n{result['snippet']}"[:MAX_RERANK_DOCUMENT])
+        started = time.perf_counter()
         scores = self._reranker.rerank(query, documents)
+        diagnostics.update(rerank_status="fallback" if scores is None else "ok",
+                           rerank_ms=int((time.perf_counter() - started) * 1000))
         order = range(len(results))
         if scores is not None:
             order = sorted(order, key=scores.__getitem__, reverse=True)
@@ -866,13 +905,13 @@ class WikiTools:
             self._preindexing.clear()
             self._preindex_lock.release()
 
-    def _semantic(self, args: dict) -> dict:
+    def _semantic(self, args: dict, diagnostics: dict) -> dict:
         query, limit = _query(args), _integer(args, "limit", 6, 1, MAX_HITS)
         group = _string(args, "group")
         if self._reranker is None:
             return self._semantic_candidates(query, limit, group)
         candidates = self._semantic_candidates(query, self._reranker.candidate_k, group)
-        return self._rerank_candidates(query, candidates, limit)
+        return self._rerank_candidates(query, candidates, limit, diagnostics)
 
     def _semantic_candidates(self, query: str, limit: int, group: str) -> dict:
         identity = self._embedding_identity()

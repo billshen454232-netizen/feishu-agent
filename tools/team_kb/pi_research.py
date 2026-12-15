@@ -171,7 +171,8 @@ RESEARCH_PROMPT = """你是主 Pi 委派的 Wiki 查证子代理。根据分配�
 候选目录只能用于定位资料。原文证据不足时说明缺口。"""
 
 
-def run_research(models, budget, task, wiki_call, tool_names, settings, *, pool=None, max_tool_calls=None):
+def run_research(models, budget, task, wiki_call, tool_names, settings, *, pool=None, max_tool_calls=None,
+                 hybrid_search=False):
     group = ""
     prompt_task = task
     if isinstance(task, dict):
@@ -189,7 +190,8 @@ def run_research(models, budget, task, wiki_call, tool_names, settings, *, pool=
         return wiki_call(name, args)
 
     findings, model = pi_qa.run_agent(models, budget, RESEARCH_PROMPT, prompt_task, scoped_call,
-                                      tool_names=tool_names, settings=sub_settings, pool=pool)
+                                      tool_names=tool_names, settings=sub_settings, pool=pool,
+                                      hybrid_search=hybrid_search)
     result = {"findings": normalize.mask_text(findings), "model": normalize.mask_text(model)}
     if group:
         result["group"] = group
