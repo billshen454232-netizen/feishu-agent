@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,24 +61,134 @@ class MuliuCallContract:
     # 用于「同一次调用改多张表」。``repeat`` 必须是 ``args`` 中一段连续子序列。
     repeat: tuple[str, ...] = ()
 
+    def _repeat_layout(self) -> tuple[tuple[str, ...], tuple[str, ...], int] | None:
+        width = len(self.repeat)
+        starts = [
+            index for index in range(len(self.args) - width + 1)
+            if self.args[index:index + width] == self.repeat
+        ]
+        if not starts:
+            return None
+        start = starts[0]
+        # 保留首段前后的模板。模板中出现的段数也是中间展开段数的下限。
+        return self.args[:start], self.args[start + width:], len(starts)
+
+    def compile_args(self, params: object) -> list[str]:
+        """Bind exactly the named slots in argv order; regexes are checked after time conversion."""
+        if not isinstance(params, dict):
+            raise MuliuCallContractError("合同 {} 的 params 必须是 JSON 对象".format(self.name))
+        head, tail, minimum_repeats = self._named_layout()
+        fixed_names = self._variable_names(head + tail)
+        repeat_names = self._variable_names(self.repeat)
+        names = set(fixed_names) | set(repeat_names)
+        missing = names - params.keys()
+        extra = params.keys() - names
+        if missing or extra:
+            raise MuliuCallContractError(
+                "合同 {} 的 params 键不匹配（缺少：{}；多余：{}）".format(
+                    self.name, ", ".join(sorted(missing)) or "无",
+                    ", ".join(sorted(map(str, extra))) or "无",
+                )
+            )
+
+        repeat_count = 0
+        for name in repeat_names:
+            values = params[name]
+            if not isinstance(values, list) or not values:
+                raise MuliuCallContractError("params.{} 必须是非空数组".format(name))
+            if repeat_count and len(values) != repeat_count:
+                raise MuliuCallContractError("repeat 段的 params 数组必须等长")
+            repeat_count = len(values)
+        if repeat_count < minimum_repeats:
+            raise MuliuCallContractError("合同 {} 的 repeat 段至少需要 {} 组".format(self.name, minimum_repeats))
+        if len(head) + repeat_count * len(self.repeat) + len(tail) > 32:
+            raise MuliuCallContractError("合同 {} 编译后的 args 最多允许 32 项".format(self.name))
+
+        fixed = {name: self._stringify_param(params[name], name) for name in fixed_names}
+        args = self._bind_segment(head, fixed)
+        for index in range(repeat_count):
+            bindings = {
+                name: self._stringify_param(params[name][index], "{}[{}]".format(name, index))
+                for name in repeat_names
+            }
+            args.extend(self._bind_segment(self.repeat, bindings))
+        args.extend(self._bind_segment(tail, fixed))
+        return args
+
+    def extract_params(self, step: MuliuStep) -> dict[str, str | list[str]]:
+        """Recover canonical string bindings only when they reproduce the matched argv exactly."""
+        if not self.matches(step):
+            raise MuliuCallContractError("步骤与合同 {} 不匹配".format(self.name))
+        head, tail, _ = self._named_layout()
+        end = len(step.args) - len(tail)
+        params: dict[str, str | list[str]] = dict(
+            self._extract_segment(head + tail, step.args[:len(head)] + step.args[end:])
+        )
+        if self.repeat:
+            width = len(self.repeat)
+            repeated: dict[str, list[str]] = {name: [] for name in self._variable_names(self.repeat)}
+            for start in range(len(head), end, width):
+                for name, value in self._extract_segment(self.repeat, step.args[start:start + width]).items():
+                    repeated[name].append(value)
+            params.update(repeated)
+        if self.compile_args(params) != step.args:
+            raise MuliuCallContractError("合同 {} 的位置参数无法无损还原".format(self.name))
+        return params
+
+    def _named_layout(self) -> tuple[tuple[str, ...], tuple[str, ...], int]:
+        if not self.repeat:
+            return self.args, (), 0
+        layout = self._repeat_layout()
+        if layout is None:
+            raise MuliuCallContractError("合同 {} 没有有效的 repeat 段".format(self.name))
+        head, tail, _ = layout
+        repeat_names = set(self._variable_names(self.repeat))
+        if not repeat_names or repeat_names.intersection(self._variable_names(head + tail)):
+            raise MuliuCallContractError("合同 {} 的 repeat 段需要独立的命名变量".format(self.name))
+        return layout
+
+    @staticmethod
+    def _variable_names(template: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(
+            name for token in template if (name := template_variable_name(token)) is not None
+        ))
+
+    @staticmethod
+    def _stringify_param(value: object, name: str) -> str:
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise MuliuCallContractError("params.{} 必须是字符串或数字".format(name))
+        if isinstance(value, float) and not math.isfinite(value):
+            raise MuliuCallContractError("params.{} 必须是有限数字".format(name))
+        try:
+            text = str(value)
+        except ValueError as exc:
+            raise MuliuCallContractError("params.{} 不能超过 1024 个字符".format(name)) from exc
+        if not text.strip():
+            raise MuliuCallContractError("params.{} 不能为空或纯空白".format(name))
+        if len(text) > 1024:
+            raise MuliuCallContractError("params.{} 不能超过 1024 个字符".format(name))
+        return text
+
+    @staticmethod
+    def _bind_segment(template: tuple[str, ...], bindings: dict[str, str]) -> list[str]:
+        return [bindings[name] if (name := template_variable_name(token)) is not None else token for token in template]
+
+    def _extract_segment(self, template: tuple[str, ...], args: list[str]) -> dict[str, str]:
+        bindings: dict[str, str] = {}
+        for token, value in zip(template, args):
+            name = template_variable_name(token)
+            if name is not None and bindings.setdefault(name, value) != value:
+                raise MuliuCallContractError("合同 {} 的变量 {} 在同一绑定中值不一致".format(self.name, name))
+        return bindings
+
     def _matches_repeating(self, step: MuliuStep) -> bool:
         """Match a template containing a repeatable segment (``--table a --table b``)."""
+        layout = self._repeat_layout()
+        if layout is None:
+            return False
+        head, tail, occurrences = layout
         pattern = self.repeat
         width = len(pattern)
-        start = next(
-            (index for index in range(len(self.args) - width + 1)
-             if self.args[index:index + width] == pattern),
-            None,
-        )
-        if start is None:
-            return False
-        head, tail = self.args[:start], self.args[start + width:]
-        # 模板里写了重复段几次，调用就至少要出现几次，长度必须能被重复段整除。
-        # 这让「单表」与「多表」两份合同不会互相抢匹配。
-        occurrences = sum(
-            1 for index in range(len(self.args) - width + 1)
-            if self.args[index:index + width] == pattern
-        )
         minimum = len(head) + width * occurrences + len(tail)
         if len(step.args) < minimum:
             return False
@@ -173,6 +284,25 @@ class MuliuCallContracts:
 
     max_plan_steps: int
     contracts: tuple[MuliuCallContract, ...]
+
+    def contract_by_name(self, contract_name: object) -> MuliuCallContract:
+        if isinstance(contract_name, str):
+            for contract in self.contracts:
+                if contract.name == contract_name:
+                    return contract
+        raise MuliuCallContractError("未知调用合同：{!r}".format(contract_name))
+
+    def compile_step(self, contract_name: object, params: object, description: object) -> dict[str, object]:
+        """Compile model input to the existing parse_plan wire format."""
+        contract = self.contract_by_name(contract_name)
+        return {"path": contract.path, "args": contract.compile_args(params), "description": description}
+
+    def match_contract_name(self, step: MuliuStep, step_number: int = 1) -> str:
+        return self._matching_contract(step, step_number).name
+
+    def extract_named_step(self, step: MuliuStep, step_number: int = 1) -> dict[str, object]:
+        contract = self._matching_contract(step, step_number)
+        return {"contract": contract.name, "params": contract.extract_params(step), "description": step.description}
 
     def validate(self, plan: MuliuPlan) -> None:
         if not plan.steps:

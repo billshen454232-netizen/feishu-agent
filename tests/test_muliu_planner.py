@@ -1,12 +1,14 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from src.muliu_catalog_index import CatalogRecallHintStore
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
-from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner
-from src.muliu_script_catalog import parse_call_contracts
+from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner, convert_time_arguments
+from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
+from src.utils import time_text
 
 
 CONTRACT_CATALOG = """
@@ -244,7 +246,7 @@ def test_gvg_open_time_and_split_rules_are_in_both_planner_prompts():
     candidate = MuliuPlan("需拆步", [], MuliuPlanKind.REJECT)
     prompts = (
         MuliuPlanner._build_prompt(request, ""),
-        MuliuPlanner._build_semantic_review_prompt(request, "", candidate),
+        MuliuPlanner._build_semantic_review_prompt(request, "", candidate, FakeCatalog().read_call_contracts()),
     )
     for prompt in prompts:
         assert "`weeklygvg`（中心服 4）→ `2022`" in prompt
@@ -1018,3 +1020,233 @@ async def test_plan_generation_without_provenance_still_records_calls():
 
     assert len(generation.ai_calls) == 2
     assert generation.ai_models == "未知模型"
+
+
+@pytest.fixture(scope="module")
+def production_catalog_path():
+    return Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+
+
+@pytest.fixture(scope="module")
+def production_catalog(production_catalog_path):
+    return MuliuScriptCatalog(production_catalog_path)
+
+
+def named_step(contract, params, description="执行"):
+    return {"contract": contract, "params": params, "description": description}
+
+
+def operation_steps(steps, **kwargs):
+    return json.dumps({"kind": "operation", "summary": "执行", "steps": steps, **kwargs}, ensure_ascii=False)
+
+
+def review_candidate(prompt):
+    return json.loads(prompt.split("候选决策：\n---\n", 1)[1].split("\n---", 1)[0])
+
+
+def assert_named_prompt(prompt):
+    assert "只允许 `contract`、`params`、`description`" in prompt
+    assert "不得输出 `path` 或 `args`" in prompt
+    assert "无变量合同填 `{}`" in prompt
+    assert "`repeat` 段内的变量填非空数组" in prompt
+    assert '「4001剧本1赛季」必须填 `season` 为 `"1"`、`scenario` 为 `"4001"`' in prompt
+
+
+@pytest.mark.asyncio
+async def test_named_merge_review_shows_bindings_and_can_correct_swapped_labels(production_catalog):
+    request = "7010服合到7011服，4001剧本1赛季"
+    contract = "merge-single-source-single-target"
+    wrong = named_step(contract, {"scenario": "1", "target_server_id": 7011, "season": "4001", "source_server_id": 7010})
+    correct = named_step(contract, {"scenario": "4001", "target_server_id": "7011", "season": "1", "source_server_id": "7010"})
+    responses = [operation_steps([wrong]), operation_steps([correct])]
+    ai = FakeAIClient(responses)
+    result = await MuliuPlanner(ai, production_catalog, 10).create_plan_with_trace(request)
+
+    assert_trace(result, responses, ["initial", "semantic_review"], 0)
+    assert result.plan.steps[0].args == ["7010", "7011", "1", "4001"]
+    candidate = review_candidate(ai.prompts[1][1])["steps"][0]
+    assert candidate == named_step(contract, {key: str(value) for key, value in wrong["params"].items()})
+    for _, prompt in ai.prompts:
+        assert request in prompt
+        assert_named_prompt(prompt)
+
+
+@pytest.mark.asyncio
+async def test_named_single_step_object_normalizes_and_preserves_route_scope(production_catalog):
+    step = named_step("basic-overseas-cluster-4-ctime", {})
+    response = operation_steps(step, route_scope="overseas")
+    ai = FakeAIClient([response])
+    result = await MuliuPlanner(ai, production_catalog, 10).create_plan_with_trace("查看海外4服当前时间")
+
+    assert result.normalized_single_step
+    assert result.raw_responses[0] == response
+    assert result.plan.route_scope == "overseas"
+    assert result.plan.steps[0].args == ["4", "ctime"]
+    assert review_candidate(ai.prompts[1][1])["steps"] == [step]
+
+
+@pytest.mark.parametrize("step, error", [
+    (named_step("does-not-exist", {}), "未知调用合同"),
+    (named_step("basic-server-info", {}), "缺少：server_id"),
+    (named_step("basic-server-info", {"server_id": 7010, "typo": 1}), "多余：typo"),
+    ({**named_step("basic-server-info", {"server_id": 7010}), "args": ["7010"]}, "必须且只能包含"),
+    ({"path": "/home/serverGeneralScript/basic_info.sh", "args": ["7010"], "params": {}, "description": "查询"},
+     "必须且只能包含"),
+    ({"contract": "basic-server-info", "description": "查询"}, "必须且只能包含"),
+    (named_step("basic-server-info", {"server_id": True}), "必须是字符串或数字"),
+    (named_step("basic-server-info", {"server_id": None}), "必须是字符串或数字"),
+    (named_step("basic-server-ctime", {"server_id": "4"}),
+     "basic-server-ctime 与最终匹配的合同 basic-overseas-cluster-4-ctime 不一致"),
+])
+def test_named_planner_rejects_invalid_shapes_and_contract_substitution(production_catalog, step, error):
+    contracts = production_catalog.read_call_contracts()
+    planner = MuliuPlanner(None, production_catalog, 10)
+    with pytest.raises(MuliuCallContractError, match=error):
+        planner._parse_and_validate_contract(operation_steps([step], route_scope="overseas"), contracts)
+
+
+@pytest.mark.parametrize("step, error", [
+    (named_step("basic-overseas-cluster-4-ctime", {}), "必须声明 cn 或 overseas"),
+    (named_step("merge-single-source-two-targets", dict(source_server_id=7010, first_target_server_id=7011,
+                                                       second_target_server_id=7011, season=1, scenario=4001)),
+     "必须互不相同"),
+])
+def test_named_steps_still_require_plan_level_contract_validation(production_catalog, step, error):
+    planner = MuliuPlanner(None, production_catalog, 10)
+    with pytest.raises(MuliuCallContractError, match=error):
+        planner._parse_and_validate_contract(operation_steps([step]), production_catalog.read_call_contracts())
+
+
+@pytest.mark.parametrize("invalid", ["kind", "root_extra", "step_extra"])
+def test_named_object_normalization_does_not_bypass_strict_parsing(invalid):
+    step = named_step("basic-server-info", {"server_id": "7010"})
+    payload = {"kind": "operation", "summary": "查询", "steps": step}
+    if invalid == "kind":
+        del payload["kind"]
+    elif invalid == "root_extra":
+        payload["extra"] = 1
+    else:
+        step["extra"] = 1
+    catalog = FakeCatalog()
+    with pytest.raises(MuliuPlanError):
+        MuliuPlanner(None, catalog, 10)._parse_and_validate_contract(json.dumps(payload), catalog.read_call_contracts())
+
+
+@pytest.mark.asyncio
+async def test_planner_accepts_distinct_legacy_and_named_steps_in_same_plan():
+    steps = [json.loads(VALID_PATCH_PLAN)["steps"][0], named_step("basic-server-info", {"server_id": 7010})]
+    ai = FakeAIClient([operation_steps(steps)])
+    plan = await MuliuPlanner(ai, FakeCatalog(), 10).create_plan("查询补丁和服信息")
+    assert [step.args for step in plan.steps] == [["-s", "6001", "-ck"], ["7010"]]
+    assert [step["contract"] for step in review_candidate(ai.prompts[1][1])["steps"]] == [
+        "single-server-patch-list-check", "basic-server-info",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_legacy_only_parameter_can_still_be_reviewed(production_catalog):
+    step = {"path": "/home/serverGeneralScript/batch_server_query.py", "args": ["--servers", "7010", "--label", " "],
+            "description": "批量查询"}
+    ai = FakeAIClient([operation_steps([step])])
+    plan = await MuliuPlanner(ai, production_catalog, 10).create_plan("批量查询")
+    assert review_candidate(ai.prompts[1][1])["steps"] == [step]
+    assert plan.steps[0].args == step["args"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_stage", ["initial", "semantic_review"])
+async def test_named_format_repair_in_both_stages(invalid_stage):
+    step = named_step("basic-server-info", {"server_id": 7010})
+    valid = operation_steps([step])
+    invalid = operation_steps([{**step, "args": ["7010"]}])
+    if invalid_stage == "initial":
+        responses = [invalid, valid, valid]
+        stages = ["initial", "initial_repair", "semantic_review"]
+    else:
+        responses = [valid, invalid, valid]
+        stages = ["initial", "semantic_review", "semantic_review_repair"]
+    ai = FakeAIClient(responses)
+    result = await MuliuPlanner(ai, FakeCatalog(), 10).create_plan_with_trace("7010服信息")
+
+    assert_trace(result, responses, stages, 1)
+    invalid_index = stages.index(invalid_stage)
+    assert "必须且只能包含" in result.validation_errors[invalid_index]
+    assert result.plan.steps[0].args == ["7010"]
+    assert_named_prompt(ai.prompts[invalid_index + 1][1])
+
+
+@pytest.mark.parametrize("timestamp, annotated", [("今天 18:00", True), (1793700000, False), ("1793700000", False)])
+def test_named_timestamp_conversion_is_deterministic_and_idempotent(production_catalog, monkeypatch, timestamp, annotated):
+    # The UTC date is still Nov 2, but in Beijing it is already Nov 3.
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 2, 18, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(time_text, "datetime", FixedClock)
+    planner = MuliuPlanner(None, production_catalog, 10)
+    contracts = production_catalog.read_call_contracts()
+    raw = operation_steps([named_step("set-formal-open-time", {"timestamp": timestamp, "server_id": 7010})])
+    plan, normalized = planner._parse_and_validate_contract(raw, contracts)
+    assert not normalized
+    assert plan.steps[0].args == ["7010", "--formal-open-time", "1793700000"]
+    assert ("2026-11-03 18:00 北京时间" in plan.steps[0].description) is annotated
+    assert convert_time_arguments(plan, contracts) is plan
+
+
+@pytest.mark.parametrize("timestamp", ["今天", "11月7日", "尽快"])
+def test_named_timestamp_rejects_ambiguous_time(production_catalog, timestamp):
+    planner = MuliuPlanner(None, production_catalog, 10)
+    raw = operation_steps([named_step("set-start-time-timestamp", {"server_id": 7010, "timestamp": timestamp})])
+    with pytest.raises(MuliuPlanError, match="时间无法确定性换算"):
+        planner._parse_and_validate_contract(raw, production_catalog.read_call_contracts())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_named_planner_resolves_full_snapshot_with_folded_prompts(fallback):
+    named = operation_steps([named_step("single-server-patch-list-check", {"server_id": 6001})])
+    responses = [decision("reject")] * 2 + [named, named] if fallback else [named, named]
+    ai = FakeAIClient(responses)
+    catalog = SingleReadCatalog()
+    result = await MuliuPlanner(ai, catalog, 10, enable_catalog_folding=True).create_plan_with_trace("关服")
+
+    stages = ["initial", "semantic_review"]
+    assert_trace(result, responses, stages + [f"full_fallback_{stage}" for stage in stages] if fallback else stages, 0)
+    assert catalog.reads == 1
+    assert result.plan.steps[0].args == ["-s", "6001", "-ck"]
+    for _, prompt in ai.prompts[:2]:
+        assert all(contract.name != "single-server-patch-list-check" for contract in parse_call_contracts(prompt).contracts)
+    if fallback:
+        assert all(catalog.text in prompt for _, prompt in ai.prompts[2:])
+    assert review_candidate(ai.prompts[-1][1])["steps"][0]["contract"] == "single-server-patch-list-check"
+
+
+@pytest.mark.asyncio
+async def test_named_hotfix_planner_catalog_uses_active_keys_then_expands(production_catalog, production_catalog_path, tmp_path):
+    from src.hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
+
+    store = ThresholdStore(tmp_path / "db.sqlite3")
+    store.initialize()
+    catalog = HotfixPlannerCatalog(production_catalog_path, store)
+    name = "hotfix-server-threshold"
+    request = "给 5010 服热更战队交换人数为 1"
+    params = {"server_id": "5010", "key": "faction_swap_team_member_min", "value": "1"}
+    step = named_step(name, params, request)
+    response = operation_steps([step])
+    ai = FakeAIClient([response])
+    planner = MuliuPlanner(ai, catalog, 10, plan_expander=store.expand_plan)
+    result = await planner.create_plan_with_trace(request)
+
+    assert result.response_stages == ("initial", "semantic_review")
+    assert review_candidate(ai.prompts[1][1])["steps"] == [step]
+    assert [step.args[-1] for step in result.plan.steps] == ["common", "client_avatar"]
+    assert all(step.args[3:6] == ["faction_swap_team_member_num_min", "--table", "season_process_season_config"]
+               for step in result.plan.steps)
+    production_catalog.read_call_contracts().validate(result.plan)
+
+    contracts = catalog.read_call_contracts()
+    with pytest.raises(MuliuCallContractError, match="不符合任何已登记调用合同"):
+        planner._parse_and_validate_contract(operation_steps([named_step(name, {**params, "key": "not_active"})]), contracts)
+    with pytest.raises(MuliuCallContractError, match="未知调用合同"):
+        planner._parse_and_validate_contract(operation_steps([named_step("hotfix-threshold-apply-multi-table", {})]), contracts)

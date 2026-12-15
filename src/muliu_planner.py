@@ -12,11 +12,23 @@ from typing import Any, Callable, Optional
 
 from .ai_client import generate_with_provenance
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, parse_plan
-from .muliu_script_catalog import MuliuCallContracts, MuliuScriptCatalog, parse_call_contracts, template_variable_name
+from .muliu_script_catalog import (
+    MuliuCallContractError,
+    MuliuCallContracts,
+    MuliuScriptCatalog,
+    parse_call_contracts,
+    template_variable_name,
+)
 from .muliu_catalog_index import CatalogModeIndex, CatalogRecallHintStore, normalize_recall_query
 from .utils.time_text import TimeTextError, parse_time_text
 
 logger = logging.getLogger(__name__)
+
+_NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`、`description` 三个字段，不得输出 `path` 或 `args`；后端按合同模板自动编译位置参数。注册表正文中的 `path` 和 `args` 写法是编译后的执行形态，仅供识别合同和参数含义。
+- `contract` 必须精确填写已登记合同的 `name`。`params` 必须是 JSON 对象，键名与模板的命名变量完全一致，不得缺少或增加键；无变量合同填 `{}`。
+- 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
+- 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
+_MERGE_PARAM_RULE = "按用户原话中的中文标签填写命名参数，例如「4001剧本1赛季」必须填 `season` 为 `\"1\"`、`scenario` 为 `\"4001\"`；逐项核对业务含义、数值、顺序与缺项。"
 
 
 @dataclass(frozen=True)
@@ -229,6 +241,7 @@ class MuliuPlanner:
             user_text=user_text,
             script_catalog=script_catalog,
             candidate_plan=candidate_plan,
+            call_contracts=call_contracts,
         )
         reviewed_response = await self._generate(review_prompt)
         try:
@@ -452,41 +465,53 @@ class MuliuPlanner:
         raw_plan: str,
         call_contracts: MuliuCallContracts,
     ) -> tuple[MuliuPlan, bool]:
-        plan, normalized_single_step = self._parse_with_safe_shape_normalization(raw_plan)
+        raw_plan, normalized_single_step, declared_contract_names = self._compile_model_steps(raw_plan, call_contracts)
+        plan = parse_plan(raw_plan, max_steps=self._max_steps, allow_legacy_kind=False)
         plan = convert_time_arguments(plan, call_contracts)
         call_contracts.validate(plan)
+        for index, declared_name in declared_contract_names.items():
+            matched_name = call_contracts.match_contract_name(plan.steps[index], index + 1)
+            if matched_name != declared_name:
+                raise MuliuCallContractError(
+                    "步骤 {} 声明的调用合同 {} 与最终匹配的合同 {} 不一致".format(index + 1, declared_name, matched_name)
+                )
         return plan, normalized_single_step
 
-    def _parse_with_safe_shape_normalization(self, raw_plan: str) -> tuple[MuliuPlan, bool]:
-        try:
-            return parse_plan(
-                raw_plan,
-                max_steps=self._max_steps,
-                allow_legacy_kind=False,
-            ), False
-        except MuliuPlanError as original_error:
-            normalized_plan = self._normalize_single_step_object(raw_plan)
-            if normalized_plan is None:
-                raise original_error
-            return parse_plan(
-                normalized_plan,
-                max_steps=self._max_steps,
-                allow_legacy_kind=False,
-            ), True
-
-    @staticmethod
-    def _normalize_single_step_object(raw_plan: str) -> str | None:
-        """Convert only ``steps: {...}`` to the equivalent one-step array shape."""
+    def _compile_model_steps(
+        self, raw_plan: str, call_contracts: MuliuCallContracts,
+    ) -> tuple[str, bool, dict[int, str]]:
+        """Adapt model-only step shapes before passing them to the existing wire parser."""
         try:
             parsed = json.loads(raw_plan)
-        except (TypeError, json.JSONDecodeError):
-            return None
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), dict):
-            return None
+        except json.JSONDecodeError as exc:
+            raise MuliuPlanError("AI 未返回合法 JSON 请求决策") from exc
+        if not isinstance(parsed, dict):
+            return raw_plan, False, {}
 
-        normalized = dict(parsed)
-        normalized["steps"] = [parsed["steps"]]
-        return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+        steps = parsed.get("steps")
+        normalized_single_step = isinstance(steps, dict)
+        if normalized_single_step:
+            steps = parsed["steps"] = [steps]
+        if not isinstance(steps, list) or len(steps) > self._max_steps:
+            return raw_plan, False, {}  # Let parse_plan report the original shape or size error.
+
+        declared_contract_names: dict[int, str] = {}
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict) or not ({"contract", "params"} & step.keys()):
+                continue
+            if step.keys() != {"contract", "params", "description"}:
+                raise MuliuCallContractError(
+                    "步骤 {} 使用具名参数时必须且只能包含 contract、params、description".format(index + 1)
+                )
+            try:
+                steps[index] = call_contracts.compile_step(step["contract"], step["params"], step["description"])
+            except MuliuCallContractError as exc:
+                raise MuliuCallContractError("步骤 {}：{}".format(index + 1, exc)) from exc
+            declared_contract_names[index] = step["contract"]
+
+        if normalized_single_step or declared_contract_names:
+            raw_plan = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        return raw_plan, normalized_single_step, declared_contract_names
 
     @staticmethod
     def _build_prompt(user_text: str, script_catalog: str) -> str:
@@ -501,22 +526,22 @@ class MuliuPlanner:
 - `kind:"clarify"`：用户有执行意图但缺少一个必要信息，例如服号、赛季或剧本；summary 只说明需要补充什么；`steps` 必须是空数组。
 - `kind:"reject"`：任一必要动作无法由已登记合同安全完成；summary 应说明未登记的具体能力；`steps` 必须是空数组。
 
-当用户请求精确匹配已登记模式时，必须使用该模式模板。例如“查询 / 查看 / 检查 <server_id> 服 Patch 列表或 Patch 状态”匹配单服 Patch 查询模式，必须生成 `path` 为 `/home/serverGeneralScript/cc_patch.py` 且 `args` 为 `["-s","<server_id>","-ck"]`，不能误判为“资料没有查询能力”。
+当用户请求精确匹配已登记模式时，必须使用该合同。例如“查询 / 查看 / 检查 <server_id> 服 Patch 列表或 Patch 状态”必须使用 `single-server-patch-list-check`，在 `params` 中填写 `server_id`，不能误判为“资料没有查询能力”。
 
 开服时间歧义规则（不可混用）：
-- 明确要修改“正式开服时间”“正式对外开放时间”或 `NSLG_OPEN_SERVER_TIME` 时，使用 `modify_game_config.sh ["<server_id>","--formal-open-time","<timestamp>"]`。只查询正式开服时间时使用 `basic_info.sh ["<server_id>"]`，读取 `NSLG_OPEN_SERVER_TIME`。
+- 明确要修改“正式开服时间”“正式对外开放时间”或 `NSLG_OPEN_SERVER_TIME` 时，使用 `set-formal-open-time`。只查询正式开服时间时使用 `basic-server-info`，读取 `NSLG_OPEN_SERVER_TIME`。
 - “开服时间”“开服时候的时间”“模拟开服时间”且没有“正式/对外”限定时，使用 `starttime` 的 Debug 模拟开服时间合同；不得用正式开服参数代替。
-- “服务器当前时间”或“现在几点”查时钟，应使用 `basic_info.sh ["<server_id>","ctime"]`，不修改任一开服时间。
+- “服务器当前时间”或“现在几点”查时钟，应使用对应的 `basic-server-ctime` 或 `basic-overseas-cluster-4-ctime` 合同，不修改任一开服时间。
 - 用户没有明确时钟类型且上下文不能消歧时先 clarify，不能把这两项合并处理，也不能擅自添加第三种时间写入。
 
 合服规则：
-- 合服的来源服、每个目标服、赛季、剧本都必须从用户原话中取得；不能猜测或省略。
-- 用户明确说一个来源服合到两个目标服时，且给出赛季和剧本，必须匹配注册表的“双目标服”模板：`["<source>","<target1>","<target2>","<season>","<scenario>"]`。这是一条合服步骤，不是两次合服；目标服保持用户给出的顺序。
-- 两个来源服的 `--also` 模板与双目标服模板不能混用；当前不支持两个来源服同时合到多个目标服，也不支持三个及以上目标服。用户请求超出这两种登记形状时，必须 reject，不能只执行其中一部分。
+- 合服的来源服、每个目标服、赛季、剧本都必须从用户原话中取得；不能猜测或省略。%s
+- 用户明确说一个来源服合到两个目标服时，且给出赛季和剧本，必须用双目标服合同 `merge-single-source-two-targets`。只生成一个步骤，按用户给出的顺序填写 `first_target_server_id` 和 `second_target_server_id`。
+- 两个来源服合到一个目标服使用 `merge-two-sources-single-target`（后端模板含 `--also`）。当前不支持两个来源服同时合到多个目标服，也不支持三个及以上目标服；遇到这些请求必须整单 reject。
 
 范围查询规则：
-- 仅当注册表明确声明范围路由的只读模式、且用户明确指定“国服”或“海外”时，根对象必须加入 `route_scope:"cn"` 或 `route_scope:"overseas"`；它只选择 Worker，绝不是脚本参数，不能写入 `args`。
-- 当前 `basic_info.sh ssinfo <scenario>` 是该类模式。例如“查询国服所有剧本为 1000 的服务器”必须生成 `args:["ssinfo","1000"]` 与 `route_scope:"cn"`；海外同理为 `overseas`。用户未指定国服或海外时，必须使用 `kind:"clarify"`，不能自行选择。
+- 仅当注册表明确声明范围路由的只读模式、且用户明确指定“国服”或“海外”时，根对象必须加入 `route_scope:"cn"` 或 `route_scope:"overseas"`；它只选择 Worker，不能写入 `params`。
+- `basic-scenario-servers-info` 是该类模式。例如“查询国服所有剧本为 1000 的服务器”使用该合同、`params:{"scenario":"1000"}` 与 `route_scope:"cn"`；海外同理为 `overseas`。用户未指定国服或海外时，必须使用 `kind:"clarify"`，不能自行选择。
 - 国服 GVG 查询和启停使用模式 R，设置 `route_scope:"cn"`。Weekly、DEV、QA 分别对应 `weeklygvg`、`devgvg`、`qagvg`。未指定环境时返回 `clarify`。停服步骤包含先关拓扑关联游戏服，再关 GVG。关掉关联服后重启 GVG，应为同一环境依次生成 `preview-stop`、`preview-start` 两步。只生成预检参数，配置变更仍走对应专用入口。
 - 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
 - 其他未声明范围路由的调用不能输出 `route_scope`，必须从合同声明的服务器编号推导 Worker。
@@ -527,8 +552,8 @@ class MuliuPlanner:
   "summary":"不超过 120 个字符的操作概述",
   "steps":[
     {
-      "path":"/home/serverGeneralScript/example.py",
-      "args":["--server-id","6001"],
+      "contract":"single-server-patch-list-check",
+      "params":{"server_id":"6001"},
       "description":"不超过 120 个字符的步骤说明"
     }
   ]
@@ -540,9 +565,7 @@ class MuliuPlanner:
 - `kind` 只能是 `operation`、`knowledge`、`team_kb`、`clarify` 或 `reject`；
 - `steps` 必须是 JSON 数组，即使只有一个步骤也必须写成 `"steps":[{...}]`，绝不能写成 `"steps":{...}`；
 - 仅 `kind:"operation"` 可含步骤，且必须至少一个；其他 kind 必须为 `"steps":[]`；
-- 每个步骤只允许 `path`、`args`、`description` 三个字段；
-- `args` 必须是 JSON 数组，每个参数各占一个元素，不能拼成一整段命令；
-- 模板中的 `{timestamp}`（如开服时间）**不要自己换算时间戳**：用户给的是日期时间时，原样写成北京时间 `YYYY-MM-DDTHH:MM`（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），系统会确定性换算；用户直接给出数字时间戳时原样填写；用户没说具体几点时用 `kind:"clarify"` 询问，不要假设；
+%s
 - 输出必须以 `{` 开始、以 `}` 结束；返回前自行检查 JSON 语法和上述字段类型。
 
 不要输出 bash -c、sh -c、python -c、管道、重定向、命令替换或变量替换。
@@ -554,25 +577,27 @@ class MuliuPlanner:
 
 用户请求：
 %s
-""" % (script_catalog, user_text)
+""" % (_MERGE_PARAM_RULE, _NAMED_STEP_RULES, script_catalog, user_text)
 
     @staticmethod
     def _build_semantic_review_prompt(
         user_text: str,
         script_catalog: str,
         candidate_plan: MuliuPlan,
+        call_contracts: MuliuCallContracts,
     ) -> str:
+        candidate_steps = []
+        for step_number, step in enumerate(candidate_plan.steps, start=1):
+            try:
+                named_step = call_contracts.extract_named_step(step, step_number)
+            except MuliuCallContractError:
+                # A legacy-valid argv may have no exact named representation (e.g. a whitespace label).
+                named_step = {"path": step.path, "args": step.args, "description": step.description}
+            candidate_steps.append(named_step)
         candidate_payload = {
             "kind": candidate_plan.kind.value,
             "summary": candidate_plan.summary,
-            "steps": [
-                {
-                    "path": step.path,
-                    "args": step.args,
-                    "description": step.description,
-                }
-                for step in candidate_plan.steps
-            ],
+            "steps": candidate_steps,
         }
         if candidate_plan.route_scope is not None:
             candidate_payload["route_scope"] = candidate_plan.route_scope
@@ -587,10 +612,11 @@ class MuliuPlanner:
 
 你的任务：
 - 如果候选决策能直接满足原始请求，返回语义等价的决策；
-- 修改正式开服时间匹配 `modify_game_config.sh --formal-open-time`，只查正式开服时间匹配 `basic_info.sh <id>`，未限定类型的“开服时间/开服时候的时间/模拟开服时间”匹配 Debug `starttime`，“服务器当前时间”匹配 `basic_info.sh <id> ctime`。保留用户要求的操作类型，语义仍不明确时 clarify；
-- 用户已给出明确服号，并直接说“<服号>服信息 / 服务器信息 / 基础信息 / 状态”，且候选是对应的 `basic_info.sh ["<服号>"]` 只读查询时，**必须保留 operation**，不得改成 clarify，也不需要额外确认；
+- 修改正式开服时间匹配 `set-formal-open-time`，只查正式开服时间匹配 `basic-server-info`，未限定类型的“开服时间/开服时候的时间/模拟开服时间”匹配 Debug `starttime`，“服务器当前时间”匹配相应的查时钟合同。保留用户要求的操作类型，语义仍不明确时 clarify；
+- 用户已给出明确服号，并直接说“<服号>服信息 / 服务器信息 / 基础信息 / 状态”，且候选是对应的 `basic-server-info` 只读查询时，**必须保留 operation**，不得改成 clarify，也不需要额外确认；
 - 如果注册表有更合适的已登记调用模式，改为那个模式；
-- 用户明确给出一个来源服、两个不同目标服、赛季、剧本并请求合服时，候选必须使用双目标服合服模板 `["<source>","<target1>","<target2>","<season>","<scenario>"]`；不得将第二个目标服当作未登记能力而 reject，也不得只保留第一个目标服；
+- 对照原话逐项核对候选的 `params`，纠正填错的合服参数。%s
+- 用户明确给出一个来源服、两个不同目标服、赛季、剧本并请求合服时，候选必须使用 `merge-single-source-two-targets`，并按原顺序填写两个目标服；不得将第二个目标服当作未登记能力而 reject，也不得只保留第一个目标服；
 - 如果用户询问能力、用途、风险、参数或“能否执行”，返回 `kind:"knowledge"` 和空步骤，summary 只说明当前已登记能力/风险或缺少能力；
 - 如果用户问的是游戏功能本身或测试用例（规则、谁测过、要注意什么、有没有类似功能、用例预期等），返回 `kind:"team_kb"` 和空步骤，summary 写简短的检索问题；
 - 如果用户想执行但缺少必要信息，返回 `kind:"clarify"` 和空步骤；
@@ -599,12 +625,14 @@ class MuliuPlanner:
 - 不得调用未登记脚本、编造参数、使用 shell / command 字段或补充用户未要求的动作。
 - 对模式 R 的国服 GVG 请求，Weekly、DEV、QA 环境即确定国服路由。重启应保留同一环境的 `preview-stop`、`preview-start` 两步，不得把关联游戏服拆为独立关服脚本。
 - 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
-- 对其他明确声明范围路由的只读查询：用户明确指定国服或海外时，必须保留对应 `route_scope`；没有指定范围时必须返回 `kind:"clarify"`；不得把路由分类写入 `args`。
+- 对其他明确声明范围路由的只读查询：用户明确指定国服或海外时，必须保留对应 `route_scope`；没有指定范围时必须返回 `kind:"clarify"`；不得把路由分类写入 `params`。
 
 原始用户请求：
 ---
 %s
 ---
+
+无法无损还原成命名参数的历史候选步骤会保留位置参数供参考。输出仍遵循下方具名格式。
 
 候选决策：
 ---
@@ -616,8 +644,10 @@ class MuliuPlanner:
 %s
 ---
 
-只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围只读查询；每个步骤只允许 `path`、`args`、`description`；非空步骤必须精确匹配注册表的一个调用合同。
-""" % (user_text, candidate_json, script_catalog)
+只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围只读查询；非空步骤必须精确匹配注册表的一个调用合同。
+- `steps` 必须是数组。只有 operation 可以含步骤且至少需要一步，其他 kind 必须为 `"steps":[]`。
+%s
+""" % (_MERGE_PARAM_RULE, user_text, candidate_json, script_catalog, _NAMED_STEP_RULES)
 
     @classmethod
     def _build_repair_prompt(
@@ -674,12 +704,13 @@ class MuliuPlanner:
 
 修复规则：
 - 必须重新理解原始用户的目标，而不是机械复用不合规参数；
-- 如果用户把环境标签和服号连写，例如 `HMT5000`，应将 `HMT` 视为环境描述，将尾部数字 `5000` 作为服务器编号；环境标签只能出现在 summary 或 description，绝不能放入 args；
+- 如果用户把环境标签和服号连写，例如 `HMT5000`，应将 `HMT` 视为环境描述，将尾部数字 `5000` 作为服务器编号；环境标签只能出现在 summary 或 description，绝不能放入 params；
 - 用户请求的每个动作都可精确映射到已登记模式，且必要执行参数齐全时，按用户要求的顺序生成一个或多个 operation 步骤，进入一次群内确认；
 - 有明确执行意图，动作已登记但缺少必要执行参数（如服号、赛季、剧本）时，输出 `clarify`，summary 只说明缺什么，`steps` 必须为空数组，不得因此输出 `reject`；
 - 询问能力、用途、风险、参数或“能否执行”时，应生成 knowledge 空步骤决策，不进入确认；
 - 询问游戏功能本身或测试用例（谁测过、要注意什么、有没有类似功能等）时，应生成 team_kb 空步骤决策；
-- 对注册表明确声明范围路由的只读查询，用户明确指定国服或海外时必须使用对应 `route_scope`；未指定范围时必须 `clarify`；`route_scope` 绝不能写入 `args`。
+- 对注册表明确声明范围路由的只读查询，用户明确指定国服或海外时必须使用对应 `route_scope`；未指定范围时必须 `clarify`；`route_scope` 绝不能写入 `params`。
+- %s
 - 不得自行创造未登记脚本、参数、别名或额外操作；任一必要动作无法匹配时，拒绝整个组合。
 
 以下执行调用注册表是唯一允许来源：
@@ -696,10 +727,9 @@ class MuliuPlanner:
 - `kind` 只能为 `operation`、`knowledge`、`team_kb`、`clarify`、`reject`；
 - `steps` 必须是数组；即使只有一个步骤，也必须是 `"steps":[{...}]`；
 - `kind:"operation"` 必须有至少一个精确匹配合同的步骤，且总步数不得超过注册表上限；其他 kind 必须为 `"steps":[]`；
-- 每个步骤只允许 `path`、`args`、`description`；
-- `args` 必须是数组，参数必须拆成独立元素；
+%s
 - 不能输出 shell、command 或自由命令文本。
-""" % (title, validation_error, clipped_response, script_catalog, user_text)
+""" % (title, validation_error, clipped_response, _MERGE_PARAM_RULE, script_catalog, user_text, _NAMED_STEP_RULES)
 
 
 TIMESTAMP_VARIABLE = "timestamp"

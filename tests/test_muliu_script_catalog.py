@@ -1,11 +1,18 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from src.muliu_plan import MuliuPlan, MuliuStep
 from src.muliu_routing import MuliuPlanRouteResolver
-from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
+from src.muliu_script_catalog import (
+    MuliuCallContract,
+    MuliuCallContractError,
+    MuliuCallContracts,
+    MuliuScriptCatalog,
+    parse_call_contracts,
+)
 
 
 def test_human_catalog_documents_gvg_starttime_backup_and_split_sequence():
@@ -504,3 +511,116 @@ def test_two_target_merge_then_stop_combine_on_source_then_start_target_is_one_v
 
     contracts.validate(plan)
     assert contracts.extract_server_ids(plan) == ("2010", "2010", "2018", "2016", "2010", "2018")
+
+
+@pytest.fixture(scope="module")
+def production_contracts():
+    path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+    return MuliuScriptCatalog(path).read_call_contracts()
+
+
+@pytest.mark.parametrize("name, params, expected, route_scope", [
+    ("merge-single-source-single-target",
+     {"scenario": "4001", "target_server_id": 7011, "season": 1, "source_server_id": 7010},
+     ["7010", "7011", "1", "4001"], None),
+    ("merge-single-source-two-targets",
+     {"second_target_server_id": "7012", "scenario": 4001, "first_target_server_id": "7011",
+      "season": "1", "source_server_id": "7010"},
+     ["7010", "7011", "7012", "1", "4001"], None),
+    ("merge-two-sources-single-target",
+     {"second_scenario": 4002, "source_server_id": 7010, "target_server_id": 7011,
+      "scenario": 4001, "season": 1, "second_season": 2, "second_source_server_id": 7012},
+     ["7010", "7011", "1", "4001", "--also", "7012", "2", "4002"], None),
+    ("basic-overseas-cluster-4-ctime", {}, ["4", "ctime"], "overseas"),
+])
+def test_compile_and_extract_named_fixed_steps(production_contracts, name, params, expected, route_scope):
+    compiled = production_contracts.compile_step(name, params, "执行")
+    step = MuliuStep(**compiled)
+    assert step.args == expected
+    production_contracts.validate(MuliuPlan("执行", [step], route_scope=route_scope))
+    named = production_contracts.extract_named_step(step)
+    assert named == {"contract": name, "params": {key: str(value) for key, value in params.items()}, "description": "执行"}
+    assert production_contracts.compile_step(named["contract"], named["params"], named["description"]) == compiled
+
+
+@pytest.mark.parametrize("name", ["missing", "Basic-server-info", "basic-server-info ", None, [], 1])
+def test_compile_step_requires_exact_contract_name(production_contracts, name):
+    with pytest.raises(MuliuCallContractError, match="未知调用合同"):
+        production_contracts.compile_step(name, {"server_id": "7010"}, "查询")
+
+
+@pytest.mark.parametrize("params, error", [
+    ({}, "缺少：server_id"),
+    ({"server_id": 7010, "unexpected": 2}, "多余：unexpected"),
+    ([], "params 必须是 JSON 对象"),
+    (None, "params 必须是 JSON 对象"),
+])
+def test_compile_step_requires_exact_param_keys(production_contracts, params, error):
+    with pytest.raises(MuliuCallContractError, match=error):
+        production_contracts.compile_step("basic-server-info", params, "查询")
+    with pytest.raises(MuliuCallContractError, match="多余：server_id"):
+        production_contracts.compile_step("basic-overseas-cluster-4-ctime", {"server_id": 4}, "查询")
+
+
+@pytest.mark.parametrize("value", [True, False, None, [], {}, "", " \t", float("nan"), float("inf"), -float("inf"), "a" * 1025])
+def test_compile_step_rejects_invalid_scalar_values(production_contracts, value):
+    with pytest.raises(MuliuCallContractError, match=r"params\.server_id"):
+        production_contracts.compile_step("basic-server-info", {"server_id": value}, "查询")
+
+
+def test_compile_args_stringifies_finite_numbers_and_keeps_string_content(production_contracts):
+    contract = production_contracts.contract_by_name("basic-server-info")
+    for value in (7010, 1.25):
+        assert contract.compile_args({"server_id": value}) == contract.compile_args({"server_id": str(value)})
+    assert contract.compile_args({"server_id": " 007010 "}) == [" 007010 "]
+    assert contract.compile_args({"server_id": "1" * 1024}) == ["1" * 1024]
+
+
+@pytest.mark.parametrize("tables", [["B"], ["B", "C"], ["B"] * 11])
+def test_compile_and_extract_repeating_hotfix(production_contracts, tables):
+    name = "hotfix-threshold-apply-multi-table"
+    params = dict(server_id="7010", field="Limit", table="A", table2=tables, value="1", patch_type="scene")
+    step = MuliuStep(**production_contracts.compile_step(name, params, "热更"))
+    middle = [arg for table in tables for arg in ("--table", table)]
+    assert step.args == ["-s", "7010", "-k", "Limit", "--table", "A", *middle, "-v", "1", "--patch-type", "scene"]
+    production_contracts.validate(MuliuPlan("热更", [step]))
+    assert production_contracts.extract_named_step(step) == {"contract": name, "params": params, "description": "热更"}
+
+
+@pytest.mark.parametrize("table, table2, error", [
+    ("A", [], "table2 必须是非空数组"),
+    ("A", "B", "table2 必须是非空数组"),
+    ("A", ["B"] * 12, "args 最多允许 32 项"),
+    ("A", [True], r"params\.table2\[0\]"),
+    (["A"], ["B"], r"params\.table 必须是字符串或数字"),
+])
+def test_compile_repeat_rejects_invalid_bindings(production_contracts, table, table2, error):
+    params = dict(server_id="7010", field="Limit", table=table, table2=table2, value="1", patch_type="scene")
+    with pytest.raises(MuliuCallContractError, match=error):
+        production_contracts.compile_step("hotfix-threshold-apply-multi-table", params, "热更")
+
+
+def test_compile_and_extract_repeat_with_multiple_variables_zips_by_index():
+    contract = MuliuCallContract(
+        name="pairs", path="/pairs", args=("head", "--item", "{item}", "{count}", "tail"),
+        variable_patterns={"item": re.compile(r"[A-Z]"), "count": re.compile(r"\d+")},
+        runner="bash", risk="read", repeat=("--item", "{item}", "{count}"),
+    )
+    args = contract.compile_args({"count": [1, 2], "item": ["B", "A"]})
+    assert args == ["head", "--item", "B", "1", "--item", "A", "2", "tail"]
+    assert contract.extract_params(MuliuStep("/pairs", args, "执行")) == {"item": ["B", "A"], "count": ["1", "2"]}
+    with pytest.raises(MuliuCallContractError, match="必须等长"):
+        contract.compile_args({"item": ["A", "B"], "count": [1]})
+
+
+def test_extract_named_step_requires_unique_match_and_consistent_binding():
+    contract = MuliuCallContract(
+        name="pair", path="/pair", args=("{x}", "{x}"), variable_patterns={"x": re.compile(r"\d+")},
+        runner="bash", risk="read",
+    )
+    consistent = MuliuStep("/pair", ["1", "1"], "执行")
+    with pytest.raises(MuliuCallContractError, match="无法唯一匹配"):
+        MuliuCallContracts(1, (contract, contract)).extract_named_step(consistent)
+    with pytest.raises(MuliuCallContractError, match="值不一致"):
+        contract.extract_params(MuliuStep("/pair", ["1", "2"], "执行"))
+    assert contract.extract_params(consistent) == {"x": "1"}
