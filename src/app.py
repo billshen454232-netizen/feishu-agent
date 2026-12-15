@@ -60,6 +60,7 @@ from .muliu_firewall import MuliuFirewall
 from .muliu_intent import MuliuIntentRouter
 from .muliu_plan import MuliuPlanError, parse_plan
 from .muliu_routing import MuliuPlanRouteResolver
+from .muliu_catalog_index import CatalogRecallHintStore
 from .muliu_planner import MuliuPlanner
 from .muliu_script_catalog import BACKEND_BAYE_CHECK, MuliuScriptCatalog
 from .muliu_worker import GatewayWorkerClient, MuliuWorker
@@ -113,11 +114,19 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     team_kb_audit = TeamKbAuditStore(config.job_queue.database_path)
     team_kb_audit.initialize()
     team_kb_model_broker = _TeamKbModelBroker() if config.runtime.role == "gateway" else None
+    hint_path = Path(config.job_queue.database_path).with_name('catalog_recall_hints.db')
+    try:
+        recall_hints = CatalogRecallHintStore(':memory:' if str(config.job_queue.database_path) == ':memory:' else hint_path)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning('muliu recall hints disabled (%s)', type(exc).__name__)
+        recall_hints = None
     operation_planner = MuliuPlanner(
         ai_client=planning_ai_client,
         script_catalog=script_catalog,
         max_steps=config.muliu.max_steps,
         plan_expander=threshold_store.expand_plan,
+        enable_catalog_folding=True,
+        recall_hint_store=recall_hints,
     )
     muliu_firewall = MuliuFirewall(
         config.muliu,

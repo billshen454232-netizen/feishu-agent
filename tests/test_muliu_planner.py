@@ -1,7 +1,9 @@
 import json
+from pathlib import Path
 
 import pytest
 
+from src.muliu_catalog_index import CatalogRecallHintStore
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
 from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner
 from src.muliu_script_catalog import parse_call_contracts
@@ -72,6 +74,169 @@ VALID_PATCH_PLAN = """
   ]
 }
 """
+
+
+class SingleReadCatalog:
+    def __init__(self):
+        self.text = (Path(__file__).parents[1] / 'config' / 'muliu_script_catalog.md').read_text(encoding='utf-8')
+        self.reads = 0
+
+    def read(self):
+        self.reads += 1
+        assert self.reads == 1
+        return self.text
+
+
+def decision(kind):
+    return json.dumps({'kind': kind, 'summary': 'example', 'steps': []})
+
+
+def assert_trace(trace, responses, stages, attempts):
+    assert trace.raw_responses == tuple(responses)
+    assert trace.response_stages == tuple(stages)
+    assert len(trace.validation_errors) == len(trace.ai_calls) == len(responses) == len(stages)
+    assert trace.repair_attempts == attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['operation', 'clarify', 'knowledge', 'team_kb'])
+async def test_folded_pass_uses_full_contracts_without_fallback(kind):
+    # The patch contract is deliberately outside the recalled shutdown section.
+    raw = VALID_PATCH_PLAN if kind == 'operation' else decision(kind)
+    responses = [raw] if kind == 'clarify' else [raw, raw]
+    ai = FakeAIClient(responses)
+    catalog = SingleReadCatalog()
+    planner = MuliuPlanner(ai, catalog, 10, enable_catalog_folding=True, catalog_fold_top_k=1)
+    result = await planner.create_plan_with_trace('关服')
+    assert result.plan.kind.value == kind
+    assert_trace(result, responses, ['initial', 'semantic_review'][:len(responses)], 0)
+    for _, prompt in ai.prompts:
+        assert '全部已登记模式总览' in prompt and '### 模式 H：' not in prompt
+        assert all(not c.path.endswith('cc_patch.py') for c in parse_call_contracts(prompt).contracts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rejected', [True, False])
+async def test_folded_fallback_shares_snapshot_and_expands_once(rejected):
+    first = [decision('reject')] * 2 if rejected else ['invalid', 'bad repair']
+    operation = json.loads(VALID_PATCH_PLAN)
+    operation['steps'] = operation['steps'][0]
+    responses = first + ['bad full', VALID_PATCH_PLAN, json.dumps(operation)]
+    catalog = SingleReadCatalog()
+    ai = FakeAIClient(responses)
+    expanded = []
+
+    def expand(plan):
+        expanded.append(plan)
+        return plan
+
+    planner = MuliuPlanner(ai, catalog, 10, plan_expander=expand, enable_catalog_folding=True)
+    result = await planner.create_plan_with_trace('关服')
+    assert expanded == [result.plan] and result.normalized_single_step
+    assert result.plan.kind is MuliuPlanKind.OPERATION
+    assert_trace(result, responses, [
+        'initial', 'semantic_review' if rejected else 'initial_repair',
+        'full_fallback_initial', 'full_fallback_initial_repair', 'full_fallback_semantic_review',
+    ], 1 if rejected else 2)
+    assert all('全部已登记模式总览' in prompt for _, prompt in ai.prompts[:2])
+    assert all(catalog.text in prompt for _, prompt in ai.prompts[2:])
+    assert [bool(x) for x in result.validation_errors] == [not rejected, not rejected, True, False, False]
+
+
+@pytest.mark.asyncio
+async def test_full_fallback_teaches_next_folded_pass(caplog):
+    caplog.set_level('INFO', logger='src.muliu_planner')
+    store = CatalogRecallHintStore(':memory:')
+    next_plan = VALID_PATCH_PLAN.replace('6001', '7890')
+    ai = FakeAIClient([decision('reject')] * 2 + [VALID_PATCH_PLAN] * 2 + [next_plan] * 2)
+    class Catalog:
+        def read(self):
+            return SingleReadCatalog().read()
+    planner = MuliuPlanner(ai, Catalog(), 10, enable_catalog_folding=True, catalog_fold_top_k=1,
+                           recall_hint_store=store)
+    first = await planner.create_plan_with_trace('6001服状态摸鱼鳞 token=private')
+    assert first.plan.kind is MuliuPlanKind.OPERATION
+    assert first.response_stages[-1] == 'full_fallback_semantic_review'
+    assert '### 模式 H：' not in ai.prompts[0][1] and '### 模式 H：' in ai.prompts[2][1]
+    card, = store.list_hints()
+    assert card['target_modes'] == ['H'] and card['normalized_query'] == '<NUM>服状态摸鱼鳞'
+    second = await planner.create_plan_with_trace('7890服状态摸鱼鳞')
+    assert second.plan.steps[0].args == ['-s', '7890', '-ck']
+    assert second.response_stages == ('initial', 'semantic_review')
+    assert len(ai.prompts) == 6 and store.list_hints() == [card]
+    for _, prompt in ai.prompts[4:]:
+        assert '全部已登记模式总览' in prompt and '### 模式 H：' in prompt
+        assert '### 模式 A：' not in prompt
+        assert any(c.path.endswith('cc_patch.py') for c in parse_call_contracts(prompt).contracts)
+    assert "hint_boosted_modes=('H',)" in caplog.text
+    assert 'private' not in caplog.text and '6001' not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['clarify', 'reject', 'knowledge', 'team_kb'])
+async def test_non_operation_fallback_never_learns(kind):
+    store = CatalogRecallHintStore(':memory:')
+    ai = FakeAIClient([decision('reject')] * 2 + [decision(kind)] * 2)
+    planner = MuliuPlanner(ai, SingleReadCatalog(), 10, enable_catalog_folding=True, recall_hint_store=store)
+    result = await planner.create_plan_with_trace('关服')
+    assert result.plan.kind.value == kind and 'full_fallback_initial' in result.response_stages
+    assert store.list_hints() == []
+
+
+@pytest.mark.asyncio
+async def test_recall_hint_errors_do_not_block_fallback(caplog):
+    class BrokenStore:
+        def boost_modes(self, *args):
+            raise RuntimeError('private')
+
+        def record_hint(self, *args):
+            raise RuntimeError('private')
+
+    ai = FakeAIClient([decision('reject')] * 2 + [VALID_PATCH_PLAN] * 2)
+    planner = MuliuPlanner(ai, SingleReadCatalog(), 10, enable_catalog_folding=True, recall_hint_store=BrokenStore())
+    assert (await planner.create_plan('关服')).kind is MuliuPlanKind.OPERATION
+    assert 'lookup failed' in caplog.text and 'write failed' in caplog.text and 'private' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_nested_review_failure_keeps_candidate_once():
+    responses = ['invalid', VALID_PATCH_PLAN, 'bad review', 'bad review repair']
+    planner = MuliuPlanner(FakeAIClient(responses), FakeCatalog(), 10)
+    with pytest.raises(MuliuPlanGenerationError, match='语义复核') as caught:
+        await planner.create_plan_with_trace('Patch')
+    assert_trace(caught.value, responses, ['initial', 'initial_repair', 'semantic_review', 'semantic_review_repair'], 2)
+    assert [bool(x) for x in caught.value.validation_errors] == [True, False, True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rejected', [True, False])
+async def test_failed_fallback_includes_both_traces_and_last_error(rejected):
+    first = [decision('reject')] * 2 if rejected else ['invalid', 'bad repair']
+    responses = first + ['invalid', VALID_PATCH_PLAN, 'bad review', 'bad review repair']
+    store = CatalogRecallHintStore(':memory:')
+    planner = MuliuPlanner(FakeAIClient(responses), SingleReadCatalog(), 10, enable_catalog_folding=True,
+                           recall_hint_store=store)
+    with pytest.raises(MuliuPlanGenerationError, match='语义复核') as caught:
+        await planner.create_plan_with_trace('热更')
+    assert store.list_hints() == []
+    assert_trace(caught.value, responses, [
+        'initial', 'semantic_review' if rejected else 'initial_repair', 'full_fallback_initial',
+        'full_fallback_initial_repair', 'full_fallback_semantic_review', 'full_fallback_semantic_review_repair',
+    ], 2 if rejected else 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rejected', [True, False])
+async def test_unfolded_failure_never_retries(rejected):
+    responses = [decision('reject')] * 2 if rejected else ['invalid', 'bad repair']
+    ai = FakeAIClient(responses)
+    planner = MuliuPlanner(ai, SingleReadCatalog(), 10, enable_catalog_folding=True)
+    if rejected:
+        assert (await planner.create_plan('火星橙子')).kind is MuliuPlanKind.REJECT
+    else:
+        with pytest.raises(MuliuPlanGenerationError):
+            await planner.create_plan('火星橙子')
+    assert len(ai.prompts) == 2
 
 
 def test_gvg_open_time_and_split_rules_are_in_both_planner_prompts():

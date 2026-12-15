@@ -12,7 +12,8 @@ from typing import Any, Callable, Optional
 
 from .ai_client import generate_with_provenance
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, parse_plan
-from .muliu_script_catalog import MuliuCallContracts, MuliuScriptCatalog, template_variable_name
+from .muliu_script_catalog import MuliuCallContracts, MuliuScriptCatalog, parse_call_contracts, template_variable_name
+from .muliu_catalog_index import CatalogModeIndex, CatalogRecallHintStore, normalize_recall_query
 from .utils.time_text import TimeTextError, parse_time_text
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class MuliuPlanGenerationError(MuliuPlanError):
         self.response_stages = response_stages
         self.normalized_single_step = False
         self.repair_attempts = repair_attempts
+        self.ai_calls: tuple[tuple[str, int], ...] = ()
 
 
 class MuliuPlanner:
@@ -89,6 +91,9 @@ class MuliuPlanner:
         max_steps: int,
         plan_repair_attempts: int = 1,
         plan_expander: Optional[Callable[[MuliuPlan], MuliuPlan]] = None,
+        enable_catalog_folding: bool = False,
+        catalog_fold_top_k: int = 5,
+        recall_hint_store: CatalogRecallHintStore | None = None,
     ) -> None:
         self._ai_client = ai_client
         self._script_catalog = script_catalog
@@ -96,6 +101,10 @@ class MuliuPlanner:
         self._plan_repair_attempts = max(0, plan_repair_attempts)
         # Deterministic post-processing of a validated operation plan (hotfix key → executable field/table form).
         self._plan_expander = plan_expander
+        self._enable_catalog_folding = enable_catalog_folding
+        self._catalog_fold_top_k = max(1, catalog_fold_top_k)
+        self._catalog_index = CatalogModeIndex()
+        self._recall_hint_store = recall_hint_store
 
     async def create_plan(self, user_text: str) -> MuliuPlan:
         return (await self.create_plan_with_trace(user_text)).plan
@@ -105,6 +114,9 @@ class MuliuPlanner:
         token = _PLANNING_CALLS.set(calls)
         try:
             generation = await self._create_plan_with_trace(user_text)
+        except MuliuPlanGenerationError as error:
+            error.ai_calls = tuple(calls)
+            raise
         finally:
             _PLANNING_CALLS.reset(token)
         if self._plan_expander is not None and generation.plan.kind is MuliuPlanKind.OPERATION:
@@ -121,37 +133,85 @@ class MuliuPlanner:
         return generation.text
 
     async def _create_plan_with_trace(self, user_text: str) -> MuliuPlanGeneration:
-        script_catalog = self._script_catalog.read()
-        call_contracts = self._script_catalog.read_call_contracts()
-        raw_plan = await self._generate(self._build_prompt(user_text, script_catalog))
+        if not self._enable_catalog_folding:
+            catalog = self._script_catalog.read()
+            return await self._run_plan_pass(user_text, catalog, self._script_catalog.read_call_contracts())
+        full_catalog = self._script_catalog.read()
+        call_contracts = parse_call_contracts(full_catalog)
+        store = self._recall_hint_store
+        boosts = {}
+        if store is not None:
+            try:
+                boosts = store.boost_modes(user_text, self._catalog_index.valid_modes(full_catalog))
+            except Exception as exc:
+                logger.warning("muliu recall hint lookup failed (%s)", type(exc).__name__)
+        folded = self._catalog_index.build_folded_catalog(
+            full_catalog, user_text, top_k=self._catalog_fold_top_k, hint_boosts=boosts
+        )
+        ratio = folded.folded_chars / max(1, folded.original_chars)
+        logger.info("muliu catalog folding folded=%s selected_modes=%s hint_boosted_modes=%s "
+                    "original_chars=%s folded_chars=%s ratio=%.3f", folded.folded, folded.selected_modes,
+                    folded.hint_boosted_modes, folded.original_chars, folded.folded_chars, ratio)
+        if not folded.folded:
+            return await self._run_plan_pass(user_text, full_catalog, call_contracts)
+
+        first: MuliuPlanGeneration | MuliuPlanGenerationError
+        try:
+            first = await self._run_plan_pass(user_text, folded.catalog_text, call_contracts)
+            if first.plan.kind is not MuliuPlanKind.REJECT:
+                return first
+            reason = "reject"
+        except MuliuPlanGenerationError as error:
+            first = error
+            reason = "plan_generation_error"
+
+        logger.warning("muliu catalog full fallback reason=%s", reason)
+        try:
+            second = await self._run_plan_pass(user_text, full_catalog, call_contracts)
+        except MuliuPlanGenerationError as error:
+            raise MuliuPlanGenerationError(str(error), **self._fallback_trace(first, error)) from error
+        if store is not None and second.plan.kind is MuliuPlanKind.OPERATION:
+            try:
+                target_modes = self._catalog_index.resolve_plan_modes(full_catalog, second.plan)
+                if target_modes and store.record_hint(user_text, target_modes):
+                    logger.info("muliu recall hint query=%s target_modes=%s",
+                                normalize_recall_query(user_text), target_modes)
+            except Exception as exc:
+                logger.warning("muliu recall hint write failed (%s)", type(exc).__name__)
+        return replace(second, **self._fallback_trace(first, second))
+
+    async def _run_plan_pass(
+        self, user_text: str, prompt_catalog: str, call_contracts: MuliuCallContracts,
+    ) -> MuliuPlanGeneration:
+        raw_plan = await self._generate(self._build_prompt(user_text, prompt_catalog))
         try:
             plan, normalized_single_step = self._parse_and_validate_contract(raw_plan, call_contracts)
         except MuliuPlanError as first_error:
             return await self._repair_invalid_plan(
-                user_text=user_text,
-                script_catalog=script_catalog,
-                call_contracts=call_contracts,
-                invalid_response=raw_plan,
-                first_error=first_error,
+                user_text=user_text, script_catalog=prompt_catalog, call_contracts=call_contracts,
+                invalid_response=raw_plan, first_error=first_error,
             )
-
         if plan.kind is MuliuPlanKind.CLARIFY:
             return MuliuPlanGeneration(
-                plan=plan,
-                raw_responses=(raw_plan,),
-                validation_errors=(None,),
-                response_stages=("initial",),
-                normalized_single_step=normalized_single_step,
+                plan=plan, raw_responses=(raw_plan,), validation_errors=(None,),
+                response_stages=("initial",), normalized_single_step=normalized_single_step,
             )
-
         return await self._review_valid_plan(
-            user_text=user_text,
-            script_catalog=script_catalog,
-            call_contracts=call_contracts,
-            candidate_plan=plan,
-            candidate_response=raw_plan,
-            normalized_single_step=normalized_single_step,
-            candidate_stage="initial",
+            user_text=user_text, script_catalog=prompt_catalog, call_contracts=call_contracts,
+            candidate_plan=plan, candidate_response=raw_plan,
+            normalized_single_step=normalized_single_step, candidate_stage="initial",
+        )
+
+    @staticmethod
+    def _fallback_trace(
+        first: MuliuPlanGeneration | MuliuPlanGenerationError,
+        second: MuliuPlanGeneration | MuliuPlanGenerationError,
+    ) -> dict[str, Any]:
+        return dict(
+            raw_responses=first.raw_responses + second.raw_responses,
+            validation_errors=first.validation_errors + second.validation_errors,
+            response_stages=first.response_stages + tuple("full_fallback_" + s for s in second.response_stages),
+            repair_attempts=first.repair_attempts + second.repair_attempts,
         )
 
     async def _review_valid_plan(
@@ -330,16 +390,23 @@ class MuliuPlanner:
                     latest_response,
                     call_contracts,
                 )
-                validation_errors.append(None)
-                if plan.kind is MuliuPlanKind.CLARIFY:
-                    return MuliuPlanGeneration(
-                        plan=plan,
-                        raw_responses=tuple(raw_responses),
-                        validation_errors=tuple(validation_errors),
-                        response_stages=tuple(stages),
-                        normalized_single_step=normalized_single_step,
-                        repair_attempts=attempt,
-                    )
+            except MuliuPlanError as error:
+                latest_error = error
+                validation_errors.append(str(error))
+                continue
+
+            validation_errors.append(None)
+            if plan.kind is MuliuPlanKind.CLARIFY:
+                return MuliuPlanGeneration(
+                    plan=plan,
+                    raw_responses=tuple(raw_responses),
+                    validation_errors=tuple(validation_errors),
+                    response_stages=tuple(stages),
+                    normalized_single_step=normalized_single_step,
+                    repair_attempts=attempt,
+                )
+            # The review trace already starts with the repaired candidate.
+            try:
                 reviewed = await self._review_valid_plan(
                     user_text=user_text,
                     script_catalog=script_catalog,
@@ -349,17 +416,21 @@ class MuliuPlanner:
                     normalized_single_step=normalized_single_step,
                     candidate_stage="initial_repair",
                 )
-                return MuliuPlanGeneration(
-                    plan=reviewed.plan,
-                    raw_responses=tuple(raw_responses + list(reviewed.raw_responses[1:])),
-                    validation_errors=tuple(validation_errors + list(reviewed.validation_errors[1:])),
-                    response_stages=tuple(stages + list(reviewed.response_stages[1:])),
-                    normalized_single_step=reviewed.normalized_single_step,
-                    repair_attempts=attempt + reviewed.repair_attempts,
-                )
-            except MuliuPlanError as error:
-                latest_error = error
-                validation_errors.append(str(error))
+            except MuliuPlanGenerationError as error:
+                raise MuliuPlanGenerationError(
+                    str(error),
+                    raw_responses=tuple(raw_responses[:-1]) + error.raw_responses,
+                    validation_errors=tuple(validation_errors[:-1]) + error.validation_errors,
+                    response_stages=tuple(stages[:-1]) + error.response_stages,
+                    repair_attempts=attempt + error.repair_attempts,
+                ) from error
+            return replace(
+                reviewed,
+                raw_responses=tuple(raw_responses[:-1]) + reviewed.raw_responses,
+                validation_errors=tuple(validation_errors[:-1]) + reviewed.validation_errors,
+                response_stages=tuple(stages[:-1]) + reviewed.response_stages,
+                repair_attempts=attempt + reviewed.repair_attempts,
+            )
 
         if self._plan_repair_attempts:
             message = "AI 返回的请求决策格式不合规，已自动纠正 {} 次仍失败：{}".format(

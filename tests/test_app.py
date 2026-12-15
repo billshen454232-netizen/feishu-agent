@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from src.app import _create_default_app, create_app
 from src.message_jobs import MessageJobStore
 from src.message_worker import _plan_to_json
+from src.muliu_catalog_index import CatalogRecallHintStore
 from src.muliu_executor import MuliuExecutionResult, MuliuStepResult
 from src.muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep
 from src.worker_protocol import serialize_execution_result
@@ -39,6 +40,9 @@ def test_blocked_guidance_reuses_interpretation_proxy(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "MessageJobProcessor", capture)
     create_app(write_config(tmp_path))
 
+    assert captured["operation_planner"]._enable_catalog_folding is True
+    assert isinstance(captured['operation_planner']._recall_hint_store, CatalogRecallHintStore)
+    assert (tmp_path / 'catalog_recall_hints.db').is_file()
     assert isinstance(captured["interpretation_ai_client"], SwitchableAIClient)
     assert captured["blocked_guidance_ai_client"] is captured["interpretation_ai_client"]
 
