@@ -59,6 +59,116 @@ logger = logging.getLogger(__name__)
 # How long a "continue remaining steps" offer stays valid after a failed result.
 RESUME_OFFER_SECONDS = 1800
 
+_BLOCKED_GUIDANCE_ALIASES = {
+    "A": ("基础信息", "查时", "当前时间", "服务器时间"),
+    "B": ("关服", "停服", "重启"),
+    "C": ("起服", "启动", "拉起", "开服", "重启"),
+    "D": ("清服", "清档", "重置"),
+    "E": ("正式开服时间", "对外开放", "修改赛季", "修改剧本"),
+    "F": ("开服时间", "starttime", "debug", "模拟开服", "开服时间戳"),
+    "G": ("起服失败", "起不来", "启动报错"),
+    "H": ("patch", "补丁", "热更"),
+    "I": ("代码版本", "批量查版本"),
+    "J": ("逻辑服", "游戏服数据"),
+    "K": ("战区数据", "zone数据"),
+    "L": ("清理合服", "合服数据", "合服残留"),
+    "M": ("发布模式", "调试面板", "gm 面板", "外部体验开服"),
+    "N": ("合服", "合到"),
+    "N2": ("合服进程", "合服工具", "combine"),
+    "O": ("热更", "弹劾人数", "霸业名额", "阈值"),
+    "Q": ("开服配置", "霸业时间", "选服开服时间"),
+    "R": ("gvg", "weeklygvg", "devgvg", "qagvg", "weekly", "dev", "qa"),
+    "S": ("gmt", "选服页签", "选服列表"),
+}
+_GUIDANCE_MODE = re.compile(r"^### 模式 (\w+)[^\n]*", re.MULTILINE)
+_GUIDANCE_KEY_POINT = re.compile(r"\*\*(?:分步发送|国服 GVG 修改开服时间的主节点服号)")
+_GUIDANCE_MATCH = re.compile(r"匹配|示例|^\s*-\s*例「")
+_GUIDANCE_DETAIL = re.compile(r"用途|时间参数|组合请求|配置变更入口|边界|确认|澄清|映射")
+_GUIDANCE_INTERNAL = re.compile(
+    r"(?:`/|/(?:home|var|data|tmp)/|\b[\w.-]+\.(?:sh|py|log)\b|集合|日志位置|"
+    r"精确脚本路径|参数数组模板|参数顺序|route_scope|\b(?:Worker|Gateway|supervisor)\b)",
+    re.IGNORECASE,
+)
+
+
+def _build_blocked_guidance_catalog(
+    full_catalog: str, *, user_text: str, raw_reason: str, max_chars: int = 4500,
+) -> str:
+    """Keep one overview entry per mode, then expand the most relevant modes."""
+    catalog = full_catalog.partition("<!-- MULIU_CALL_CONTRACTS")[0]
+    max_chars = max(0, max_chars)
+    headings = list(_GUIDANCE_MODE.finditer(catalog))
+    if not headings:
+        return catalog[:max_chars]
+
+    query = f"{user_text}\n{raw_reason}".casefold()
+    sections = []
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(catalog)
+        title = heading.group().strip()
+        title = re.sub(r"[（(][\w.-]+\.(?:py|sh)[）)]$", "", title).rstrip()
+        lines = []
+        for line in catalog[heading.end():end].splitlines():
+            if line.startswith("## "):
+                break
+            line = line.strip()
+            if line.startswith("- ") and not _GUIDANCE_INTERNAL.search(line):
+                lines.append(line)
+
+        match_lines = [line for line in lines if _GUIDANCE_MATCH.search(line)]
+        key_points = [line for line in lines if _GUIDANCE_KEY_POINT.search(line)]
+        sample = next((line for line in match_lines if not line.endswith("：")), "")
+        sample = sample or next((line for line in lines if not line.endswith("：")), "")
+        # Keep one complete example when the source lists several alternatives.
+        sample = re.split(r"、(?=`|「)|[；。]", sample, maxsplit=1)[0]
+        if len(sample) > 95:
+            sample = sample[:94] + "…"
+
+        aliases = _BLOCKED_GUIDANCE_ALIASES.get(heading[1], ())
+        score = sum(
+            5 for alias in aliases
+            if (re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", query)
+                if alias.isascii() else alias in query)
+        )
+        lead = " ".join([title.split("：", 1)[-1], *lines[:2]]).casefold()
+        terms = set(re.findall(r"[a-z][a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", lead))
+        score += min(4, sum(term in query for term in terms))
+        detail = list(dict.fromkeys([
+            *key_points, *match_lines,
+            *(line for line in lines if _GUIDANCE_DETAIL.search(line)),
+        ]))
+        sections.append((title, sample, key_points, score, detail))
+
+    overview = [[title] for title, *_ in sections]
+    title_chars = sum(len(entry[0]) for entry in overview) + len(overview) - 1
+    if title_chars > max_chars:
+        return "\n".join(entry[0] for entry in overview)[:max_chars]
+    remaining = max_chars - title_chars
+    for entry, (_, sample, key_points, _, _) in zip(overview, sections):
+        for line in dict.fromkeys([*key_points, sample]):
+            if line and len(line) + 1 <= remaining:
+                entry.append(line)
+                remaining -= len(line) + 1
+
+    selected = sorted(range(len(sections)), key=lambda index: -sections[index][3])
+    selected = [index for index in selected if sections[index][3] > 0][:3]
+    expanded = [["#### 操作要点：" + sections[index][0].removeprefix("### ")] for index in selected]
+    # Budget details across modes so one long section cannot consume all the space.
+    details = [[line for line in sections[index][4] if line not in overview[index]] for index in selected]
+    for rank in range(max(map(len, details), default=0)):
+        for entry, lines in zip(expanded, details):
+            if rank >= len(lines):
+                continue
+            line = lines[rank]
+            cost = len(line) + 1 + (len(entry[0]) + 2 if len(entry) == 1 else 0)
+            if cost <= remaining:
+                entry.append(line)
+                remaining -= cost
+
+    return "\n".join("\n".join(entry) for entry in overview) + "".join(
+        "\n\n" + "\n".join(entry) for entry in expanded if len(entry) > 1
+    )
+
 
 @dataclass(frozen=True)
 class QueueItem:
@@ -128,7 +238,7 @@ class MessageJobProcessor:
         qa_service: QaService | None = None,
         team_kb_questions: Any | None = None,
         blocked_guidance_ai_client: AIClient | None = None,
-        blocked_guidance_timeout_seconds: float = 15.0,
+        blocked_guidance_timeout_seconds: float = 30.0,
     ) -> None:
         self._config = config
         # Questions for the intranet team knowledge base wait here until the team-kb service answers (design §5).
@@ -1706,13 +1816,18 @@ class MessageJobProcessor:
         if self._blocked_guidance_ai_client is None:
             return fallback
 
+        started = time.monotonic()
+        full_catalog = catalog = request = prompt = ""
+        safe_user_text = safe_reason = ""
         try:
-            catalog = self._script_catalog.read() if self._script_catalog is not None else "（未提供目录）"
-            catalog = catalog.partition("<!-- MULIU_CALL_CONTRACTS")[0].strip()
+            full_catalog = self._script_catalog.read() if self._script_catalog is not None else "（未提供目录）"
+            catalog = _build_blocked_guidance_catalog(full_catalog, user_text=user_text, raw_reason=raw_reason)
+            safe_user_text = mask_sensitive_operation_data(user_text)
+            safe_reason = mask_sensitive_operation_data(raw_reason)
             request = json.dumps({
                 "block_kind": block_kind,
-                "user_text": mask_sensitive_operation_data(user_text),
-                "raw_reason": mask_sensitive_operation_data(raw_reason),
+                "user_text": safe_user_text,
+                "raw_reason": safe_reason,
             }, ensure_ascii=False)
             prompt = f"""你是测试服运维机器人的操作向导。当前请求未执行。请帮同事把事办成：
 先用简洁人话说明为什么不能一步执行，或还缺什么信息。不要复述「语义复核不合规」
@@ -1728,19 +1843,55 @@ class MessageJobProcessor:
 请求与阻塞原因：
 {request}
 """
-            text = await asyncio.wait_for(
-                self._blocked_guidance_ai_client.generate([], prompt),
+            generation = await asyncio.wait_for(
+                generate_with_provenance(self._blocked_guidance_ai_client, [], prompt),
                 timeout=self._blocked_guidance_timeout_seconds,
             )
+            text = generation.text
             body = re.sub(r"^(?:❌\s*未执行\s*[:：]?\s*)+", "", text.strip())
             body = mask_sensitive_operation_data(body).strip()
-        except Exception:  # Timeout and model failures fall back; cancellation propagates.
+        except asyncio.TimeoutError:
+            logger.warning(
+                "blocked guidance fallback reason=timeout block_kind=%s elapsed_ms=%d "
+                "timeout_seconds=%s prompt_chars=%d catalog_chars=%d",
+                block_kind, (time.monotonic() - started) * 1000,
+                self._blocked_guidance_timeout_seconds, len(prompt), len(catalog),
+            )
+            return fallback
+        except Exception as exc:  # asyncio.CancelledError propagates.
+            error = str(exc)
+            # Some client errors echo input. Remove it before truncating or logging.
+            for original in (prompt, request, full_catalog, catalog, user_text, raw_reason, safe_user_text, safe_reason):
+                if original:
+                    error = error.replace(original, "[已脱敏]")
+            error = " ".join(mask_sensitive_operation_data(error).split())[:200]
+            logger.warning(
+                "blocked guidance fallback reason=exception block_kind=%s error_type=%s error=%r "
+                "elapsed_ms=%d prompt_chars=%d",
+                block_kind, type(exc).__name__, error, (time.monotonic() - started) * 1000, len(prompt),
+            )
             return fallback
 
-        if not body or len(body) > 1200 or any(
-            term in body for term in ("语义复核不合规", "已自动纠正", "合同校验失败")
-        ):
+        reason = None
+        if not body:
+            reason = "empty"
+        elif len(body) > 1200:
+            reason = "too_long"
+        elif any(term in body for term in ("语义复核不合规", "已自动纠正", "合同校验失败")):
+            reason = "internal_term"
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if reason:
+            logger.warning(
+                "blocked guidance fallback reason=%s block_kind=%s model=%s elapsed_ms=%d "
+                "prompt_chars=%d raw_chars=%d body_chars=%d",
+                reason, block_kind, generation.model, elapsed_ms, len(prompt), len(text), len(body),
+            )
             return fallback
+        logger.info(
+            "blocked guidance success block_kind=%s model=%s elapsed_ms=%d prompt_chars=%d "
+            "catalog_chars=%d body_chars=%d",
+            block_kind, generation.model, elapsed_ms, len(prompt), len(catalog), len(body),
+        )
         return f"❌ 未执行\n{body}"
 
     async def _reply_and_finish(self, message_id: str, reply: str) -> None:

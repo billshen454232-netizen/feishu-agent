@@ -1,9 +1,13 @@
 import asyncio
+import logging
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from src.ai_client import AIGeneration
 from src.config import (
     AIConfig,
     AppConfig,
@@ -19,7 +23,7 @@ from src.conversation import ConversationStore
 from src.knowledge_base import KnowledgeSearchResult, KnowledgeSource
 from src.message_jobs import MessageJobStore
 from src.execution_report import ExecutionReportStore
-from src.message_worker import MessageJobProcessor, MessageJobQueue
+from src.message_worker import MessageJobProcessor, MessageJobQueue, _build_blocked_guidance_catalog
 from src.muliu_executor import MuliuExecutionResult, MuliuStepResult
 from src.muliu_firewall import MuliuFirewallError
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
@@ -131,8 +135,39 @@ def _assert_blocked_done(store, feishu, queue, audit, expected, *, kind="operati
     assert audit[0].reply_text == expected
 
 
+def test_build_blocked_guidance_catalog_keeps_gvg_mapping_and_steps():
+    path = Path(__file__).resolve().parents[1] / "config" / "muliu_script_catalog.md"
+    catalog = path.read_text(encoding="utf-8")
+    slim = _build_blocked_guidance_catalog(
+        catalog,
+        user_text="把国服dev gvg服务器设置当前开服时间 然后拉起服务器",
+        raw_reason="语义复核不合规：国服 GVG 启停与开服时间需分步发送",
+    )
+
+    assert len(slim) <= 4500 < len(catalog)
+    assert re.findall(r"^### 模式 (\w+)", slim, re.MULTILINE) == re.findall(
+        r"^### 模式 (\w+)", catalog, re.MULTILINE,
+    )
+    assert "#### 操作要点：模式 F" in slim
+    assert "#### 操作要点：模式 R" in slim
+    assert "`devgvg`（中心号 260005）→ `2026`" in slim
+    assert "`weeklygvg`（中心号 4）→ `2022`" in slim
+    assert "`qagvg`（中心号 260006）→ `2028`" in slim
+    assert "`starttime`" in slim
+    assert "「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」" in slim
+    assert "MULIU_CALL_CONTRACTS" not in slim
+    assert "/home/serverGeneralScript" not in slim
+
+
+def test_build_blocked_guidance_catalog_truncates_unsectioned_text_verbatim():
+    catalog = "  目录\n要点\n<!-- MULIU_CALL_CONTRACTS\n### 模式 F：机器合同"
+    kwargs = dict(user_text="starttime", raw_reason="拒绝")
+    assert _build_blocked_guidance_catalog(catalog, **kwargs) == "  目录\n要点\n"
+    assert _build_blocked_guidance_catalog(catalog, max_chars=4, **kwargs) == "  目录"
+
+
 @pytest.mark.asyncio
-async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker):
+async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker, caplog):
     reason = "请提供服号"
     decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.CLARIFY), ())
     ai_probe = FakeAIClient()
@@ -140,6 +175,10 @@ async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker):
     await processor.process_one("om_blocked")
     _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
     assert ai.calls == ai_probe.calls == []
+    assert not any(
+        record.levelno >= logging.WARNING and record.getMessage().startswith("blocked guidance ")
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -187,36 +226,74 @@ async def test_blocked_guidance_preserves_reply_and_audit_contract(blocked_worke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["timeout", "error", "empty", "long", "420_chars", "cancelled"])
-async def test_blocked_guidance_handles_length_failures_and_cancellation(blocked_worker, outcome):
+@pytest.mark.parametrize("outcome", ["timeout", "exception", "empty", "too_long", "internal_term", "success", "cancelled"])
+async def test_blocked_guidance_handles_length_failures_and_cancellation(blocked_worker, caplog, outcome):
+    reason = "GVG 启停需与其他操作分步发送"
+    responses = {
+        "too_long": "字" * 1201,
+        "success": "字" * 420,
+        "internal_term": "合同校验失败，建议分开操作",
+        "empty": " ❌ 未执行\n ",
+    }
+
     async def generate(history, prompt):
         if outcome == "timeout":
             await asyncio.Event().wait()
-        if outcome == "error":
-            raise RuntimeError("model unavailable")
+        if outcome == "exception":
+            raise RuntimeError(f"model unavailable: {reason}\n{prompt}\nBearer client-secret\n" + "字" * 250)
         if outcome == "cancelled":
             raise asyncio.CancelledError
-        if outcome == "long":
-            return "字" * 1201
-        if outcome == "420_chars":
-            return "字" * 420
-        return " ❌ 未执行\n "
+        return AIGeneration(responses[outcome], "MiniMax-M4", False)
 
-    reason = "GVG 启停需与其他操作分步发送"
     decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.REJECT), ())
-    guidance = SimpleNamespace(generate=AsyncMock(side_effect=generate))
+    guidance = SimpleNamespace(generate_with_provenance=AsyncMock(side_effect=generate))
     processor, store, feishu, _, queue, audit = blocked_worker(
         decision, blocked_guidance_ai_client=guidance, blocked_guidance_timeout_seconds=0.01,
     )
+    caplog.set_level(logging.INFO, logger="src.message_worker")
     if outcome == "cancelled":
         with pytest.raises(asyncio.CancelledError):
             await processor.process_one("om_blocked")
         assert not feishu.replies and not audit
     else:
         await processor.process_one("om_blocked")
-        expected = "❌ 未执行\n" + "字" * 420 if outcome == "420_chars" else format_rejection(reason)
+        expected = "❌ 未执行\n" + responses[outcome] if outcome == "success" else format_rejection(reason)
         _assert_blocked_done(store, feishu, queue, audit, expected)
-    guidance.generate.assert_awaited_once()
+    guidance.generate_with_provenance.assert_awaited_once()
+
+    records = [record for record in caplog.records if record.getMessage().startswith("blocked guidance ")]
+    if outcome == "cancelled":
+        assert not records
+        return
+    record, = records
+    message = record.getMessage()
+    assert "block_kind=reject" in message
+    assert re.search(r"\belapsed_ms=\d+\b", message)
+    _, prompt = guidance.generate_with_provenance.await_args.args
+    assert f"prompt_chars={len(prompt)}" in message
+    assert all(secret not in message for secret in (reason, prompt, "client-secret", "user-secret"))
+    if outcome == "success":
+        assert record.levelno == logging.INFO
+        assert "model=MiniMax-M4" in message
+        assert "body_chars=420" in message
+        assert re.search(r"\bcatalog_chars=[1-9]\d*\b", message)
+    else:
+        assert record.levelno == logging.WARNING
+        assert f"reason={outcome}" in message
+        if outcome == "timeout":
+            assert "timeout_seconds=0.01" in message
+            assert re.search(r"\bcatalog_chars=[1-9]\d*\b", message)
+        elif outcome == "exception":
+            assert "error_type=RuntimeError" in message
+            error = record.args[2]
+            assert len(error) == 200 and "\n" not in error
+            assert "model unavailable" in error and "Bearer [已脱敏]" in error
+        else:
+            assert "model=MiniMax-M4" in message
+            assert f"raw_chars={len(responses[outcome])}" in message
+            assert f"body_chars={0 if outcome == 'empty' else len(responses[outcome])}" in message
+    if outcome in responses:
+        assert responses[outcome] not in message
 
 
 @pytest.mark.asyncio
