@@ -1,4 +1,4 @@
-"""Draft-only operations configuration page for the FastAPI admin."""
+"""Operations sandbox, capability directory and draft editor for the FastAPI admin."""
 
 OPS_CONFIG_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -44,7 +44,7 @@ OPS_CONFIG_HTML = r"""<!doctype html>
   .wide { grid-column: 1 / -1; }
   label { display: block; margin: 6px 0; }
   label > span { display: block; margin-bottom: 3px; font-weight: 600; }
-  input, textarea, select { display: block; width: 100%; padding: 6px 8px; border: 1px solid var(--line);
+  input, textarea { display: block; width: 100%; padding: 6px 8px; border: 1px solid var(--line);
     border-radius: var(--radius); background: var(--panel); color: var(--ink); font: inherit; }
   input[readonly], textarea[readonly] { background: #fafbfc; }
   textarea { resize: vertical; }
@@ -54,15 +54,88 @@ OPS_CONFIG_HTML = r"""<!doctype html>
   #history { padding-left: 22px; }
   #history li { margin: 8px 0; overflow-wrap: anywhere; }
   #history button { margin-left: 8px; }
-  @media (max-width: 650px) { .wrap { padding-right: 12px; padding-left: 12px; } .grid { grid-template-columns: 1fr; } }
+  .workspace { display: grid; gap: 18px; }
+  .workspace > .panel { margin: 0; padding: 20px 24px; }
+  .workspace > .panel > h2, .advanced > summary { font-size: 18px; }
+  .sandbox { border-top: 3px solid var(--accent); }
+  .sandbox textarea { min-height: 82px; }
+  .sandbox-form { margin-top: 12px; }
+  .sandbox-submit { padding: 8px 16px; font-weight: 600; }
+  .examples { margin-top: 12px; }
+  .examples button { border-radius: 999px; }
+  .sim-result { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+  .sim-summary { margin: 8px 0; overflow-wrap: anywhere; }
+  .checks { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; list-style: none; padding: 0; }
+  .checks li { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); }
+  .checks .pass { border-top: 3px solid #40836b; }
+  .checks .fail { border-top: 3px solid var(--bad); }
+  .checks .skip { border-top: 3px solid #a3adb7; }
+  .checks .hint { margin: 3px 0 0; }
+  .badge, .token { display: inline-block; padding: 2px 8px; border-radius: var(--radius); font-size: 12px; overflow-wrap: anywhere; }
+  .badge { background: #eef2f5; color: #394b5e; }
+  .badge.read, .badge.operation { background: #e5f4ec; color: #225b45; }
+  .badge.write, .badge.clarify { background: var(--warn-soft); color: #814735; }
+  .badge.reject, .badge.error { background: #fbeae8; color: #8c2922; }
+  .tokens { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 0; }
+  .token { background: #eff2f5; color: #334255; }
+  .token.variable { background: var(--accent-soft); color: #234f7a; font-weight: 600; }
+  .command { margin: 6px 0; padding: 8px 10px; background: #f3f5f7; border-radius: var(--radius); overflow-wrap: anywhere; }
+  .cap-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; }
+  .cap-filters label { margin: 0; }
+  .cap-search { flex: 1 1 16rem; }
+  select { min-height: 36px; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 5px 8px; font: inherit; }
+  .cap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .cap-card { display: flex; flex-direction: column; align-items: flex-start; min-width: 0;
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; overflow-wrap: anywhere; }
+  .cap-card h3, .cap-card p { margin: 0; }
+  .cap-card .actions { margin: 4px 0 8px; }
+  .cap-card ul { margin: 2px 0 6px; padding-left: 20px; }
+  .cap-card .tokens { margin: 5px 0 10px; }
+  .cap-card button { margin-top: auto; }
+  .cap-examples { color: var(--ink-2); padding-top: 8px; }
+  .cap-section { margin-top: 14px; }
+  .diagnostics { margin-top: 12px; }
+  .advanced[open] > summary { margin-bottom: 12px; }
+  @media (max-width: 740px) { .checks { grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); } }
+  @media (max-width: 650px) {
+    .wrap { padding-right: 12px; padding-left: 12px; }
+    .grid, .cap-grid { grid-template-columns: 1fr; }
+    .workspace > .panel { padding: 14px; }
+  }
 </style>
 </head>
 <body>
 <header><div class="wrap">
   <div class="top"><h1>运维配置</h1><a class="back" href="/">审批台</a><a class="back" href="/routes">执行路线</a></div>
-  <p class="banner"><strong>仅保存本地草稿，不影响线上。</strong> 此页不会发布配置、执行脚本或修改服务器。</p>
 </div></header>
-<main><div class="wrap">
+<main><div class="wrap workspace">
+  <section class="panel sandbox" id="sandbox" aria-labelledby="sandbox-title">
+    <h2 id="sandbox-title">在线试跑沙箱<span class="hint">（仅模拟解析，绝不执行）</span></h2>
+    <p class="hint" id="sim-help">使用当前生效配置。请按和机器人对话的方式输入需求，勿填写凭据或其他敏感信息。</p>
+    <form id="sim-form" class="sandbox-form">
+      <label for="sim-text"><span>运维需求</span></label>
+      <textarea id="sim-text" rows="3" required aria-describedby="sim-help" placeholder="例如：查询 6001 服基础信息"></textarea>
+      <div class="actions examples" id="sim-examples" aria-label="快捷示例"></div>
+      <div class="actions examples">
+        <button type="submit" class="primary sandbox-submit" id="sim-submit" disabled>模拟解析（不执行）</button>
+        <span id="sim-status" class="state" role="status">正在读取试跑状态…</span>
+      </div>
+    </form>
+    <div class="sim-result" id="sim-result" hidden></div>
+  </section>
+  <section class="panel" aria-labelledby="cap-title">
+    <h2 id="cap-title">人话能力目录</h2>
+    <div class="cap-filters">
+      <label class="cap-search"><span>搜索能力</span><input type="search" id="cap-search" placeholder="中文名、触发示例、脚本名或合同名"></label>
+      <label><span>风险</span><select id="cap-risk"><option value="">全部</option><option value="read">只读</option><option value="write">写操作需确认</option></select></label>
+    </div>
+    <p id="cap-count" class="hint" role="status">正在读取线上能力目录…</p>
+    <div id="cap-list"></div>
+  </section>
+  <details class="panel advanced" id="advanced-config">
+  <summary>开发者高级配置与草稿（仅供维护）</summary>
+  <p class="banner"><strong>仅保存本地草稿，不影响线上。</strong> 草稿区支持预览、保存和载入历史版本，不会发布配置、执行脚本或修改服务器。</p>
   <p id="status" class="state" role="status" aria-atomic="true">正在读取运维配置…</p>
   <fieldset id="controls" aria-label="运维配置工作区">
     <div class="actions"><p id="revision" hidden></p><button type="button" id="reload">重新读取草稿</button></div>
@@ -110,6 +183,7 @@ OPS_CONFIG_HTML = r"""<!doctype html>
       </section>
     </div>
   </fieldset>
+  </details>
 </div></main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -119,6 +193,7 @@ const object = (value) => value !== null && typeof value === "object" && !Array.
 let canEdit = false, busy = false, dirty = false;
 let revision = null, sourceRevision = null, inspected = null;
 let environment, catalog, guideDisplay, rawMode = false, regionReaders = [], contractReaders = [];
+let capabilities = null, simulatorEnabled = false, simBusy = false;
 
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -132,6 +207,103 @@ function button(text, click, className) {
   el.type = "button";
   el.addEventListener("click", click);
   return el;
+}
+
+function fillSimulation(text) {
+  if (simBusy) return;
+  $("sim-text").value = text;
+  $("sim-result").hidden = true;
+  if (simulatorEnabled) simulationStatus("");
+  $("sim-text").focus({ preventScroll: true });
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("sandbox").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+}
+
+function badge(text, style = "") {
+  return node("span", text, `badge ${style}`);
+}
+
+function renderCapabilities() {
+  if (capabilities === null) return;
+  const query = $("cap-search").value.trim().toLowerCase();
+  const risk = $("cap-risk").value;
+  const matches = capabilities.filter((card) => (!risk || card.risk === risk) &&
+    [card.title, card.contract_name, card.command_tokens[0].text, ...card.examples]
+      .some((text) => text.toLowerCase().includes(query)));
+  $("cap-count").textContent = matches.length
+    ? `显示 ${matches.length} / ${capabilities.length} 项能力`
+    : `没有匹配的能力（共 ${capabilities.length} 项）`;
+  const groups = new Map();
+  for (const card of matches) {
+    if (!groups.has(card.category)) {
+      const group = node("section", undefined, "cap-section");
+      const grid = node("div", undefined, "cap-grid");
+      group.append(node("h3", card.category), grid);
+      groups.set(card.category, { group, grid });
+    }
+    const article = node("article", undefined, "cap-card");
+    const tags = node("div", undefined, "actions");
+    tags.append(badge(card.risk_label, card.risk), badge(card.scope_label));
+    article.append(node("h3", card.title), tags, node("p", card.summary));
+    article.append(node("strong", "怎么跟机器人说", "cap-examples"));
+    if (card.examples.length) {
+      const list = node("ul");
+      for (const example of card.examples) list.append(node("li", example));
+      article.append(list);
+    } else {
+      article.append(node("p", "目录未登记自然语言示例。", "hint"));
+    }
+    const command = node("div", undefined, "tokens");
+    command.setAttribute("aria-label", "命令模板");
+    for (const token of card.command_tokens) {
+      const el = node("code", token.text, token.is_var ? "token variable" : "token");
+      el.title = token.label;
+      command.append(el);
+    }
+    const tryButton = button("填入顶部试跑", () => fillSimulation(card.examples[0]));
+    tryButton.disabled = !card.examples.length;
+    if (tryButton.disabled) tryButton.title = "目录未登记自然语言示例";
+    article.append(command, tryButton);
+    groups.get(card.category).grid.append(article);
+  }
+  $("cap-list").replaceChildren(...Array.from(groups.values(), ({ group }) => group));
+}
+
+function simulationStatus(message, error = false) {
+  $("sim-status").textContent = message;
+  $("sim-status").classList.toggle("error", error);
+}
+
+function renderSimulation(data) {
+  const output = $("sim-result");
+  const tags = node("div", undefined, "actions");
+  tags.append(badge(data.kind_label, data.kind), badge(data.execution_mode_label));
+  if (data.route) tags.append(badge(`目标区域 · ${data.route.label}`));
+  const checks = node("ol", undefined, "checks");
+  const states = { pass: "通过", fail: "失败", skip: "跳过" };
+  for (const check of data.checks) {
+    const item = node("li", undefined, check.status);
+    item.append(node("strong", `${check.name} · ${states[check.status]}`), node("p", check.detail, "hint"));
+    checks.append(item);
+  }
+  output.replaceChildren(tags, node("p", data.summary, "sim-summary"), checks);
+  for (const step of data.steps) {
+    const item = node("section", undefined, "item");
+    const command = node("p", undefined, "command");
+    command.append(node("code", [step.script_name, ...step.args].join(" "), "mono"));
+    item.append(node("h3", `${step.index}. ${step.title}`), node("p", step.description, "hint"), command);
+    const parameters = node("div", undefined, "tokens");
+    for (const param of step.parameters) {
+      parameters.append(node("span", `${param.label} · ${param.value}${param.note ? `（${param.note}）` : ""}`,
+        param.variable ? "token variable" : "token"));
+    }
+    item.append(parameters);
+    output.append(item);
+  }
+  const trace = node("details", undefined, "diagnostics");
+  trace.append(node("summary", "查看规划与复核轨迹（诊断细节）"), node("pre", json(data.trace)));
+  output.append(trace);
+  output.hidden = false;
 }
 
 function field(parent, label, value, rows = 0, className) {
@@ -372,6 +544,12 @@ function showHistory(entries) {
 
 async function load() {
   const data = await api("GET");
+  simulatorEnabled = data.simulator_enabled === true;
+  $("sim-submit").disabled = !simulatorEnabled || simBusy;
+  if (!simulatorEnabled) simulationStatus("本管理台尚未启用在线试跑。");
+  else if (capabilities === null) simulationStatus("");
+  capabilities = data.capabilities ?? [];
+  renderCapabilities();
   canEdit = data.can_edit === true;
   const placeholder = node("option", "请选择变更原因");
   placeholder.value = "";
@@ -404,6 +582,41 @@ function payload(forSave) {
     catalog: { ...catalog, guide: guide === guideDisplay ? catalog.guide : guide,
       max_plan_steps: max, contracts: contractReaders.map((read, i) => read(i)) } };
 }
+
+for (const [label, text] of [
+  ["单服信息查询", "查询 6001 服基础信息"],
+  ["清档、换剧本、改时间、启动", "清档 5000 服，改为赛季 3、剧本 2003，设置正式开服时间为 2030 年 12 月 1 日 10 点，然后启动 5000 服"],
+  ["合服参数示例", "将 5000 服合到 5001 服，赛季 4、剧本 9"],
+  ["按区域查询剧本", "查询国服所有剧本为 1000 的服务器"],
+]) $("sim-examples").append(button(label, () => fillSimulation(text)));
+$("cap-search").addEventListener("input", renderCapabilities);
+$("cap-risk").addEventListener("change", renderCapabilities);
+$("sim-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!simulatorEnabled || simBusy) return;
+  const input = $("sim-text");
+  $("sim-result").hidden = true;
+  if (!input.value.trim() || Array.from(input.value).length > 1000) {
+    simulationStatus("请输入非空运维需求，最多 1000 字符。", true);
+    input.focus();
+    return;
+  }
+  simBusy = true;
+  input.readOnly = true;
+  $("sim-submit").disabled = true;
+  simulationStatus("正在模拟解析…");
+  try {
+    const data = await api("POST", "/simulate", { text: input.value });
+    renderSimulation(data);
+    simulationStatus(data.kind_label, data.kind === "error");
+  } catch (error) {
+    simulationStatus(error.message, true);
+  } finally {
+    simBusy = false;
+    input.readOnly = false;
+    $("sim-submit").disabled = !simulatorEnabled;
+  }
+});
 
 $("controls").addEventListener("input", markDirty);
 $("reload").addEventListener("click", () => {

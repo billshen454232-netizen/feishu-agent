@@ -1,0 +1,193 @@
+"""Human-readable views of the active call contracts and their Markdown guide."""
+from __future__ import annotations
+
+import re
+from pathlib import PurePosixPath
+from typing import Any
+
+from .muliu_script_catalog import template_variable_name
+
+_VARIABLE_LABELS = {
+    "server_id": "服号", "server_ids": "服号列表", "check_server": "待检查服号",
+    "server_id_a": "第一个服号", "server_id_b": "第二个服号",
+    "source_server_id": "来源服", "target_server_id": "目标服",
+    "first_target_server_id": "第一目标服", "second_target_server_id": "第二目标服",
+    "second_source_server_id": "第二来源服", "season": "赛季", "scenario": "剧本",
+    "second_season": "第二来源服赛季", "second_scenario": "第二来源服剧本", "timestamp": "时间戳",
+    "account": "玩家账号", "user_id": "玩家 ID", "shutdown_mode": "关服方式", "clear_mode": "开服时间处理方式",
+    "label": "环境名称", "patch_file": "补丁文件", "patch_name": "补丁名称", "patch_type": "补丁侧别",
+    "patch_recovery_mode": "备份或恢复方式", "field": "配置字段", "table": "配置表", "table2": "第二张配置表",
+    "value": "设置值", "scope": "环境范围", "operation": "操作类型", "preview_mode": "预检类型",
+    "change_id": "变更单号", "signature": "确认凭据",
+}
+_LITERAL_LABELS = {
+    "--formal-open-time": "正式开服时间", "--also": "追加来源服", "--backup": "备份原配置", "yes": "是",
+    "--server-id": "指定服号", "--servers": "指定服号列表", "-s": "指定服号", "--label": "环境名称",
+    "--profile": "日志档案", "startup_errors": "启动错误", "--max-lines": "最多行数", "noz": "仅启动游戏服务",
+    "ctime": "当前时间", "ssinfo": "按剧本查询", "ssnum": "账号历史赛季", "4": "海外集群 4",
+    "k": "开启调试面板", "re": "切换发布模式", "op": "外部体验开服", "-ck": "检查补丁列表",
+    "-r": "备份或恢复", "-m": "清理缺失项", "-u": "热更补丁", "-d": "删除补丁", "-f": "上传补丁",
+    "-k": "配置字段", "--table": "配置表", "-v": "设置值", "--patch-type": "补丁侧别",
+    "--cleanup-legacy": "清理旧版自动补丁", "--restore-auto": "还原自动热更", "list": "查询连接",
+    "preview-keep": "预检保留连接", "preview-restore": "预检恢复连接", "weeklygvg": "周更 GVG",
+    "preview": "预检改动", "apply": "应用改动",
+}
+
+# Presentation hints for contracts sharing the same section or path. Executable facts
+# (paths, argv, risk, scope) come from the contract block, and examples come from the guide.
+# A missing filter uses all examples from the section; an empty filter means system-only.
+_DISPLAY = {
+    "basic-server-info": ("A", "查询单服基础信息", r"基础信息|当前状态|开服信息|版本和进程|当前剧本|什么剧本"),
+    "basic-server-ctime": ("A", "查询单服当前时间", r"5000.*(?:当前|服务器)时间"),
+    "basic-overseas-cluster-4-ctime": ("A", "查询海外集群 4 当前时间", r"海外集群.*4.*查时"),
+    "basic-scenario-servers-info": ("A", "按剧本查询服务器", r"(?:查询国服|查询海外).*剧本"),
+    "basic-account-season-history": ("A", "查询账号历史赛季", r"账号.*赛季"),
+    "basic-player-season-score": ("A", "查询玩家赛季积分", r"赛季积分"),
+    "shutdown-normal": ("B", "正常关服", None),
+    "shutdown-mode": ("B", "按指定方式关服", r"正常关服"),
+    "start-server": ("C", "启动测试服", r"^启动 \d+ 服$|开 \d+ 服务器"),
+    "start-game-only": ("C", "仅启动游戏服务", r"游戏服务"),
+    "clear-server": ("D", "清档测试服", None),
+    "clear-server-opening-time": ("D", "清档并指定开服时间处理方式", ""),
+    "modify-game-config": ("E", "修改服务器赛季与剧本", r"赛季.*剧本"),
+    "set-formal-open-time": ("E", "设置正式开服时间", r"正式开服时间为"),
+    "check-start-time": ("F", "检查 Debug 开服时间配置", r"^检查"),
+    "set-start-time-current": ("F", "将 Debug 开服时间设为当前时间", r"使用当前"),
+    "set-start-time-timestamp": ("F", "设置指定的 Debug 开服时间", r"^设置.*开服"),
+    "startup-failure-diagnosis": ("G", "检查起服失败原因", None),
+    "single-server-patch-list-check": ("H", "查看单服 Patch 列表", r"查询.*Patch 列表|检查.*patch|核实.*补丁"),
+    "two-server-patch-list-compare": ("H", "对比两服 Patch 列表", r"^对比"),
+    "patch-list-backup-or-restore": ("H", "备份或恢复 Patch 列表", r"^备份|^恢复"),
+    "patch-list-check-and-clean-missing": ("H", "清理缺失的 Patch 条目", r"^清理"),
+    "patch-hot-update": ("H", "执行 Patch 热更", r"^热更"),
+    "patch-delete-item": ("H", "删除指定 Patch", ""),
+    "patch-upload-item": ("H", "上传或更新指定 Patch", ""),
+    "batch-servers-version-query": ("I", "批量查询服务器代码版本", None),
+    "clear-logic-game": ("J", "清理逻辑服数据库", None),
+    "clear-zone": ("K", "清理战区数据库", None),
+    "clear-db": ("L", "清理残留合服数据", None),
+    "enable-gm-panel": ("M", "开启 GM 调试面板", r"^(?:开启|打开).*面板|^关闭.*发布模式"),
+    "disable-gm-panel-enable-publish-mode": ("M", "关闭 GM 面板并切换发布模式", r"^关闭.*面板|^开启.*发布模式"),
+    "start-external-experience-server": ("M", "启动外部体验服", r"外部|public_game"),
+    "merge-single-source-single-target": ("N", "单来源服合入一个目标服", r"^将 5000|^5000 合服"),
+    "merge-single-source-two-targets": ("N", "单来源服合入两个目标服", r"^2010 合服"),
+    "merge-two-sources-single-target": ("N", "两个来源服合入一个目标服", r"^5010"),
+    "stop-combine-tool": ("N2", "关闭来源服上的合服工具", None),
+    "hotfix-threshold-apply": ("O", "免重启热更配置阈值", r"^(?:给|帮我|修改|热更|把|以)"),
+    "hotfix-threshold-apply-multi-table": ("O", "免重启热更多张配置表", ""),
+    "cleanup-legacy-auto-hotfix": ("O", "清理旧版自动热更补丁", r"^清理"),
+    "restore-auto-hotfix": ("O", "还原自动热更配置", r"^还原"),
+    "baye-open-time-check": ("Q", "检查选服开服时间与霸业配置", r"^(?!.*(?:开服时间\s*\d|开服时间应该)).*服"),
+    "baye-open-time-check-with-time": ("Q", "按期望时间核对开服配置", r"开服时间\s*\d|开服时间应该"),
+    "list-cn-gvg-connections": ("R", "查询国服 GVG 连接", r"连接了|关联服"),
+    "preview-cn-gvg-topology": ("R", "预检国服 GVG 启停顺序", r"重启.*GVG"),
+    "apply-cn-gvg-topology": ("R", "应用国服 GVG 启停", ""),
+    "preview-weekly-gvg-keep": ("R", "预检国服 Weekly GVG 保留连接", r"只保留"),
+    "preview-weekly-gvg-restore": ("R", "预检恢复国服 GVG 连接配置", r"恢复 GVG"),
+    "apply-weekly-gvg-config": ("R", "应用国服 Weekly GVG 连接变更", ""),
+    "preview-gmt-server-tab": ("S", "预检 GMT 选服页签修改", None),
+    "apply-gmt-server-tab": ("S", "应用 GMT 选服页签修改", ""),
+}
+_CATEGORY = {
+    **dict.fromkeys(("A", "G", "I", "Q"), "查询诊断"),
+    **dict.fromkeys(("B", "C", "D", "J", "K"), "启停清档"),
+    **dict.fromkeys(("E", "F", "M", "S"), "配置与时间"),
+    **dict.fromkeys(("L", "N", "N2"), "合服管理"),
+    **dict.fromkeys(("H", "O", "R"), "GVG与热更"),
+}
+_MODE = re.compile(r"^### 模式 (\w+)：(.+?)\s*$", re.MULTILINE)
+_PATH = re.compile(r"`(/[^`\s]+)`")
+_EXAMPLE = re.compile(r"`([^`]+)`|「([^」]+)」")
+
+
+def parameter_token(template: str) -> tuple[str, str | None]:
+    variable = template_variable_name(template)
+    if variable is not None:
+        return _VARIABLE_LABELS.get(variable, f"参数 {variable}"), variable
+    return _LITERAL_LABELS.get(template, template), None
+
+
+def capability_title(name: str, fallback: str) -> str:
+    return _DISPLAY[name][1] if name in _DISPLAY else fallback
+
+
+def _examples(section: str, pattern: str | None) -> list[str]:
+    if pattern == "":
+        return []
+    examples = []
+    for line in section.splitlines():
+        # Only scan guide bullets, not execution payloads, paths, or generated mappings.
+        if not line.lstrip().startswith("- "):
+            continue
+        for backtick, quote in _EXAMPLE.findall(line):
+            text = (backtick or quote).strip()
+            if not (5 <= len(text) <= 160 and re.search(r"[\u4e00-\u9fff]", text)):
+                continue
+            if text.startswith(("[", "<", "/")) or not re.search(r"\d|国服|海外|GM", text):
+                continue
+            if pattern is not None and not re.search(pattern, text):
+                continue
+            if pattern is None and not re.search(r"匹配|示例|^\s*-\s*例", line):
+                continue
+            if text not in examples:
+                examples.append(text)
+    return examples[:4]
+
+
+def _scope_label(contract: dict[str, Any], mode: str) -> str:
+    scopes = set(contract.get("route_scopes", ()))
+    if scopes == {"overseas"}:
+        return "仅海外"
+    if scopes == {"cn"} or mode in {"Q", "R"}:
+        return "仅国服"
+    if scopes:
+        return "需指定国服或海外"
+    if any(variable == "server_ids" or variable == "server_id" or variable.startswith("server_id_")
+           or variable.endswith("_server_id") for variable in contract["variables"]):
+        return "按服号自动路由"
+    return "当前目录未声明可用区域"
+
+
+def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    guide = catalog["guide"]
+    headings = list(_MODE.finditer(guide))
+    sections = {}
+    modes_by_path = {}
+    for index, match in enumerate(headings):
+        mode, heading = match.groups()
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(guide)
+        section = guide[match.end():end]
+        sections[mode] = (heading.split("（", 1)[0], section)
+        path = _PATH.search(section)
+        if path:
+            modes_by_path.setdefault(path[1], mode)
+
+    cards = []
+    for contract in catalog["contracts"]:
+        name, path, risk = contract["name"], contract["path"], contract["risk"]
+        script = PurePosixPath(path).name
+        mode, _, pattern = _DISPLAY.get(name, (modes_by_path.get(path, ""), "", None))
+        heading, section = sections.get(mode, (f"调用 {script}", ""))
+        title = capability_title(name, heading)
+        purpose = re.search(r"\*\*用途\*\*：([^\n。]+)", section)
+        summary = purpose[1].strip() if purpose and title == heading else title
+        # Shared sections describe several actions. Use contract-specific wording when the
+        # section-level purpose would also describe unrelated operations.
+        examples = _examples(section, pattern)
+        if name == "basic-overseas-cluster-4-ctime" and "海外集群 `4` 的查时" in section:
+            examples = ["查询海外集群 4 当前时间"]
+        if name in {"apply-cn-gvg-topology", "apply-weekly-gvg-config", "apply-gmt-server-tab"}:
+            summary = f"{title}，由系统根据群内确认结果生成。"
+        elif summary == title:
+            summary = f"{title}。"
+        tokens = [{"text": script, "label": "脚本", "is_var": False}]
+        for arg in contract["args"]:
+            label, variable = parameter_token(arg)
+            tokens.append({"text": label if variable else arg, "label": label, "is_var": variable is not None})
+        cards.append({
+            "contract_name": name, "title": title, "category": _CATEGORY.get(mode, "其他"),
+            "risk": risk, "risk_label": "只读" if risk == "read" else "写操作需确认",
+            "scope_label": _scope_label(contract, mode), "summary": summary,
+            "examples": examples, "command_tokens": tokens, "path": path,
+        })
+    return cards

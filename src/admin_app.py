@@ -29,6 +29,7 @@ from .threshold_page import THRESHOLDS_HTML
 from .routes_page import ROUTES_HTML
 from .ops_config_admin import create_ops_config_router
 from .ops_config_drafts import OpsConfigDraftStore
+from .ops_config_simulator import OpsConfigSimulator
 from .execution_routes import ExecutionRouteStore, RouteError
 from . import qa_excel
 from .team_kb_reviews import REVIEW_PENDING, REVIEW_STATUSES, ReviewError, TeamKbReviewStore
@@ -96,10 +97,11 @@ def create_admin_app(
     team_kb_model_broker: Any | None = None,
     ops_config_drafts: OpsConfigDraftStore | None = None,
     ops_config_editor_email: str = "",
+    ops_config_simulator: OpsConfigSimulator | None = None,
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
     if ops_config_drafts is not None:
-        app.include_router(create_ops_config_router(ops_config_drafts, ops_config_editor_email))
+        app.include_router(create_ops_config_router(ops_config_drafts, ops_config_editor_email, ops_config_simulator))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Any:
@@ -129,6 +131,13 @@ def create_admin_app(
         if request.method not in {"GET", "HEAD"} and request.headers.get("x-admin-request") != "1":
             return PlainTextResponse("missing admin header", status_code=403)
         return await call_next(request)
+
+    @app.middleware("http")
+    async def prevent_simulation_caching(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.url.path.rstrip("/") == "/api/ops-config/simulate":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:

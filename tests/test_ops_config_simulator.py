@@ -1,0 +1,144 @@
+import json
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.admin_app import create_admin_app
+from src.config import MuliuConfig
+from src.execution_report import ExecutionReportStore
+from src.feishu_client import FeishuClient
+from src.message_jobs import MessageJobStore
+from src.muliu_executor import MuliuExecutor, MuliuHttpClient
+from src.muliu_firewall import MuliuFirewall
+from src.muliu_planner import MuliuPlanner
+from src.muliu_routing import MuliuPlanRouteResolver, MuliuRoutingError
+from src.muliu_script_catalog import MuliuScriptCatalog
+from src.ops_config_drafts import OpsConfigDraftStore
+from src.ops_config_simulator import OpsConfigSimulator
+from test_ops_config_drafts import CONFIG, CSRF, EDITOR, TestAccessVerifier, _headers, configuration
+
+URL = '/api/ops-config/simulate'
+ROOT = '/home/serverGeneralScript'
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    catalog = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md')
+    contracts = catalog.read_call_contracts()
+    planner = MuliuPlanner(None, catalog, 10, plan_repair_attempts=0)
+    answer = AsyncMock()
+    monkeypatch.setattr(planner, '_generate', answer)
+    firewall = MuliuFirewall(MuliuConfig(script_root=ROOT), contracts)
+    env = CONFIG / 'server_environments.json'
+    routes = MuliuPlanRouteResolver(str(env), contracts)
+    db = tmp_path / 'sandbox.sqlite3'
+    report = ExecutionReportStore(db)
+    report.initialize()
+    drafts = OpsConfigDraftStore(db, env.read_text(encoding='utf-8'), catalog.read())
+    drafts.initialize()
+    before = drafts.state()
+    forbidden = Mock(side_effect=AssertionError('sandbox reached a side-effect boundary'))
+    for cls, methods in [(MuliuExecutor, ['execute_plan']), (MuliuHttpClient, ['execute_step', 'save_arguments', 'execute_task']),
+                         (MessageJobStore, ['create_if_new', 'queue_for_worker', 'queue_read_query_for_worker']),
+                         (FeishuClient, ['reply_card', 'reply_text', 'update_card']), (OpsConfigDraftStore, ['save'])]:
+        for method in methods:
+            monkeypatch.setattr(cls, method, forbidden)
+    app = create_admin_app(report, access_verifier=TestAccessVerifier(), ops_config_drafts=drafts,
+                           ops_config_editor_email=EDITOR, ops_config_simulator=OpsConfigSimulator(planner, contracts, firewall, routes))
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        yield client, answer, routes
+    forbidden.assert_not_called()
+    assert drafts.state() == before
+
+
+def step(script, *args):
+    return dict(path=f'{ROOT}/{script}', args=args, description='模拟步骤')
+
+
+def run(sandbox, kind, steps):
+    client, answer, _ = sandbox
+    answer.return_value = json.dumps(dict(kind=kind, steps=steps, summary='测试'), ensure_ascii=False)
+    response = client.post(URL, json={'text': '测试'}, headers=_headers('viewer'))
+    assert response.status_code == 200
+    assert response.headers['cache-control'] == 'no-store'
+    return response.json()
+
+
+def test_read_operation(sandbox):
+    result = run(sandbox, 'operation', [step('basic_info.sh', '2010')])
+    assert result['kind'] == 'operation' and result['read_only'] is True
+    assert result['route']['region'] == 'cn'
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+
+
+def test_write_operation(sandbox):
+    result = run(sandbox, 'operation', [step('starttime', '2010', '2026-11-07T10:00', '--backup', 'yes'),
+                                        step('exc_server_merge.sh', '2010', '2018', '2016', '1', '3001')])
+    assert result['kind'] == 'operation' and result['read_only'] is False
+    clock, merge = result['steps']
+    assert clock['args'][1] == '1794016800'
+    assert '10:00' in clock['parameters'][1]['note']
+    assert [p['label'] for p in merge['parameters']] == ['来源服', '第一目标服', '第二目标服', '赛季', '剧本']
+
+
+@pytest.mark.parametrize('kind', ['clarify', 'reject'])
+def test_no_operation(sandbox, kind):
+    result = run(sandbox, kind, [])
+    assert result['kind'] == kind and result['steps'] == []
+    assert [c['status'] for c in result['checks']] == ['pass'] + ['skip'] * 4
+
+
+@pytest.mark.parametrize('gate', ['planner', 'firewall', 'route'])
+def test_rejected_gate(sandbox, monkeypatch, gate):
+    _, answer, routes = sandbox
+    if gate == 'planner':
+        answer.side_effect = lambda *_: 'invalid JSON'
+    elif gate == 'route':
+        monkeypatch.setattr(routes, 'resolve', Mock(side_effect=MuliuRoutingError('未知路由区域')))
+    else:
+        monkeypatch.setattr(MuliuFirewall, '_validate_path', reject_path)
+    result = run(sandbox, 'operation', [step('basic_info.sh', '2010')])
+    index = {'planner': 0, 'firewall': 2, 'route': 3}[gate]
+    assert result['kind'] == 'error'
+    assert [c['status'] for c in result['checks']] == ['pass'] * index + ['fail'] + ['skip'] * (4 - index)
+
+
+def reject_path(*_):
+    from src.muliu_firewall import MuliuFirewallError
+    raise MuliuFirewallError('路径被拒绝')
+
+
+@pytest.mark.parametrize(('status', 'headers', 'body'), [
+    (403, {}, {'json': {'text': '查询'}}), (403, _headers('invalid'), {'json': {'text': '查询'}}),
+    (415, CSRF, {'content': 'text'}), (400, CSRF, {'json': {'text': ' '}}),
+    (400, CSRF, {'json': {'text': 'a' * 1001}}), (400, CSRF, {'json': {'text': 'a' * 17000}}),
+    (400, {**CSRF, 'content-type': 'application/json'}, {'content': '{'}),
+    (503, _headers('viewer'), {'json': {'text': '查询'}}),
+])
+def test_http_errors(configuration, status, headers, body):
+    client, _ = configuration
+    response = client.post(URL, headers=headers, **body)
+    assert response.status_code == status
+    assert response.headers['cache-control'] == 'no-store'
+
+
+def test_catalog_and_page(configuration):
+    client, store = configuration
+    response = client.get('/api/ops-config', headers=_headers('owner'))
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    state = response.json()
+    for key, value in store.state().items():
+        assert state[key] == value
+    assert state['can_edit'] is True and state['simulator_enabled'] is False
+    contracts = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md').read_call_contracts().contracts
+    cards = state['capabilities']
+    assert [c['contract_name'] for c in cards] == [c.name for c in contracts]
+    for card, contract in zip(cards, contracts):
+        assert (card['path'], card['risk']) == (contract.path, contract.risk)
+        assert len(card['command_tokens']) == 1 + len(contract.args)
+        assert all(card[key] for key in ('title', 'category', 'summary', 'scope_label', 'risk_label'))
+    page = client.get('/ops-config')
+    assert page.status_code == 200 and page.headers['cache-control'] == 'no-store'
+    assert '在线试跑沙箱' in page.text and '人话能力目录' in page.text
+    assert '<details class="panel advanced" id="advanced-config">' in page.text

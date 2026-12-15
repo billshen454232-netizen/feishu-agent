@@ -25,6 +25,7 @@ from .conversation_log import ConversationLog
 from .access_auth import CloudflareAccessVerifier
 from .admin_app import AdminServer, create_admin_app
 from .ops_config_drafts import OpsConfigDraftStore
+from .ops_config_simulator import OpsConfigSimulator
 from .clear_notifier import ClearNotifier
 from .plan_board import PlanStore
 from .hotfix_thresholds import HotfixPlannerCatalog, ThresholdStore
@@ -241,6 +242,20 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     ops_config_drafts = drafts
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.error("ops configuration drafts disabled; initialization failed (%s)", type(exc).__name__)
+            ops_config_simulator = None
+            if ops_config_drafts is not None:
+                # Admin requests run on a separate event loop and need their own HTTP connections.
+                admin_planning_client = SwitchableAIClient(create_ai_client(config.ai_for("planning")))
+                ai_targets["planning"].append(admin_planning_client)
+                admin_planner = MuliuPlanner(
+                    ai_client=admin_planning_client,
+                    script_catalog=script_catalog,
+                    max_steps=config.muliu.max_steps,
+                    plan_expander=threshold_store.expand_plan,
+                )
+                ops_config_simulator = OpsConfigSimulator(
+                    admin_planner, executable_contracts, muliu_firewall, route_resolver,
+                )
             gateway_ai_ctrl = (
                 _GatewayAIController(config_path, ai_targets)
                 if config.runtime.role == "gateway" and Path(config_path).is_file()
@@ -263,6 +278,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     team_kb_model_broker=team_kb_model_broker,
                     ops_config_drafts=ops_config_drafts,
                     ops_config_editor_email=config.admin.ops_config_editor_email,
+                    ops_config_simulator=ops_config_simulator,
                 ),
                 port=config.admin.port,
             )
