@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.muliu_plan import MuliuPlan, MuliuStep
+from src.muliu_routing import MuliuPlanRouteResolver
 from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
 
 
@@ -346,6 +347,33 @@ def test_production_catalog_accepts_scenario_lookup_for_the_explicit_range(route
             route_scope=route_scope,
         )
     )
+
+
+def test_overseas_cluster_4_time_query_resolves_to_overseas():
+    config_dir = Path(__file__).parents[1] / "config"
+    contracts = MuliuScriptCatalog(config_dir / "muliu_script_catalog.md").read_call_contracts()
+    plan = make_plan("/home/serverGeneralScript/basic_info.sh", ["4", "ctime"], route_scope="overseas")
+
+    assert contracts.is_read_only(plan)
+    resolver = MuliuPlanRouteResolver(str(config_dir / "server_environments.json"), contracts)
+    assert resolver.resolve(plan).region == "overseas"
+
+
+@pytest.mark.parametrize(
+    ("path", "args", "scope"),
+    [
+        ("basic_info.sh", ["4", "ctime"], None),
+        ("basic_info.sh", ["4", "ctime"], "cn"),
+        ("basic_info.sh", ["5", "ctime"], "overseas"),
+        ("basic_info.sh", ["4"], "overseas"),
+        ("starttime", ["4", "ctime", "--backup", "yes"], "overseas"),
+    ],
+)
+def test_overseas_cluster_4_registration_is_only_for_explicit_read_only_time_query(path, args, scope):
+    catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+    contracts = MuliuScriptCatalog(catalog_path).read_call_contracts()
+    with pytest.raises(MuliuCallContractError):
+        contracts.validate(make_plan(f"/home/serverGeneralScript/{path}", args, route_scope=scope))
 
 
 def test_production_catalog_extracts_batch_server_ids_without_using_label_numbers():

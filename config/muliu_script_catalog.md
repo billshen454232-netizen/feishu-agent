@@ -32,6 +32,7 @@
     - 匹配：`查询 6001 服基础信息`、`查看 6001 服务器当前状态`、`查看 6001 服开服信息`、`检查 6001 服版本和进程`、`查询 6000 服当前剧本`、`6000 服现在是什么剧本`。
   - **A2. 单服当前时间**：`["<server_id>", "ctime"]`
     - 匹配：`查询 5000 服当前时间`、`查看 5000 服服务器时间`。
+    - 海外集群 `4` 的查时使用固定参数 `["4", "ctime"]`。用户明确指定海外时，在根对象设置 `route_scope:"overseas"`，作为单步只读查询。只说「4」时先澄清环境。此固定参数不属于 `<server_id>`。
   - **A3. 按剧本反查指定范围的所有服务器**：`["ssinfo", "<scenario>"]`
     - 匹配：`查询国服所有剧本为 1000 的服务器`、`查询海外所有剧本为 1000 的服务器`、`查询国服有哪些 1000 剧本服务器`、`查询海外有哪些 1000 剧本服务器`。
     - 计划必须额外使用根字段 `route_scope:"cn"` 或 `route_scope:"overseas"`，由对应 Worker 的私有 Muliu profile 执行；脚本参数始终只有 `ssinfo` 和剧本号，绝不能添加“国服”或“海外”参数。未指定范围时必须要求补充。
@@ -436,6 +437,15 @@
       },
       "runner": "bash",
       "risk": "read"
+    },
+    {
+      "name": "basic-overseas-cluster-4-ctime",
+      "path": "/home/serverGeneralScript/basic_info.sh",
+      "args": ["4", "ctime"],
+      "variables": {},
+      "runner": "bash",
+      "risk": "read",
+      "route_scopes": ["overseas"]
     },
     {
       "name": "basic-scenario-servers-info",
