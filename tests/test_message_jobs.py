@@ -6,6 +6,22 @@ import pytest
 from src.message_jobs import MessageJobStore
 
 
+def test_job_store_wal_reader_does_not_block_writer_and_releases_files(tmp_path):
+    path = tmp_path / "jobs.sqlite3"
+    store = MessageJobStore(path)
+    store.initialize()
+    with store._connect() as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM message_jobs").fetchone()[0] == 0
+        store.create_if_new("mid", "evt", "chat", "user", "hello")
+        assert reader.execute("SELECT COUNT(*) FROM message_jobs").fetchone()[0] == 0
+    assert store.get("mid").status == "queued"
+    path.unlink()
+    assert not list(tmp_path.glob("jobs.sqlite3-*"))
+
+
 def test_create_if_new_persists_queued_job(tmp_path):
     store = MessageJobStore(tmp_path / "jobs.sqlite3")
     store.initialize()

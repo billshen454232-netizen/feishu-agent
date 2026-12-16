@@ -159,6 +159,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         ai_client=ai_client,
         feishu_client=feishu_client,
         queue=job_queue,
+        max_concurrent=config.job_queue.max_concurrent,
         operation_planner=operation_planner,
         muliu_firewall=muliu_firewall,
         muliu_executor=muliu_executor,

@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -28,6 +29,25 @@ async def test_get_tenant_access_token_fetches_and_caches_token():
     assert first == "tenant-token"
     assert second == "tenant-token"
     assert calls == ["https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"]
+
+
+@pytest.mark.asyncio
+async def test_token_refresh_is_single_flight_on_cold_start_and_expiry():
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)  # Let all callers observe the cache miss.
+        return httpx.Response(200, json={"code": 0, "tenant_access_token": f"token-{calls}"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = FeishuClient(FeishuConfig(app_id="app", app_secret="secret"), http_client=http)
+        for wave in (1, 2):
+            client._tenant_token_expires_at = 0
+            tokens = await asyncio.gather(*(client.get_tenant_access_token() for _ in range(12)))
+            assert calls == wave
+            assert tokens == [f"token-{wave}"] * 12
 
 
 @pytest.mark.asyncio

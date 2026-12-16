@@ -25,6 +25,8 @@ def _require_positive_number(value: float, label: str) -> float:
 
 
 def _require_positive_integer(value: int, label: str) -> int:
+    if type(value) is not int:
+        raise ConfigError("{} 必须是正整数".format(label))
     if value <= 0:
         raise ConfigError("{} 必须大于 0".format(label))
     return value
@@ -108,6 +110,7 @@ class JobQueueConfig:
     enabled: bool = True
     database_path: str = "data/feishu_bot.sqlite3"
     recovery_window_seconds: int = 600
+    max_concurrent: int = 4
 
 
 @dataclass(frozen=True)
@@ -782,6 +785,10 @@ def load_config(path: str | Path = "config/config.json") -> AppConfig:
             recovery_window_seconds=_require_positive_integer(
                 int(job_queue_raw.get("recovery_window_seconds", 600)) if isinstance(job_queue_raw, dict) else 600,
                 "job_queue.recovery_window_seconds",
+            ),
+            max_concurrent=_require_positive_integer(
+                job_queue_raw.get("max_concurrent", 4) if isinstance(job_queue_raw, dict) else 4,
+                "job_queue.max_concurrent",
             ),
         ),
         runtime=runtime,

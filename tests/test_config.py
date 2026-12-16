@@ -193,6 +193,7 @@ def test_job_queue_defaults(tmp_path):
     assert config.job_queue.enabled is True
     assert config.job_queue.database_path == "data/feishu_bot.sqlite3"
     assert config.job_queue.recovery_window_seconds == 600
+    assert config.job_queue.max_concurrent == 4
 
 
 def test_job_queue_custom_values(tmp_path):
@@ -200,7 +201,8 @@ def test_job_queue_custom_values(tmp_path):
     config_path.write_text(json.dumps({
         "feishu": {"app_id": "app", "app_secret": "secret"},
         "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
-        "job_queue": {"enabled": False, "database_path": "tmp/jobs.sqlite3", "recovery_window_seconds": 120},
+        "job_queue": {"enabled": False, "database_path": "tmp/jobs.sqlite3", "recovery_window_seconds": 120,
+                      "max_concurrent": 1},
     }), encoding="utf-8")
 
     config = load_config(config_path)
@@ -208,6 +210,19 @@ def test_job_queue_custom_values(tmp_path):
     assert config.job_queue.enabled is False
     assert config.job_queue.database_path == "tmp/jobs.sqlite3"
     assert config.job_queue.recovery_window_seconds == 120
+    assert config.job_queue.max_concurrent == 1
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 1.5, True, "2", None])
+def test_job_queue_rejects_invalid_concurrency(tmp_path, invalid):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({
+        "feishu": {"app_id": "app", "app_secret": "secret"},
+        "ai": {"provider": "openai_compatible", "base_url": "https://api.example.com/v1", "api_key": "key", "model": "m"},
+        "job_queue": {"max_concurrent": invalid},
+    }), encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"job_queue\.max_concurrent"):
+        load_config(path)
 
 
 def test_gateway_requires_only_worker_token_beyond_normal_gateway_config(tmp_path):

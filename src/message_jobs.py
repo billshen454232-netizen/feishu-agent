@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -57,6 +59,9 @@ class MessageJobStore:
     def initialize(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            # WAL persists for all stores sharing this file. In-memory databases keep their own journal.
+            if str(self.database_path) != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS message_jobs (
@@ -182,8 +187,15 @@ class MessageJobStore:
             ).fetchone()
         return self._row_to_job(row) if row else None
 
-    def mark_processing(self, message_id: str, now: int | None = None) -> None:
-        self._update_status(message_id, "processing", self._now(now))
+    def mark_processing(self, message_id: str, now: int | None = None) -> bool:
+        # Processing is recoverable after restart. Never reopen a plan already handed to a Worker.
+        with self._connect() as conn:
+            updated = conn.execute(
+                "UPDATE message_jobs SET status = 'processing', updated_at = ? "
+                "WHERE message_id = ? AND status IN ('queued', 'processing')",
+                (self._now(now), message_id),
+            )
+            return updated.rowcount == 1
 
     def mark_submission_in_progress(self, message_id: str, now: int | None = None) -> None:
         """Record that a confirmed request is being submitted to Muliu."""
@@ -375,46 +387,46 @@ class MessageJobStore:
     def mark_done(self, message_id: str, now: int | None = None) -> None:
         self._update_status(message_id, "done", self._now(now))
 
+    def find_text_confirmation(
+        self, chat_id: str, confirmation_token: str, max_age_seconds: int, now: int | None = None,
+    ) -> MessageJob | None:
+        """Resolve a legacy text token without claiming it while it waits for its owner's lane."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM message_jobs
+                WHERE chat_id = ? AND confirmation_token = ? AND confirmation_method = 'text'
+                      AND status = 'awaiting_confirmation' AND created_at >= ?
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                (chat_id, confirmation_token, self._now(now) - max_age_seconds),
+            ).fetchone()
+        return self._row_to_job(row) if row else None
+
     def claim_confirmation(
         self,
         chat_id: str,
         confirmation_token: str,
         max_age_seconds: int,
         now: int | None = None,
+        *,
+        expected_message_id: str | None = None,
     ) -> MessageJob | None:
-        """Atomically claim one pending plan, preventing duplicate confirmations."""
+        """Recheck the selected plan at dispatch. A repeated token must not switch owners."""
         timestamp = self._now(now)
-        minimum_created_at = timestamp - max_age_seconds
+        job = self.find_text_confirmation(chat_id, confirmation_token, max_age_seconds, timestamp)
+        if job is None or (expected_message_id is not None and job.message_id != expected_message_id):
+            return None
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT message_id, event_id, chat_id, chat_type, user_id, text,
-                       status, attempts, created_at, updated_at, last_error,
-                       plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
-                FROM message_jobs
-                WHERE chat_id = ? AND confirmation_token = ?
-                      AND confirmation_method = 'text'
-                      AND status = 'awaiting_confirmation' AND created_at >= ?
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (chat_id, confirmation_token, minimum_created_at),
-            ).fetchone()
-            if row is None:
-                return None
             updated = conn.execute(
                 """
-                UPDATE message_jobs
-                SET status = 'confirmed', updated_at = ?
-                WHERE message_id = ? AND status = 'awaiting_confirmation'
+                UPDATE message_jobs SET status = 'confirmed', updated_at = ?
+                WHERE message_id = ? AND status = 'awaiting_confirmation' AND chat_id = ?
+                      AND confirmation_token = ? AND confirmation_method = 'text' AND created_at >= ?
                 """,
-                (timestamp, row["message_id"]),
+                (timestamp, job.message_id, chat_id, confirmation_token, timestamp - max_age_seconds),
             )
-            if updated.rowcount != 1:
-                return None
-            conn.commit()
-        return self._row_to_job(row)
+            return job if updated.rowcount == 1 else None
 
     def claim_card_confirmation(
         self,
@@ -694,7 +706,7 @@ class MessageJobStore:
                        include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
                 FROM message_jobs
                 WHERE status IN ('queued', 'processing') AND created_at >= ?
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, rowid ASC
                 """,
                 (minimum_created_at,),
             ).fetchall()
@@ -744,10 +756,13 @@ class MessageJobStore:
             )
             conn.commit()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.database_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # timeout sets SQLite's per-connection busy_timeout. The connection context alone
+        # commits/rolls back but leaves the file and WAL handles open until collection.
+        with closing(sqlite3.connect(self.database_path, timeout=10.0)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     @staticmethod
     def _now(now: int | None) -> int:

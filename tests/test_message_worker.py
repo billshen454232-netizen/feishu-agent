@@ -750,6 +750,201 @@ async def test_interrupted_interpretation_is_recovered_on_start(tmp_path):
     assert len(report_store.list_patterns("candidate")) == 1
 
 
+def _lane_processor(tmp_path, limit=2):
+    store = MessageJobStore(tmp_path / "lanes.sqlite3")
+    store.initialize()
+    queue = MessageJobQueue()
+    processor = MessageJobProcessor(make_config(), store, ConversationStore(4), FakeAIClient(),
+                                    FakeFeishuClient(), queue=queue, max_concurrent=limit)
+    return processor, store, queue
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat,user", [("other", "a"), ("group", "b")])
+async def test_slow_lane_uses_only_one_slot_and_preserves_user_history(tmp_path, chat, user):
+    processor, store, queue = _lane_processor(tmp_path)
+    started, release, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def generate(history, text):
+        calls.append((text, history))
+        if text == "a0":
+            started.set()
+            await release.wait()
+        return text
+
+    async def reply(message_id, text):
+        if message_id == "fast":
+            answered.set()
+
+    processor._ai_client.generate = generate
+    processor._feishu_client.reply_text = reply
+    for i in range(5):
+        mid = f"a{i}"
+        store.create_if_new(mid, mid, "group", "a", mid, chat_type="group",
+                            thread_id=f"t{i}" if i else "", root_id="a0" if i else "")
+        await queue.enqueue(mid)
+    store.create_if_new("fast", "evt", chat, user, "fast", chat_type="group")
+    processor.start()
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        await queue.enqueue("fast")
+        await asyncio.wait_for(answered.wait(), 5)
+        assert store.get("fast").status == "done"
+        assert calls == [("a0", []), ("fast", [])]
+        release.set()
+        await asyncio.wait_for(queue._queue.join(), 5)
+        assert [text for text, _ in calls] == ["a0", "fast", "a1", "a2", "a3", "a4"]
+        assert calls[2][1] == [{"role": "user", "content": "a0"}, {"role": "assistant", "content": "a0"}]
+        assert not processor._pending_by_lane and not processor._in_flight_message_ids
+    finally:
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_ready_lanes_rotate_after_failure_and_skip_duplicates(tmp_path, caplog):
+    processor, store, queue = _lane_processor(tmp_path, limit=1)
+    calls = []
+
+    async def process(mid):
+        calls.append(mid)
+        if mid == "a1":
+            raise RuntimeError("unexpected item error")
+
+    processor.process_one = process
+    for mid in ("a1", "a1", "a2", "a3", "b1", "b2", "c1"):
+        store.create_if_new(mid, mid, "chat", mid[0], mid)
+        await queue.enqueue(mid)
+    processor.start()
+    try:
+        await asyncio.wait_for(queue._queue.join(), 5)
+        assert calls == ["a1", "b1", "c1", "a2", "b2", "a3"]
+        assert "unexpected item error" in caplog.text
+        assert not processor._task.done()
+    finally:
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_insert_order_without_reopening_worker_or_completed_jobs(tmp_path):
+    processor, store, queue = _lane_processor(tmp_path)
+    for mid in ("z", "a", "worker"):
+        store.create_if_new(mid, mid, "chat", "", mid, now=100)
+    store.mark_processing("z", now=100)
+    store.mark_processing("worker", now=100)
+    assert store.queue_read_query_for_worker("worker", "{}", "cn")
+    for job in store.list_recoverable_unfinished(100, 60):
+        await queue.enqueue(job.message_id)
+        await queue.enqueue(job.message_id)
+    processor.start()
+    try:
+        await asyncio.wait_for(queue._queue.join(), 5)
+        await queue.enqueue("worker")
+        await queue.enqueue("z")
+        await asyncio.wait_for(queue._queue.join(), 5)
+        assert processor._feishu_client.replies == [("z", "AI:z"), ("a", "AI:a")]
+        assert store.get("worker").status == "queued_for_worker"
+    finally:
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_text_confirmation_waits_for_owner_and_cannot_switch_to_older_token(tmp_path):
+    processor, store, queue = _lane_processor(tmp_path)
+    for mid, owner in (("older", "b"), ("current", "a")):
+        store.create_if_new(mid, mid, "group", owner, mid)
+        store.mark_awaiting_confirmation(mid, "{}", "prompt", "ABC123")
+    store.create_if_new("slow", "evt", "group", "a", "slow")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def process(mid):
+        started.set()
+        await release.wait()
+
+    processor.process_one = process
+    processor._start_claimed_confirmation = AsyncMock()
+    await queue.enqueue("slow")
+    for mid in ("confirm1", "confirm2"):
+        await queue.enqueue_confirmation(mid, "group", "ABC123")
+    processor.start()
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert store.get("current").status == "awaiting_confirmation"
+        release.set()
+        await asyncio.wait_for(queue._queue.join(), 5)
+        processor._start_claimed_confirmation.assert_awaited_once()
+        assert store.get("current").status == "confirmed"
+        assert store.get("older").status == "awaiting_confirmation"
+    finally:
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_active_lanes_and_closes_background_admission(tmp_path):
+    processor, store, queue = _lane_processor(tmp_path)
+    entered = asyncio.Event()
+    running, cancelled = set(), set()
+    late = AsyncMock()
+
+    async def process(mid):
+        running.add(mid)
+        if len(running) == 2:
+            entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.add(mid)
+            processor._schedule_background(late())
+            processor._schedule_interpretation(mid)
+
+    processor.process_one = process
+    for mid in ("a1", "a2", "b1", "c1"):
+        store.create_if_new(mid, mid, "chat", mid[0], mid)
+        await queue.enqueue(mid)
+    processor.start()
+    for tasks in (processor._operation_tasks, processor._interpretation_tasks, processor._background_tasks):
+        processor._schedule_background(asyncio.Event().wait(), tasks)
+    await asyncio.wait_for(entered.wait(), 5)
+    owned = [processor._task, *processor._active_lanes.values(), *processor._operation_tasks,
+             *processor._interpretation_tasks, *processor._background_tasks]
+    await asyncio.wait_for(processor.stop(), 5)
+    await asyncio.wait_for(queue._queue.join(), 5)
+    assert cancelled == running == {"a1", "b1"}
+    assert all(task.cancelled() for task in owned)
+    late.assert_not_awaited()
+    assert not processor._active_lanes and not processor._ready_lanes and not processor._pending_by_lane
+    assert not processor._operation_tasks and not processor._interpretation_tasks and not processor._background_tasks
+    assert not processor._in_flight_message_ids
+
+
+@pytest.mark.asyncio
+async def test_stop_before_dispatched_task_starts_balances_queue(tmp_path):
+    processor, store, queue = _lane_processor(tmp_path)
+    store.create_if_new("m", "evt", "chat", "u", "hello")
+    await queue.enqueue("m")
+    processor.start()
+    await asyncio.sleep(0)  # pump dispatched, but the child hasn't run yet
+    assert processor._active_lanes
+    await processor.stop()
+    await asyncio.wait_for(queue._queue.join(), 5)
+    assert not processor._active_lanes and store.get("m").status == "queued"
+
+
+@pytest.mark.asyncio
+async def test_member_lookup_waits_for_same_chat_refresh(tmp_path):
+    processor, _, _ = _lane_processor(tmp_path)
+
+    async def members(chat_id):
+        await asyncio.sleep(0)
+        return {"a": "甲", "b": "乙"}
+
+    lister = processor._feishu_client.list_chat_member_names = AsyncMock(side_effect=members)
+    assert await asyncio.gather(processor._member_name("group", "a"),
+                                processor._member_name("group", "b")) == ["甲", "乙"]
+    lister.assert_awaited_once_with("group")
+    assert not processor._member_locks
+
+
 @pytest.mark.asyncio
 async def test_queue_puts_and_gets_request_items():
     queue = MessageJobQueue()

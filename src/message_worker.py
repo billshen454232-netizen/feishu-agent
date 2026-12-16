@@ -6,9 +6,12 @@ import logging
 import re
 import secrets
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any
+from weakref import WeakValueDictionary
 
 from .ai_client import AIClient, generate_with_provenance
 from .config import AppConfig
@@ -207,8 +210,11 @@ class MessageJobQueue:
         self._queue.task_done()
 
 
+_LaneKey = tuple[str, str]
+
+
 class MessageJobProcessor:
-    """Process one Feishu message at a time.
+    """Process independent chat/user lanes concurrently, one message at a time per lane.
 
     Operation mode is intentionally confirmation-based: a natural-language request
     creates a stored plan and replies with a per-request confirmation token. Muliu
@@ -239,7 +245,10 @@ class MessageJobProcessor:
         team_kb_questions: Any | None = None,
         blocked_guidance_ai_client: AIClient | None = None,
         blocked_guidance_timeout_seconds: float = 30.0,
+        max_concurrent: int = 4,
     ) -> None:
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            raise ValueError("max_concurrent must be a positive integer")
         self._config = config
         # Questions for the intranet team knowledge base wait here until the team-kb service answers (design §5).
         self._team_kb_questions = team_kb_questions
@@ -260,6 +269,11 @@ class MessageJobProcessor:
         self._intent_router = intent_router
         self._conversation_log = conversation_log
         self._task: asyncio.Task[None] | None = None
+        self._max_concurrent = max_concurrent
+        self._pending_by_lane: dict[_LaneKey, deque[tuple[QueueItem, str | None]]] = {}
+        self._ready_lanes: deque[_LaneKey] = deque()
+        self._active_lanes: dict[_LaneKey, asyncio.Task[None]] = {}
+        self._in_flight_message_ids: set[str] = set()
         self._operation_tasks: set[asyncio.Task[None]] = set()
         self._report_store = report_store
         # Result readings may use a stronger pool than chat (ai.routing.interpretation).
@@ -268,9 +282,11 @@ class MessageJobProcessor:
         self._blocked_guidance_timeout_seconds = blocked_guidance_timeout_seconds
         self._interpretation_tasks: set[asyncio.Task[None]] = set()
         self._interpretation_semaphore: asyncio.Semaphore | None = None
-        # Requester display names (open_id -> name), filled from chat member lists.
-        self._member_names: dict[str, str] = {}
-        self._member_lookup_at: dict[str, float] = {}
+        # Feedback callbacks also read this open_id cache synchronously. Only current
+        # readers/waiters retain a chat lock, including while the lookup is in flight.
+        self._member_names: OrderedDict[str, str] = OrderedDict()
+        self._member_lookup_at: OrderedDict[str, float] = OrderedDict()
+        self._member_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._clear_notifier = clear_notifier
         self._qa_service = qa_service or QaService(
@@ -283,24 +299,30 @@ class MessageJobProcessor:
     def start(self) -> None:
         if self._queue is None:
             raise RuntimeError("Cannot start MessageJobProcessor without a queue")
-        if self._task is None or self._task.done():
+        if self._task is None:
             self._stopping = False
             self._task = asyncio.create_task(self._run())
             self.recover_interpretations()
 
     async def stop(self) -> None:
         self._stopping = True
+        tasks = [*self._active_lanes.values(), *self._operation_tasks,
+                 *self._interpretation_tasks, *self._background_tasks]
         if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        operation_tasks = (*self._operation_tasks, *self._interpretation_tasks, *self._background_tasks)
-        for task in operation_tasks:
+            tasks.append(self._task)
+        for task in tasks:
             task.cancel()
-        if operation_tasks:
-            await asyncio.gather(*operation_tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        # The pump already called get() for these waiting items. Leave durable jobs
+        # queued for startup recovery, and balance each get() exactly once.
+        for pending in self._pending_by_lane.values():
+            for _ in pending:
+                self._queue.task_done()
+        self._pending_by_lane.clear()
+        self._ready_lanes.clear()
+        self._in_flight_message_ids.clear()
+        self._task = None
 
     def is_wiki_only_chat(self, chat_id: str) -> bool:
         return (
@@ -315,7 +337,7 @@ class MessageJobProcessor:
         if job is None:
             logger.warning("job missing message_id=%s", message_id)
             return
-        if job.status in {"done", "failed", "expired", "awaiting_confirmation"}:
+        if job.status not in {"queued", "processing"}:
             logger.warning("job skipped message_id=%s status=%s", message_id, job.status)
             return
 
@@ -323,7 +345,8 @@ class MessageJobProcessor:
         ai_ms = 0
         feishu_reply_ms = 0
         logger.warning("job processing message_id=%s", message_id)
-        self._store.mark_processing(message_id)
+        if not self._store.mark_processing(message_id):
+            return
         self._schedule_background(self._remember_requester_name(job))
 
         try:
@@ -493,14 +516,17 @@ class MessageJobProcessor:
             logger.exception("job failed message_id=%s error=%s", message_id, exc)
             await self._notify_job_failure(message_id, exc)
 
-    async def process_confirmation(self, chat_id: str, confirmation_token: str, message_id: str) -> bool:
+    async def process_confirmation(
+        self, chat_id: str, confirmation_token: str, message_id: str, *, expected_message_id: str | None = None,
+    ) -> bool:
         """Accept a text-confirmed plan and run it outside the shared message queue."""
-        if self.is_wiki_only_chat(chat_id):
+        if self._stopping or self.is_wiki_only_chat(chat_id):
             return False
         pending_job = self._store.claim_confirmation(
             chat_id,
             confirmation_token,
             max_age_seconds=self._config.muliu.confirmation_timeout_seconds,
+            expected_message_id=expected_message_id,
         )
         if pending_job is None:
             return False
@@ -539,6 +565,8 @@ class MessageJobProcessor:
         Feishu's three-second deadline. Muliu execution starts only in a detached
         task after the exact persisted plan has been atomically claimed.
         """
+        if self._stopping:
+            return None
         max_age_seconds = self._config.muliu.confirmation_timeout_seconds
         if action == "cancel_operation":
             pending_job = self._store.cancel_card_confirmation(
@@ -697,6 +725,8 @@ class MessageJobProcessor:
             )
             return False
 
+        if self._stopping:
+            return False
         self._store.mark_submission_in_progress(pending_job.message_id)
         self._notify_clear(
             "clear_executing",
@@ -705,9 +735,9 @@ class MessageJobProcessor:
             pending_job.route_region,
             operator_id=confirmer_id or pending_job.user_id,
         )
-        task = asyncio.create_task(self._execute_confirmed_plan(pending_job, plan, reply_message_id))
-        self._operation_tasks.add(task)
-        task.add_done_callback(self._operation_tasks.discard)
+        self._schedule_background(
+            self._execute_confirmed_plan(pending_job, plan, reply_message_id), self._operation_tasks,
+        )
         return True
 
     async def _execute_confirmed_plan(self, pending_job: Any, plan: MuliuPlan, reply_message_id: str) -> None:
@@ -1071,9 +1101,7 @@ class MessageJobProcessor:
             await asyncio.gather(*tuple(self._interpretation_tasks), return_exceptions=True)
 
     def _schedule_interpretation(self, message_id: str) -> None:
-        task = asyncio.create_task(self._run_interpretation(message_id))
-        self._interpretation_tasks.add(task)
-        task.add_done_callback(self._interpretation_tasks.discard)
+        self._schedule_background(self._run_interpretation(message_id), self._interpretation_tasks)
 
     async def _run_interpretation(self, message_id: str) -> None:
         if self._interpretation_semaphore is None:
@@ -1279,8 +1307,7 @@ class MessageJobProcessor:
             else:
                 reply = "📚 以下回答基于当前执行注册表生成。\n\n{}".format(answer.text)
 
-        self._conversations.append(job.chat_id, "user", job.text)
-        self._conversations.append(job.chat_id, "assistant", reply)
+        self._remember_exchange(job, reply)
         reply_started = time.perf_counter()
         await self._reply_answer(message_id, "📚 脚本资料问答", reply, fallback=reply)
         self._store.mark_done(message_id)
@@ -1316,8 +1343,7 @@ class MessageJobProcessor:
                                      "已审核答案（问答 #{}）\n\n{}".format(exact["archive_id"], exact["answer"]), fallback=reply)
             self._store.mark_done(message_id)
             if self._config.runtime.role != "gateway":
-                self._conversations.append(job.chat_id, "user", job.text)
-                self._conversations.append(job.chat_id, "assistant", reply)
+                self._remember_exchange(job, reply)
             self._record_team_kb_qa(job.message_id, question, exact["answer"], sources={"archives": [exact["archive_id"]]},
                                     model="", elapsed_ms=0, status=QA_REUSED)
             self._append_conversation_log(job, "team_kb", reply, generation=generation)
@@ -1371,10 +1397,9 @@ class MessageJobProcessor:
         job = self._store.get(message_id)
         if job is None:
             return
-        # The Team KB service owns Gateway history. Don't mix it into the legacy chat-wide buffer.
+        # The Team KB service owns Gateway history. Don't mix it into legacy chat history.
         if self._config.runtime.role != "gateway":
-            self._conversations.append(job.chat_id, "user", job.text)
-            self._conversations.append(job.chat_id, "assistant", reply)
+            self._remember_exchange(job, reply)
         self._append_conversation_log(
             job, kind, reply, source_paths=tuple(s.get("path", "") for s in question.get("sources") or []),
         )
@@ -1397,7 +1422,7 @@ class MessageJobProcessor:
             if not user_name:
                 user_name = store.lookup_user_name(user_id)
                 if user_name:
-                    self._member_names[user_id] = user_name
+                    self._cache_member_names({user_id: user_name})
             ok = store.set_feedback(message_id, vote, user_id=user_id, user_name=user_name)
             if ok and vote in ("up", "down"):
                 store.promote_team_kb_feedback(message_id, vote, operator=user_name or user_id)
@@ -1447,23 +1472,37 @@ class MessageJobProcessor:
             return read_capability_context()
         return "当前执行注册表未提供可展示摘要。"
 
+    @staticmethod
+    def _history_key(job: Any) -> str:
+        if not job.chat_id:
+            return job.message_id
+        if job.chat_type == "group" and job.user_id:
+            return json.dumps([job.chat_id, job.user_id])
+        return job.chat_id
+
+    def _remember_exchange(self, job: Any, reply: str) -> None:
+        key = self._history_key(job)
+        self._conversations.append(key, "user", job.text)
+        self._conversations.append(key, "assistant", reply)
+
     async def _process_legacy_chat(self, message_id: str, job: Any) -> tuple[int, int, int, bool]:
         knowledge_started = time.perf_counter()
         ai_user_text, source_paths, local_knowledge_hit = self._build_ai_user_text(job.text)
         knowledge_ms = self._elapsed_ms(knowledge_started)
         ai_ms = 0
+        key = self._history_key(job)
         if ai_user_text is None:
             reply = "📚 本地知识库没有找到与该问题相关的内容。当前已关闭外部/通用知识回答。"
         else:
             ai_started = time.perf_counter()
-            history = self._conversations.get(job.chat_id)
+            history = self._conversations.get(key)
             generation = await generate_with_provenance(self._ai_client, history, ai_user_text)
             ai_ms = self._elapsed_ms(ai_started)
             reply = generation.text
             if local_knowledge_hit:
                 reply = self._format_local_knowledge_reply(reply, source_paths)
-            self._conversations.append(job.chat_id, "user", job.text)
-        self._conversations.append(job.chat_id, "assistant", reply)
+            self._conversations.append(key, "user", job.text)
+        self._conversations.append(key, "assistant", reply)
         feishu_reply_started = time.perf_counter()
         await self._reply_and_finish(message_id, reply)
         self._append_conversation_log(
@@ -1589,30 +1628,48 @@ class MessageJobProcessor:
             template="blue",
         )
 
-    def _schedule_background(self, coroutine: Any) -> None:
+    def _schedule_background(self, coroutine: Any, tasks: set[asyncio.Task[None]] | None = None) -> None:
+        if self._stopping:
+            coroutine.close()
+            return
+        if tasks is None:
+            tasks = self._background_tasks
         task = asyncio.create_task(coroutine)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        tasks.add(task)
+        task.add_done_callback(partial(self._background_done, tasks))
+
+    @staticmethod
+    def _background_done(tasks: set[asyncio.Task[None]], task: asyncio.Task[None]) -> None:
+        tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("background task failed", exc_info=error)
+
+    def _cache_member_names(self, names: dict[str, str]) -> None:
+        self._member_names.update(names)
+        while len(self._member_names) > 16384:
+            self._member_names.popitem(last=False)
 
     async def _member_name(self, chat_id: str, open_id: str) -> str:
         """Display name of a chat member from a cached member list ("" if unknown)."""
-        if not open_id:
-            return ""
-        name = self._member_names.get(open_id)
-        if name is not None:
-            return name
+        if not open_id or open_id in self._member_names:
+            return self._member_names.get(open_id, "")
         lister = getattr(self._feishu_client, "list_chat_member_names", None)
-        last_lookup = self._member_lookup_at.get(chat_id, 0.0)
-        # Unknown member: refresh that chat's member list at most every 5 minutes.
-        if not chat_id or not callable(lister) or time.monotonic() - last_lookup < 300:
+        if not chat_id or not callable(lister):
             return ""
-        self._member_lookup_at[chat_id] = time.monotonic()
-        try:
-            self._member_names.update(await lister(chat_id))
-        except Exception:  # noqa: BLE001 - display data only
-            logger.warning("chat member lookup failed chat_id=%s", chat_id, exc_info=True)
-            return ""
-        return self._member_names.get(open_id, "")
+        lock = self._member_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            last = self._member_lookup_at.get(chat_id)
+            if open_id in self._member_names or (last is not None and time.monotonic() - last < 300):
+                return self._member_names.get(open_id, "")
+            try:
+                self._cache_member_names(await lister(chat_id))
+            except Exception:  # noqa: BLE001 - display data only
+                logger.warning("chat member lookup failed chat_id=%s", chat_id, exc_info=True)
+            self._member_lookup_at[chat_id] = time.monotonic()
+            self._member_lookup_at.move_to_end(chat_id)
+            if len(self._member_lookup_at) > 512:
+                self._member_lookup_at.popitem(last=False)
+            return self._member_names.get(open_id, "")
 
     async def _remember_requester_name(self, job: Any) -> None:
         """Record who asked, for the review page. Never blocks or fails the request."""
@@ -1918,22 +1975,83 @@ class MessageJobProcessor:
         return secrets.token_hex(3).upper()
 
     async def _run(self) -> None:
-        if self._queue is None:
-            return
+        assert self._queue is not None
+        batch = 0
         while not self._stopping:
             item = await self._queue.get()
             try:
-                if item.kind == "request":
-                    await self.process_one(item.message_id)
-                elif item.kind == "confirmation":
-                    await self._process_confirmation_message(item)
-                else:
-                    logger.warning("ignored unknown queue item kind=%s", item.kind)
-            finally:
+                self._admit(item)
+            except Exception:
+                logger.exception("queue routing failed message_id=%s", item.message_id)
                 self._queue.task_done()
+            # get() may never suspend during recovery. Yield periodically to active lanes.
+            batch += 1
+            if batch == 32:
+                batch = 0
+                await asyncio.sleep(0)
 
-    async def _process_confirmation_message(self, item: QueueItem) -> None:
-        await self.process_confirmation(item.chat_id, item.confirmation_token, item.message_id)
+    def _admit(self, item: QueueItem) -> None:
+        if item.message_id in self._in_flight_message_ids:
+            self._queue.task_done()
+            return
+        target = None
+        if item.kind == "confirmation":
+            # Legacy text events carry no sender. Pin the pending owner before waiting,
+            # then recheck the same plan and expiry in the SQLite claim at dispatch.
+            job = self._store.find_text_confirmation(
+                item.chat_id, item.confirmation_token, self._config.muliu.confirmation_timeout_seconds,
+            )
+            if job is None:
+                self._queue.task_done()
+                return
+            target = job.message_id
+        elif item.kind == "request":
+            job = self._store.get(item.message_id)
+        else:
+            logger.warning("ignored unknown queue item kind=%s", item.kind)
+            self._queue.task_done()
+            return
+        lane = (job.chat_id, job.user_id or "") if job and job.chat_id else ("", target or item.message_id)
+        self._in_flight_message_ids.add(item.message_id)
+        if lane not in self._pending_by_lane:
+            self._pending_by_lane[lane] = deque()
+            self._ready_lanes.append(lane)
+        self._pending_by_lane[lane].append((item, target))
+        self._dispatch()
+
+    def _dispatch(self) -> None:
+        # No await between selecting a lane and reserving its slot. An active lane
+        # keeps its deque (even if empty) and cannot also appear in the ready ring.
+        while not self._stopping and self._ready_lanes and len(self._active_lanes) < self._max_concurrent:
+            lane = self._ready_lanes.popleft()
+            item, target = self._pending_by_lane[lane].popleft()
+            task = asyncio.create_task(self._run_item(item, target))
+            self._active_lanes[lane] = task
+            task.add_done_callback(partial(self._lane_done, lane, item.message_id))
+
+    async def _run_item(self, item: QueueItem, target: str | None) -> None:
+        try:
+            if item.kind == "request":
+                await self.process_one(item.message_id)
+            else:
+                await self.process_confirmation(
+                    item.chat_id, item.confirmation_token, item.message_id, expected_message_id=target,
+                )
+        except Exception:
+            logger.exception("queue item failed message_id=%s kind=%s", item.message_id, item.kind)
+
+    def _lane_done(self, lane: _LaneKey, message_id: str, task: asyncio.Task[None]) -> None:
+        # A done callback also runs if stop() cancels the task before its first instruction.
+        try:
+            del self._active_lanes[lane]
+            self._in_flight_message_ids.remove(message_id)
+            if self._pending_by_lane[lane]:
+                self._ready_lanes.append(lane)
+            else:
+                del self._pending_by_lane[lane]
+            self._dispatch()
+        finally:
+            self._queue.task_done()
 
     @staticmethod
     def _elapsed_ms(started: float) -> int:

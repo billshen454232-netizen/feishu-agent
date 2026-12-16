@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -27,12 +28,20 @@ class FeishuClient:
         self._client = http_client or httpx.AsyncClient(timeout=30)
         self._tenant_access_token: str | None = None
         self._tenant_token_expires_at = 0.0
+        self._tenant_token_lock = asyncio.Lock()
 
     async def get_tenant_access_token(self) -> str:
         now = time.time()
         if self._tenant_access_token and now < self._tenant_token_expires_at:
             return self._tenant_access_token
 
+        async with self._tenant_token_lock:
+            now = time.time()
+            if self._tenant_access_token and now < self._tenant_token_expires_at:
+                return self._tenant_access_token
+            return await self._refresh_tenant_access_token(now)
+
+    async def _refresh_tenant_access_token(self, now: float) -> str:
         response = await self._client.post(
             f"{self._config.base_url}/open-apis/auth/v3/tenant_access_token/internal",
             json={"app_id": self._config.app_id, "app_secret": self._config.app_secret},

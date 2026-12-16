@@ -6,7 +6,8 @@
   "job_queue": {
     "enabled": true,
     "database_path": "data/feishu_bot.sqlite3",
-    "recovery_window_seconds": 600
+    "recovery_window_seconds": 600,
+    "max_concurrent": 4
   },
   "feishu": {
     "app_id": "cli_xxx 或 cli_aab...",
