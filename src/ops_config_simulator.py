@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import time
+
+import httpx
 from pathlib import PurePosixPath
 from typing import Any
 
 from .muliu_firewall import MuliuFirewall, MuliuFirewallError
 from .muliu_plan import MuliuPlanError, MuliuPlanKind, MuliuStep
-from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner
+from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner, MuliuPlanningProgress
 from .muliu_routing import MuliuPlanRouteResolver, MuliuRoutingError
 from .muliu_script_catalog import MuliuCallContract, MuliuCallContractError, MuliuCallContracts
 from .ops_config_catalog import capability_title, parameter_token
@@ -20,7 +24,16 @@ _LABELS = {
     "team_kb": "团队知识问答", "reject": "请求已拒绝", "error": "模拟解析失败",
 }
 _REGIONS = {"cn": "国服", "overseas": "海外"}
+logger = logging.getLogger(__name__)
+
 _STAGES = {"initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden"}
+_STAGES |= {"full_fallback_" + stage for stage in _STAGES}
+
+
+class _PipelineTimeout(Exception):
+    """A downstream timeout, distinguished from the wait_for deadline."""
+
+
 # Only emit recognized diagnostics. Upstream exception strings can contain model output,
 # local paths, connection data, or fragments of the input.
 _VALIDATION_REASONS = (
@@ -62,7 +75,7 @@ def _validation_reason(message: str, fallback: str) -> str:
     return next((label for match, label in _VALIDATION_REASONS if match in message), fallback)
 
 
-def _trace(generation: MuliuPlanGeneration | MuliuPlanGenerationError | None) -> dict[str, Any]:
+def _trace(generation: MuliuPlanGeneration | MuliuPlanGenerationError | MuliuPlanningProgress | None) -> dict[str, Any]:
     return {
         "stages": [stage if stage in _STAGES else "unknown" for stage in getattr(generation, "response_stages", ())],
         "repair_attempts": getattr(generation, "repair_attempts", 0),
@@ -111,7 +124,7 @@ def _step_view(index: int, step: MuliuStep, contract: MuliuCallContract) -> dict
 class OpsConfigSimulator:
     def __init__(
         self, planner: MuliuPlanner, call_contracts: MuliuCallContracts, firewall: MuliuFirewall,
-        route_resolver: MuliuPlanRouteResolver, *, timeout_seconds: float = 60,
+        route_resolver: MuliuPlanRouteResolver, *, timeout_seconds: float = 180.0,
     ) -> None:
         self._planner = planner
         self._contracts = call_contracts
@@ -127,6 +140,8 @@ class OpsConfigSimulator:
             "route": None, "trace": _trace(None),
         }
         phase = 0
+        started = time.perf_counter()
+        progress = MuliuPlanningProgress()
 
         def mark(index: int, status: str, detail: str) -> None:
             checks[index].update(status=status, detail=detail)
@@ -171,10 +186,29 @@ class OpsConfigSimulator:
             result.update(kind="operation", kind_label=_LABELS["operation"], summary=_public_text(plan.summary),
                           read_only=read_only, execution_mode_label=mode)
 
+        async def tracked_pipeline() -> None:
+            with progress.collect():
+                try:
+                    await pipeline()
+                except (TimeoutError, httpx.TimeoutException) as exc:
+                    raise _PipelineTimeout from exc
+
         try:
-            await asyncio.wait_for(pipeline(), timeout=self._timeout)
-        except TimeoutError:
+            await asyncio.wait_for(tracked_pipeline(), timeout=self._timeout)
+        except (TimeoutError, _PipelineTimeout) as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            trace = _trace(progress) if phase == 0 else result["trace"]
+            source = "downstream" if isinstance(exc, _PipelineTimeout) else "sandbox"
+            trace.update(elapsed_ms=elapsed_ms, timed_out=True, timeout_source=source)
+            result["trace"] = trace
+            stages = ", ".join(dict.fromkeys(trace["stages"]))
+            logger.warning(
+                "ops config simulation timeout source=%s elapsed_ms=%d timeout_seconds=%s stages=%s ai_calls=%d",
+                source, elapsed_ms, self._timeout, stages or "-", len(trace["ai_calls"]),
+            )
             fail(phase, f"{_CHECKS[phase]}超时，请稍后重试。")
+            if stages:
+                checks[phase]["detail"] += f" 已完成阶段：{stages}。"
         except MuliuPlanGenerationError as exc:
             result["trace"] = _trace(exc)
             cause = exc.__cause__

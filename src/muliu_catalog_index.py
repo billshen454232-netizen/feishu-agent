@@ -361,7 +361,8 @@ class CatalogRecallHintStore:
 class CatalogModeIndex:
     """Keep the most recent snapshot. Never use a connection outside its lock."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, stateless: bool = False) -> None:
+        self._stateless = stateless
         self._lock = threading.RLock()
         self._digest = ''
         self._connection: sqlite3.Connection | None = None
@@ -391,12 +392,17 @@ class CatalogModeIndex:
                              hint_boosts: Mapping[str, float] | None = None) -> FoldedCatalogResult:
         query = user_text.lower()
         size = len(full_catalog)
-        with self._lock:
-            sections = self._snapshot(full_catalog)
-            total = len(sections.modes)
-            if total < min_modes_to_fold:
-                return FoldedCatalogResult(full_catalog, False, (), total, size, size, 0, 'below_threshold')
-            scores = _scores(sections, self._connection, query)
+        if self._stateless:
+            sections = parse_catalog_sections(full_catalog)
+            scores = _scores(sections, None, query) if len(sections.modes) >= min_modes_to_fold else {}
+        else:
+            with self._lock:
+                sections = self._snapshot(full_catalog)
+                scores = (_scores(sections, self._connection, query)
+                          if len(sections.modes) >= min_modes_to_fold else {})
+        total = len(sections.modes)
+        if total < min_modes_to_fold:
+            return FoldedCatalogResult(full_catalog, False, (), total, size, size, 0, 'below_threshold')
         boosts = hint_boosts or {}
         boosted = tuple(key for key in scores if boosts.get(key, 0) > 0)
         for key in boosted:

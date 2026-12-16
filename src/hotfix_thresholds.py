@@ -84,8 +84,9 @@ class ThresholdError(ValueError):
 
 
 class ThresholdStore:
-    def __init__(self, database_path: str | Path) -> None:
+    def __init__(self, database_path: str | Path, *, read_only: bool = False) -> None:
         self.database_path = Path(database_path)
+        self._read_only = read_only
 
     def initialize(self, seed_path: Optional[str | Path] = SEED_PATH) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,7 +388,10 @@ class ThresholdStore:
         )
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.database_path)
+        if self._read_only:
+            conn = sqlite3.connect(self.database_path.resolve().as_uri() + "?mode=ro", uri=True)
+        else:
+            conn = sqlite3.connect(self.database_path)
         conn.row_factory = sqlite3.Row
         return conn
 

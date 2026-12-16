@@ -47,6 +47,56 @@ def test_blocked_guidance_reuses_interpretation_proxy(monkeypatch, tmp_path):
     assert captured["blocked_guidance_ai_client"] is captured["interpretation_ai_client"]
 
 
+def test_admin_sandbox_folds_catalog_without_writes(monkeypatch, tmp_path):
+    import importlib
+    import sqlite3
+    from pathlib import Path
+    from unittest.mock import AsyncMock, Mock
+
+    from src.ai_client import AIGeneration
+
+    app_module = importlib.import_module('src.app')
+    captured = {}
+    monkeypatch.setattr(app_module, 'AdminServer', lambda app, **_: Mock())
+    monkeypatch.setattr(app_module, 'create_admin_app', lambda *args, **kwargs: captured.update(kwargs))
+    config_path = write_config(tmp_path)
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    config.update(runtime={'role': 'gateway', 'worker_token': 'fixture-worker'}, admin={
+        'enabled': True, 'ops_config_editor_email': 'editor@example.test',
+        'access_team_domain': 'test.cloudflareaccess.com', 'access_aud': 'test-audience',
+    })
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+    with TestClient(create_app(config_path)) as client:
+        simulator = captured['ops_config_simulator']
+        planner = simulator._planner
+        assert planner._enable_catalog_folding is True
+        assert planner._recall_hint_store is None
+        reject = AIGeneration(json.dumps(dict(kind='reject', summary='拒绝', steps=[])), 'test-model', False)
+        operation = AIGeneration(json.dumps(dict(kind='operation', summary='查询', steps=[
+            dict(path='/home/serverGeneralScript/basic_info.sh', args=['2010'], description='查询'),
+        ])), 'test-model', False)
+        generate = AsyncMock(side_effect=[reject, reject, operation, operation])
+        connect = sqlite3.connect
+
+        def read_only_connect(path, *args, **kwargs):
+            assert kwargs.get('uri') is True and str(path).endswith('?mode=ro')
+            return connect(path, *args, **kwargs)
+
+        before = {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, 'connect', read_only_connect)
+            patch.setattr(Path, 'write_text', Mock(side_effect=AssertionError('unexpected file write')))
+            patch.setattr(Path, 'write_bytes', Mock(side_effect=AssertionError('unexpected file write')))
+            patch.setattr(planner._ai_client, 'generate_with_provenance', generate)
+            result = client.portal.call(simulator.simulate, '查询2010服基础信息')
+        assert result['kind'] == 'operation'
+        prompts = [call.args[1] for call in generate.await_args_list]
+        assert len(prompts) == 4
+        assert all('全部已登记模式总览' in prompt for prompt in prompts[:2])
+        assert all(len(folded) < len(full) for folded, full in zip(prompts[:2], prompts[2:]))
+        assert {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before
+
+
 def test_health_endpoint_returns_ok(tmp_path):
     app = create_app(write_config(tmp_path))
     client = TestClient(app)

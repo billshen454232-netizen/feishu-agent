@@ -6,9 +6,10 @@ import json
 import logging
 import re
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from typing import Any, Callable, Optional
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Iterator, Optional
 
 from .ai_client import generate_with_provenance
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, parse_plan
@@ -55,6 +56,36 @@ class MuliuPlanGeneration:
 
 # Collects AI calls of the decision currently being planned (one list per task).
 _PLANNING_CALLS: ContextVar[list[tuple[str, int]] | None] = ContextVar("planning_calls", default=None)
+
+
+@dataclass
+class MuliuPlanningProgress:
+    """Request-owned metadata that survives cancellation of the planning task."""
+
+    response_stages: list[str] = field(default_factory=list)
+    validation_errors: list[str | None] = field(default_factory=list)
+    ai_calls: list[tuple[str, int]] = field(default_factory=list)
+    repair_attempts: int = 0
+    full_fallback: bool = False
+
+    @contextmanager
+    def collect(self) -> Iterator[None]:
+        token = _PLANNING_PROGRESS.set(self)
+        try:
+            yield
+        finally:
+            _PLANNING_PROGRESS.reset(token)
+
+
+_PLANNING_PROGRESS: ContextVar[MuliuPlanningProgress | None] = ContextVar("planning_progress", default=None)
+
+
+def _record_stage(stage: str, error: str | None = None, *, repaired: bool = False) -> None:
+    progress = _PLANNING_PROGRESS.get()
+    if progress is not None:
+        progress.response_stages.append("full_fallback_" + stage if progress.full_fallback else stage)
+        progress.validation_errors.append(error)
+        progress.repair_attempts += int(repaired)
 
 
 class MuliuPlanGenerationError(MuliuPlanError):
@@ -106,6 +137,8 @@ class MuliuPlanner:
         enable_catalog_folding: bool = False,
         catalog_fold_top_k: int = 5,
         recall_hint_store: CatalogRecallHintStore | None = None,
+        *,
+        stateless_catalog_folding: bool = False,
     ) -> None:
         self._ai_client = ai_client
         self._script_catalog = script_catalog
@@ -115,14 +148,15 @@ class MuliuPlanner:
         self._plan_expander = plan_expander
         self._enable_catalog_folding = enable_catalog_folding
         self._catalog_fold_top_k = max(1, catalog_fold_top_k)
-        self._catalog_index = CatalogModeIndex()
+        self._catalog_index = CatalogModeIndex(stateless=stateless_catalog_folding)
         self._recall_hint_store = recall_hint_store
 
     async def create_plan(self, user_text: str) -> MuliuPlan:
         return (await self.create_plan_with_trace(user_text)).plan
 
     async def create_plan_with_trace(self, user_text: str) -> MuliuPlanGeneration:
-        calls: list[tuple[str, int]] = []
+        progress = _PLANNING_PROGRESS.get()
+        calls = progress.ai_calls if progress is not None else []
         token = _PLANNING_CALLS.set(calls)
         try:
             generation = await self._create_plan_with_trace(user_text)
@@ -178,6 +212,9 @@ class MuliuPlanner:
             reason = "plan_generation_error"
 
         logger.warning("muliu catalog full fallback reason=%s", reason)
+        progress = _PLANNING_PROGRESS.get()
+        if progress is not None:
+            progress.full_fallback = True
         try:
             second = await self._run_plan_pass(user_text, full_catalog, call_contracts)
         except MuliuPlanGenerationError as error:
@@ -199,10 +236,12 @@ class MuliuPlanner:
         try:
             plan, normalized_single_step = self._parse_and_validate_contract(raw_plan, call_contracts)
         except MuliuPlanError as first_error:
+            _record_stage("initial", str(first_error))
             return await self._repair_invalid_plan(
                 user_text=user_text, script_catalog=prompt_catalog, call_contracts=call_contracts,
                 invalid_response=raw_plan, first_error=first_error,
             )
+        _record_stage("initial")
         if plan.kind is MuliuPlanKind.CLARIFY:
             return MuliuPlanGeneration(
                 plan=plan, raw_responses=(raw_plan,), validation_errors=(None,),
@@ -250,6 +289,7 @@ class MuliuPlanner:
                 call_contracts,
             )
         except MuliuPlanError as first_error:
+            _record_stage("semantic_review", str(first_error))
             return await self._repair_reviewed_plan(
                 user_text=user_text,
                 script_catalog=script_catalog,
@@ -263,6 +303,7 @@ class MuliuPlanner:
             )
 
         if self._must_keep_direct_basic_info(user_text, candidate_plan, reviewed_plan):
+            _record_stage("semantic_review_overridden")
             logger.warning("semantic review downgraded an unambiguous basic-info query; keeping candidate plan")
             return MuliuPlanGeneration(
                 plan=candidate_plan,
@@ -271,6 +312,7 @@ class MuliuPlanner:
                 response_stages=(candidate_stage, "semantic_review_overridden"),
                 normalized_single_step=normalized_single_step,
             )
+        _record_stage("semantic_review")
         return MuliuPlanGeneration(
             plan=reviewed_plan,
             raw_responses=(candidate_response, reviewed_response),
@@ -321,9 +363,8 @@ class MuliuPlanner:
         stages = [candidate_stage, "semantic_review"]
         for attempt in range(1, self._plan_repair_attempts + 1):
             logger.warning(
-                "muliu semantic review schema validation failed; requesting format repair attempt=%s error=%s",
+                "muliu semantic review schema validation failed; requesting format repair attempt=%s",
                 attempt,
-                latest_error,
             )
             repair_prompt = self._build_review_repair_prompt(
                 user_text=user_text,
@@ -346,6 +387,7 @@ class MuliuPlanner:
                     plan = candidate_plan
                     normalized_single_step = candidate_normalized
                     stages[-1] = "semantic_review_overridden"
+                _record_stage(stages[-1], repaired=True)
                 return MuliuPlanGeneration(
                     plan=plan,
                     raw_responses=tuple(raw_responses),
@@ -357,6 +399,7 @@ class MuliuPlanner:
             except MuliuPlanError as error:
                 latest_error = error
                 validation_errors.append(str(error))
+                _record_stage("semantic_review_repair", str(error), repaired=True)
 
         message = "AI 对已生成计划的语义复核不合规，已自动纠正 {} 次仍失败：{}".format(
             self._plan_repair_attempts,
@@ -385,9 +428,8 @@ class MuliuPlanner:
         stages = ["initial"]
         for attempt in range(1, self._plan_repair_attempts + 1):
             logger.warning(
-                "muliu plan schema validation failed; requesting format repair attempt=%s error=%s",
+                "muliu plan schema validation failed; requesting format repair attempt=%s",
                 attempt,
-                latest_error,
             )
             repair_prompt = self._build_repair_prompt(
                 user_text=user_text,
@@ -406,9 +448,11 @@ class MuliuPlanner:
             except MuliuPlanError as error:
                 latest_error = error
                 validation_errors.append(str(error))
+                _record_stage("initial_repair", str(error), repaired=True)
                 continue
 
             validation_errors.append(None)
+            _record_stage("initial_repair", repaired=True)
             if plan.kind is MuliuPlanKind.CLARIFY:
                 return MuliuPlanGeneration(
                     plan=plan,

@@ -257,11 +257,15 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                 # Admin requests run on a separate event loop and need their own HTTP connections.
                 admin_planning_client = SwitchableAIClient(create_ai_client(config.ai_for("planning")))
                 ai_targets["planning"].append(admin_planning_client)
+                sandbox_thresholds = ThresholdStore(config.job_queue.database_path, read_only=True)
                 admin_planner = MuliuPlanner(
                     ai_client=admin_planning_client,
-                    script_catalog=script_catalog,
+                    script_catalog=HotfixPlannerCatalog(config.muliu.script_catalog_path, sandbox_thresholds),
                     max_steps=config.muliu.max_steps,
-                    plan_expander=threshold_store.expand_plan,
+                    plan_expander=sandbox_thresholds.expand_plan,
+                    enable_catalog_folding=True,
+                    stateless_catalog_folding=True,
+                    # The main recall store learns on fallback. The sandbox must not use it.
                 )
                 ops_config_simulator = OpsConfigSimulator(
                     admin_planner, executable_contracts, muliu_firewall, route_resolver,

@@ -1,10 +1,13 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from src.admin_app import create_admin_app
+from src.ai_client import AIGeneration
 from src.config import MuliuConfig
 from src.execution_report import ExecutionReportStore
 from src.feishu_client import FeishuClient
@@ -63,6 +66,69 @@ def run(sandbox, kind, steps):
     assert response.status_code == 200
     assert response.headers['cache-control'] == 'no-store'
     return response.json()
+
+
+def test_default_timeout_is_three_minutes():
+    assert OpsConfigSimulator(None, None, None, None)._timeout == 180.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('completed_initial', [False, True])
+async def test_sandbox_deadline_preserves_completed_stages(completed_initial, caplog):
+    calls = 0
+    catalog = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md')
+
+    class AI:
+        async def generate_with_provenance(self, history, prompt):
+            nonlocal calls
+            calls += 1
+            if completed_initial and calls == 1:
+                raw = json.dumps(dict(kind='operation', summary='private summary', steps=[step('basic_info.sh', '2010')]))
+                return AIGeneration(raw, 'test-model', False)
+            await asyncio.Event().wait()
+
+    planner = MuliuPlanner(AI(), catalog, 10)
+    result = await OpsConfigSimulator(planner, None, None, None, timeout_seconds=0.05).simulate('private request')
+    trace = result['trace']
+    assert calls == (2 if completed_initial else 1)
+    assert result['kind'] == 'error' and '规划生成超时' in result['summary']
+    assert result['checks'][0]['status'] == 'fail'
+    assert trace['timed_out'] is True and trace['timeout_source'] == 'sandbox'
+    assert isinstance(trace['elapsed_ms'], int) and trace['elapsed_ms'] >= 0
+    assert trace['repair_attempts'] == 0
+    assert trace['stages'] == (['initial'] if completed_initial else [])
+    assert trace['validation_errors'] == ([None] if completed_initial else [])
+    assert len(trace['ai_calls']) == int(completed_initial)
+    if completed_initial:
+        assert trace['ai_calls'][0]['model'] == 'test-model'
+        assert trace['ai_calls'][0]['elapsed_ms'] >= 0
+        assert '已完成阶段：initial' in result['checks'][0]['detail']
+    assert f'ai_calls={int(completed_initial)}' in caplog.text
+    assert 'private' not in caplog.text and 'private' not in str(trace)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error_cls', [TimeoutError, httpx.ReadTimeout])
+async def test_downstream_timeout_during_review_repair_is_sanitized(error_cls, caplog):
+    catalog = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md')
+    secret = 'https://user:password@example.test/private'
+    raw = json.dumps(dict(kind='operation', summary='test', steps=[step('basic_info.sh', '2010')]))
+    generate = AsyncMock(side_effect=[AIGeneration(raw, 'test-model', False),
+                                      AIGeneration(secret, 'test-model', False), error_cls(secret)])
+
+    class AI:
+        generate_with_provenance = generate
+
+    planner = MuliuPlanner(AI(), catalog, 10)
+    result = await OpsConfigSimulator(planner, None, None, None).simulate('test')
+    trace = result['trace']
+    assert trace['timed_out'] is True and trace['timeout_source'] == 'downstream'
+    assert trace['stages'] == ['initial', 'semantic_review']
+    assert trace['validation_errors'] == [None, '模型返回的决策格式或参数未通过校验']
+    assert trace['repair_attempts'] == 0
+    assert len(trace['ai_calls']) == 2
+    assert 'source=downstream' in caplog.text and 'ai_calls=2' in caplog.text
+    assert secret not in caplog.text and secret not in str(result)
 
 
 def test_read_operation(sandbox):

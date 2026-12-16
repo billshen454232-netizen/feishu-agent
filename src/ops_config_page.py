@@ -604,7 +604,7 @@ $("sim-form").addEventListener("submit", async (event) => {
   simBusy = true;
   input.readOnly = true;
   $("sim-submit").disabled = true;
-  simulationStatus("正在模拟解析…");
+  simulationStatus("正在模拟解析（含语义复核）…");
   try {
     const data = await api("POST", "/simulate", { text: input.value });
     renderSimulation(data);

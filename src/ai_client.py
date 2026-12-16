@@ -56,7 +56,7 @@ async def _post_with_retry(
                 attempt + 1,
                 max_retries,
                 delay,
-                exc,
+                type(exc).__name__,
             )
             attempt += 1
             await asyncio.sleep(delay)
@@ -274,7 +274,7 @@ class PoolAIClient:
                 return AIGeneration(answer, model_name, False)
             except Exception as exc:  # noqa: BLE001 - one model's failure must not fail the request
                 errors.append(exc)
-                logger.warning("AI 池模型 %s 调用失败，尝试下一个: %s", model_name, exc)
+                logger.warning("AI 池模型调用失败，尝试下一个: %s", type(exc).__name__)
         if not errors:
             raise RuntimeError("AI 池为空")
         raise errors[-1]
