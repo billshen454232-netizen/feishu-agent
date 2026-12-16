@@ -101,15 +101,14 @@ def create_admin_app(
 ) -> FastAPI:
     app = FastAPI(title="执行结果模板审批", docs_url=None, redoc_url=None, openapi_url=None)
     if ops_config_drafts is not None:
-        app.include_router(create_ops_config_router(ops_config_drafts, ops_config_editor_email, ops_config_simulator))
+        app.include_router(create_ops_config_router(ops_config_drafts, ops_config_simulator))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Any:
         if _request_host(request) not in _LOOPBACK_HOSTS:
             return PlainTextResponse("forbidden host", status_code=403)
         request.state.operator = "ssh-tunnel"
-        request.state.access_user_email = ""
-        request.state.access_user_subject = ""
+        request.state.access_identity = ""
         self_reported = request.headers.get("x-admin-operator", "")
         if request.headers.get(PROXY_HEADER) is None and re.fullmatch(r"[\w.@-]{1,40}", self_reported):
             # Loopback callers (SSH tunnel, Claude Code via MCP) may name themselves for the audit trail.
@@ -124,10 +123,9 @@ def create_admin_app(
                 logger.warning("review page access denied reason=%s", exc)
                 return PlainTextResponse("access denied", status_code=403)
             request.state.operator = str(claims.get("email") or claims.get("sub") or "cloudflare-access")
-            email, subject = claims.get("email"), claims.get("sub")
-            if isinstance(email, str) and isinstance(subject, str) and subject.strip() and not claims.get("common_name"):
-                request.state.access_user_email = email.strip().casefold()
-                request.state.access_user_subject = subject
+            email = claims.get("email")
+            if isinstance(email, str):
+                request.state.access_identity = email.strip().casefold()
         if request.method not in {"GET", "HEAD"} and request.headers.get("x-admin-request") != "1":
             return PlainTextResponse("missing admin header", status_code=403)
         return await call_next(request)

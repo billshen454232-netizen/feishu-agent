@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import tempfile
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
 
 from .config import AppConfig, ConfigError, muliu_config_for_route
+from .environment_snapshot import EnvironmentSnapshot, EnvironmentSource
+from .ops_config_drafts import MAX_DRAFT_BYTES, decode_json, validate_environment_fields
 from .message_jobs import WORKER_REGIONS
 from .muliu_executor import MuliuExecutionError, MuliuExecutionResult, MuliuExecutor, MuliuSubmittedError
 from .muliu_firewall import MuliuFirewall
@@ -31,6 +36,89 @@ class GatewayWorkerClientError(RuntimeError):
     """Raised when the worker cannot safely use the gateway's internal API."""
 
 
+class WorkerEnvironmentStore(EnvironmentSource):
+    """Both regional claim loops share this single-flight poller and last good snapshot."""
+
+    def __init__(self, baseline: Path, cache: Path) -> None:
+        super().__init__()
+        self._cache = cache
+        self._refresh = asyncio.Lock()
+        self._next_poll = 0.0
+        try:
+            self._active = self._decode(cache.read_bytes())
+            return
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("invalid environment cache (%s), using local baseline", type(exc).__name__)
+        data = decode_json(baseline.read_bytes())
+        self._active = self._validate(data, 0, "")
+
+    @staticmethod
+    def _validate(data: Any, revision: int, updated_at: str) -> EnvironmentSnapshot:
+        validate_environment_fields(data)
+        if not data["regions"]:
+            raise ValueError("empty regions")
+        if "gvg_clusters" in data:
+            WeeklyGvgScope.from_data(data)
+        return EnvironmentSnapshot.build(data, revision, updated_at)
+
+    @classmethod
+    def _decode(cls, content: bytes) -> EnvironmentSnapshot:
+        if len(content) > MAX_DRAFT_BYTES + 4096:
+            raise ValueError("oversized environment snapshot")
+        value = decode_json(content)
+        if not isinstance(value, dict) or set(value) != {"revision", "sha256", "updated_at", "environments"}:
+            raise ValueError("invalid environment response")
+        rev = value["revision"]
+        if type(rev) is not int or not 0 <= rev < 2**63 or not isinstance(value["updated_at"], str):
+            raise ValueError("invalid environment version")
+        data = value["environments"]
+        if not isinstance(data, dict) or "schema_version" not in data:
+            raise ValueError("missing schema version")
+        view = cls._validate(data, rev, value["updated_at"])
+        if value["sha256"] != view.sha256:
+            raise ValueError("environment digest mismatch")
+        return view
+
+    def _install(self, content: bytes) -> None:
+        view = self._decode(content)
+        with self._lock:
+            if view.revision < self._active.revision:
+                raise ValueError("outdated environment response")
+            self._cache.parent.mkdir(parents=True, exist_ok=True)
+            temp = tempfile.NamedTemporaryFile(dir=self._cache.parent, delete=False)
+            try:
+                with temp:
+                    temp.write(content)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                os.replace(temp.name, self._cache)
+                self._active = view
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+
+    async def sync(self, client: GatewayWorkerClient, *, stale: EnvironmentSnapshot | None = None) -> bool:
+        async with self._refresh:
+            view = self.current()
+            if (stale is not None and stale is not view) or (stale is None and time.monotonic() < self._next_poll):
+                return True
+            try:
+                response = await client._request("GET", "/internal/worker/server-environments", None,
+                                                 etag=view.etag if stale is None else None)
+                if response.status_code == 304 and stale is None:
+                    return True
+                if response.status_code != 200:
+                    raise GatewayWorkerClientError("environment download failed")
+                await asyncio.to_thread(self._install, response.content)
+                return True
+            except (GatewayWorkerClientError, OSError, ValueError) as exc:
+                logger.warning("environment refresh failed (%s), retaining v%s", type(exc).__name__, view.revision)
+                return False
+            finally:
+                self._next_poll = time.monotonic() + 30
+
+
 @dataclass(frozen=True)
 class ClaimedWorkerJob:
     message_id: str
@@ -38,13 +126,16 @@ class ClaimedWorkerJob:
     route_region: str
     # Gateway's per-step route (muliu / api) from the admin switches; empty = all Muliu.
     step_routes: tuple[str, ...] = field(default_factory=tuple)
+    environment: EnvironmentSnapshot | None = field(default=None, compare=False, repr=False)
 
 
 class GatewayWorkerClient:
     """Authenticated client for the two gateway-only worker endpoints."""
 
-    def __init__(self, config: AppConfig, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, config: AppConfig, http_client: httpx.AsyncClient | None = None, *,
+                 environments: WorkerEnvironmentStore | None = None) -> None:
         self._config = config
+        self.environments = environments
         self._client = http_client or httpx.AsyncClient(timeout=30)
         self._owns_client = http_client is None
 
@@ -60,11 +151,22 @@ class GatewayWorkerClient:
     async def claim_next_job(self, route_region: str | None = None) -> ClaimedWorkerJob | None:
         if route_region is not None and route_region not in WORKER_REGIONS:
             raise ValueError("invalid worker route_region")
-        payload = {} if route_region is None else {"route_region": route_region}
-        response = await self._request("POST", "/internal/worker/jobs/claim", payload)
-        if response.status_code == 204:
-            return None
-        data = self._response_json(response)
+        payload: dict[str, object] = {} if route_region is None else {"route_region": route_region}
+        source = self.environments
+        if source:
+            await source.sync(self)
+        for attempt in range(2):
+            view = source.current() if source else None
+            if view:
+                payload.update(env_revision=view.revision, env_sha256=view.sha256)
+            response = await self._request("POST", "/internal/worker/jobs/claim", payload)
+            if response.status_code == 204:
+                return None
+            data = self._response_json(response)
+            if data.get("config_stale") is not True:
+                break
+            if attempt or not source or not await source.sync(self, stale=view):
+                return None
         message_id = data.get("message_id")
         plan_json = data.get("plan_json")
         claimed_region = data.get("route_region")
@@ -83,7 +185,7 @@ class GatewayWorkerClient:
             message_id=message_id,
             plan_json=plan_json,
             route_region=claimed_region,
-            step_routes=tuple(raw_routes),
+            step_routes=tuple(raw_routes), environment=view,
         )
 
     async def heartbeat(self, message_id: str) -> bool:
@@ -120,7 +222,8 @@ class GatewayWorkerClient:
         self._response_json(response)
         return True
 
-    async def _request(self, method: str, path: str, payload: dict[str, object]) -> httpx.Response:
+    async def _request(self, method: str, path: str, payload: dict[str, object] | None, *,
+                       etag: str | None = None) -> httpx.Response:
         try:
             response = await self._client.request(
                 method,
@@ -128,6 +231,7 @@ class GatewayWorkerClient:
                 headers={
                     "Authorization": "Bearer {}".format(self._config.runtime.worker_token),
                     "X-Feishu-Worker-ID": self._config.runtime.worker_id,
+                    **({"If-None-Match": etag} if etag else {}),
                 },
                 json=payload,
             )
@@ -240,7 +344,11 @@ class MuliuWorker:
         job = await self._gateway_client.claim_next_job(route_region)
         if job is None:
             return False
-        await self._execute_claimed_job(job, route_region)
+        if job.environment and self._route_resolver.source:
+            with self._route_resolver.source.pin(job.environment):
+                await self._execute_claimed_job(job, route_region)
+        else:
+            await self._execute_claimed_job(job, route_region)
         return True
 
     async def _execute_claimed_job(self, job: ClaimedWorkerJob, region: str | None = None) -> None:
@@ -384,7 +492,7 @@ class MuliuWorker:
             settings = self._config.server_manager
             if not settings.enabled or "cn" not in settings.regions:
                 raise GvgQueryError("Worker 未启用国服 Server Manager。")
-            scope = WeeklyGvgScope.load(self._config.execution_interpretation.server_environments_path)
+            scope = self._route_resolver.weekly_scope()
             client = self._sm_client("cn")
             change = WeeklyGvgChange(scope, GvgChangeStore(self._config.job_queue.database_path), client, message_id)
             if mode == "apply":

@@ -20,6 +20,10 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from src.environment_catalog import (
+    ENVIRONMENT_BEGIN, ENVIRONMENT_END, HotfixCatalogSyncError,
+    render_environment_catalog, render_environment_mapping_section,
+)
 from src.muliu_script_catalog import MuliuScriptCatalog
 from src.server_environments import ServerEnvironments, ServerEnvironmentsError
 
@@ -28,70 +32,6 @@ DEFAULT_CATALOG_PATH = REPOSITORY_ROOT / "config" / "muliu_script_catalog.md"
 DEFAULT_ENVIRONMENT_PATH = REPOSITORY_ROOT / "config" / "server_environments.json"
 DEFAULT_MANIFEST_PATH = REPOSITORY_ROOT / "deployment" / "gs1" / "muliu_runner_manifest.json"
 
-ENVIRONMENT_BEGIN = "<!-- ENVIRONMENT_MAPPING:BEGIN -->"
-ENVIRONMENT_END = "<!-- ENVIRONMENT_MAPPING:END -->"
-
-
-class HotfixCatalogSyncError(RuntimeError):
-    """Raised when checked-in generated hotfix artifacts drift from the registry."""
-
-
-def _replace_marked_block(catalog_text, begin_marker, end_marker, generated_content, label):
-    begin_count = catalog_text.count(begin_marker)
-    end_count = catalog_text.count(end_marker)
-    if begin_count != 1 or end_count != 1:
-        raise HotfixCatalogSyncError(
-            "调用资料必须且只能包含一个{}标记对；当前 BEGIN={}，END={}".format(
-                label, begin_count, end_count
-            )
-        )
-
-    begin_index = catalog_text.index(begin_marker)
-    end_index = catalog_text.index(end_marker)
-    if end_index <= begin_index:
-        raise HotfixCatalogSyncError("{}结束标记必须位于开始标记之后".format(label))
-    generated_block = "{}\n{}\n{}".format(begin_marker, generated_content, end_marker)
-    return "{}{}{}".format(
-        catalog_text[:begin_index], generated_block, catalog_text[end_index + len(end_marker):]
-    )
-
-
-def render_environment_mapping_section(environments):
-    """Render Planner-visible environment names and server IDs from one registry."""
-    mappings = environments.all_mappings()
-    lines = [
-        "#### 环境服号映射（自动生成）",
-        "",
-        "> 唯一来源：`config/server_environments.json`。环境成员只在区域的 `environments` 中登记一次；跨区域环境由 `groups` 的选择器派生，禁止在本文件手写或复制服号列表。",
-        "",
-    ]
-    lines.extend("- `{}`：`{}`".format(mapping.name, ",".join(mapping.server_ids)) for mapping in mappings)
-    overseas_dev = next((mapping for mapping in mappings if mapping.key == "overseas_dev"), None)
-    if overseas_dev is None:
-        raise HotfixCatalogSyncError("环境注册表缺少海外所有DEV环境")
-    servers = ",".join(overseas_dev.server_ids)
-    lines.extend(
-        [
-            "",
-            "**标准计划示例**：",
-            "",
-            "```json",
-            "{",
-            '  "kind": "operation",',
-            '  "summary": "批量查询海外所有DEV环境服务器代码版本",',
-            '  "steps": [',
-            "    {",
-            '      "path": "/home/serverGeneralScript/batch_server_query.py",',
-            '      "args": ["--servers", "{}", "--label", "海外所有DEV环境"],'.format(servers),
-            '      "description": "并发查询 {} 服务器代码版本"'.format(servers),
-            "    }",
-            "  ]",
-            "}",
-            "```",
-        ]
-    )
-    return "\n".join(lines)
-
 
 def render_catalog(catalog_text, environment_path=DEFAULT_ENVIRONMENT_PATH):
     """Render the generated environment mapping section into the catalog."""
@@ -99,13 +39,7 @@ def render_catalog(catalog_text, environment_path=DEFAULT_ENVIRONMENT_PATH):
         environments = ServerEnvironments.load(environment_path)
     except ServerEnvironmentsError as exc:
         raise HotfixCatalogSyncError("环境注册表无效：{}".format(exc)) from exc
-    return _replace_marked_block(
-        catalog_text,
-        ENVIRONMENT_BEGIN,
-        ENVIRONMENT_END,
-        render_environment_mapping_section(environments),
-        "环境映射",
-    )
+    return render_environment_catalog(catalog_text, environments)
 
 
 def expected_artifacts(catalog_path=DEFAULT_CATALOG_PATH, environment_path=DEFAULT_ENVIRONMENT_PATH):

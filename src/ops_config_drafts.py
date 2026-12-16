@@ -1,4 +1,4 @@
-"""Editable operations configuration snapshots; never read by runtime execution."""
+"""Independent draft history and audited environment-only releases."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,8 @@ from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
+from .environment_catalog import ENVIRONMENT_BEGIN, ENVIRONMENT_END, HotfixCatalogSyncError, render_environment_catalog
+from .environment_snapshot import EnvironmentSnapshot, EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .muliu_script_catalog import MuliuScriptCatalog, _CONTRACT_BLOCK_PATTERN
 from .server_environments import ServerEnvironments, _SERVER_ID_PATTERN
@@ -56,14 +58,15 @@ def _entries(value: Any, label: str) -> dict[str, Any]:
 
 
 def _label(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+    return (isinstance(value, str) and bool(value.strip()) and value.isprintable()
+            and not any(marker in value for marker in ("`", "<", ">", "MULIU_CALL_CONTRACTS")))
 
 
 def _server_id(value: Any) -> bool:
     return isinstance(value, str) and _SERVER_ID_PATTERN.fullmatch(value) is not None
 
 
-def _validate_environment_fields(environment: Any) -> None:
+def validate_environment_fields(environment: Any) -> None:
     # Runtime loaders are permissive about unused fields. Drafts store the original
     # data, so check field names and types before preserving aliases and GVG entries.
     _fields(environment, _ENVIRONMENT_KEYS, "服务器环境")
@@ -85,6 +88,8 @@ def _validate_environment_fields(environment: Any) -> None:
             raise OpsConfigError("每个环境必须包含有效的数字服号列表")
     for group in _entries(environment.get("groups", {}), "聚合分组").values():
         _fields(group, _GROUP_KEYS, "聚合分组")
+        if not _label(group.get("name")):
+            raise OpsConfigError("聚合分组名称必须是非空文本")
         for key in ("regions", "environments"):
             if not isinstance(group.get(key), list) or not all(_identifier(item) for item in group[key]):
                 raise OpsConfigError("聚合分组的区域与环境选择器必须是标识数组")
@@ -171,7 +176,7 @@ def _snapshot(environment: Any, catalog: Any, *, require_weekly: bool) -> dict[s
         raise OpsConfigError("配置含无效的 Unicode 字符") from exc
     if size > MAX_DRAFT_BYTES:
         raise OpsConfigError("配置超过 256 KiB 上限")
-    _validate_environment_fields(environment)
+    validate_environment_fields(environment)
     try:
         assets = ServerEnvironments.from_data(environment)
         if not assets.regions:
@@ -187,12 +192,72 @@ def _snapshot(environment: Any, catalog: Any, *, require_weekly: bool) -> dict[s
     return content
 
 
-class OpsConfigDraftStore:
-    def __init__(self, database: str | Path, environment_text: str, catalog_text: str) -> None:
+def _revision(value: Any) -> int:
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise OpsConfigError("无效的版本号")
+    return value
+
+
+def _quick_edit(data: dict[str, Any], payload: dict[str, Any]) -> str:
+    region, env = payload.get("region"), payload.get("env")
+    if not _identifier(region) or not _identifier(env):
+        raise OpsConfigError("请选择区域和环境")
+    try:
+        members = data["regions"][region]["environments"][env]
+    except KeyError as exc:
+        raise OpsConfigError("区域或环境不存在") from exc
+    ids = payload.get("server_ids")
+    if not isinstance(ids, list) or not ids or not all(_server_id(sid) for sid in ids) or len(set(ids)) != len(ids):
+        raise OpsConfigError("请输入不重复的 3–8 位数字服号数组")
+    if payload.get("action") == "add":
+        members.extend(ids)
+        action = "新增"
+    elif payload.get("action") == "remove":
+        removed = set(ids)
+        if not removed.issubset(members):
+            raise OpsConfigError("要删除的服号不在所选环境中")
+        members[:] = [sid for sid in members if sid not in removed]
+        action = "删除"
+    else:
+        raise OpsConfigError("action 必须是 add 或 remove")
+    return f"{region}/{env} {action} {','.join(ids)}"
+
+
+class OpsConfigDraftStore(EnvironmentSource):
+    def __init__(self, database: str | Path, environment_text: str | Path, catalog_text: str) -> None:
+        super().__init__()
         self._database = database
-        environment = decode_json(environment_text)
-        self._baseline = _snapshot(environment, _catalog_from_text(catalog_text), require_weekly=False)
-        self._require_weekly = "gvg_clusters" in environment
+        self._disk = environment_text
+        self._template = catalog_text
+        self._controlled = _catalog_from_text(catalog_text)
+        self._initialized = False
+
+    def _prepare(self, data: Any, revision: int, timestamp: str, editor: str, *, weekly: bool = False) -> EnvironmentSnapshot:
+        validate_environment_fields(data)
+        if "schema_version" not in data:
+            if revision:
+                raise OpsConfigError("发布必须包含 schema_version")
+            data = {"schema_version": 1, **data}
+        try:
+            # Legacy catalogs without a generated section may still serve revision zero.
+            template = self._template
+            if revision or ENVIRONMENT_BEGIN in template or ENVIRONMENT_END in template:
+                template = render_environment_catalog(template, ServerEnvironments.from_data(data))
+            catalog = _catalog_from_text(template)
+            if _catalog_contracts(catalog) != _catalog_contracts(self._controlled):
+                raise OpsConfigError("发布不得修改机器执行合同")
+            _snapshot(data, catalog, require_weekly=weekly)
+            return EnvironmentSnapshot.build(data, revision, timestamp, catalog=template, editor=editor)
+        except (HotfixCatalogSyncError, ValueError) as exc:
+            raise OpsConfigError(str(exc)) from exc
+
+    @property
+    def _baseline(self) -> dict[str, Any]:
+        view = self.current()
+        return {"environment": view.data(), "catalog": _catalog_from_text(view.catalog)}
+
+    def read_catalog(self) -> str:
+        return self.current().catalog.strip()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database)
@@ -200,7 +265,8 @@ class OpsConfigDraftStore:
         return conn
 
     def initialize(self) -> None:
-        with closing(self._connect()) as conn, conn:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("""CREATE TABLE IF NOT EXISTS ops_config_drafts (
                 revision INTEGER PRIMARY KEY,
                 body TEXT NOT NULL,
@@ -209,16 +275,120 @@ class OpsConfigDraftStore:
                 reason TEXT NOT NULL
             )""")
 
+            conn.execute("""CREATE TABLE IF NOT EXISTS ops_publications (
+                revision INTEGER PRIMARY KEY, body TEXT NOT NULL, sha256 TEXT NOT NULL,
+                published_at TEXT NOT NULL, published_by TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS ops_published (
+                id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL REFERENCES ops_publications(revision)
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS ops_worker_sync (
+                worker_id TEXT PRIMARY KEY, env_revision INTEGER, env_sha256 TEXT, reported_at TEXT NOT NULL
+            )""")
+            row = conn.execute("SELECT revision FROM ops_published WHERE id=1").fetchone()
+            if row is not None:
+                self._active = self._restore(conn, row[0])
+            else:
+                text = self._disk.read_text(encoding="utf-8") if isinstance(self._disk, Path) else self._disk
+                self._active = self._prepare(decode_json(text), 0, "", "disk")
+            self._require_weekly = "gvg_clusters" in self._active.data()
+            self._initialized = True
+
+    def _restore(self, conn: sqlite3.Connection, revision: int) -> EnvironmentSnapshot:
+        row = conn.execute("SELECT * FROM ops_publications WHERE revision=?", (revision,)).fetchone()
+        if not row:
+            raise OpsConfigError("发布版本不存在")
+        view = self._prepare(decode_json(row["body"]), revision, row["published_at"], row["published_by"])
+        if view.sha256 != row["sha256"]:
+            raise OpsConfigError("发布版本摘要不匹配")
+        return view
+
+    @staticmethod
+    def _insert(conn: sqlite3.Connection, view: EnvironmentSnapshot, action: str, reason: str) -> None:
+        conn.execute("INSERT INTO ops_publications VALUES (?,?,?,?,?,?,?)", (
+            view.revision, view.body, view.sha256, view.updated_at, view.editor, action, reason,
+        ))
+
+    @staticmethod
+    def _metadata(view: EnvironmentSnapshot) -> dict[str, Any]:
+        return {"published_revision": view.revision, "published_sha256": view.sha256,
+                "published_at": view.updated_at, "published_by": view.editor}
+
+    def publish(self, payload: Any, *, editor: str, mode: str = "publish") -> dict[str, Any]:
+        keys = {"servers": {"region", "env", "action", "server_ids"}, "rollback": {"target_revision"},
+                "publish": {"server_environments", "draft_revision"}}[mode]
+        _fields(payload, keys | {"expected_published_revision", "reason"}, "发布请求")
+        expected = _revision(payload.get("expected_published_revision"))
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str) or len(reason) > 200 or not reason.isprintable():
+            raise OpsConfigError("备注限 200 个可打印字符")
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT revision FROM ops_published WHERE id=1").fetchone()
+            revision = row[0] if row else 0
+            if revision != self._active.revision:
+                self._active = self._restore(conn, revision)
+            if expected != revision:
+                raise DraftConflict("线上版本已更新，请刷新后核对服号再发布")
+            current = self._active
+            if mode == "servers":
+                data = current.data()
+                action = _quick_edit(data, payload)
+            elif mode == "rollback":
+                target = _revision(payload.get("target_revision", revision - 1))
+                if target >= revision:
+                    raise OpsConfigError("请选择更早的发布版本")
+                data = self._restore(conn, target).data()
+                action = f"回滚至 v{target}"
+            elif "draft_revision" in payload and "server_environments" not in payload:
+                number = _revision(payload["draft_revision"])
+                draft = conn.execute("SELECT body FROM ops_config_drafts WHERE revision=?", (number,)).fetchone()
+                if not draft:
+                    raise OpsConfigError("草稿版本不存在")
+                body = decode_json(draft[0])
+                if _catalog_contracts(body["catalog"]) != _catalog_contracts(self._controlled):
+                    raise OpsConfigError("不可发布包含机器执行合同变更的草稿")
+                data = body["environment"]
+                action = f"发布草稿 v{number} 的环境映射"
+            elif "server_environments" in payload and "draft_revision" not in payload:
+                data = payload["server_environments"]
+                action = "发布完整环境映射"
+            else:
+                raise OpsConfigError("请提供 server_environments 或 draft_revision 之一")
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            view = self._prepare(data, revision + 1, now, editor, weekly=self._require_weekly)
+            if revision == 0:
+                self._insert(conn, current, "初始基线", "")
+            self._insert(conn, view, action, reason.strip())
+            conn.execute("INSERT OR REPLACE INTO ops_published VALUES (1, ?)", (view.revision,))
+            conn.commit()
+            self._active = view
+            return self._metadata(view)
+
     def state(self) -> dict[str, Any]:
-        with closing(self._connect()) as conn, conn:
+        if not self._initialized:
+            self.initialize()
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
+            pointer = conn.execute("SELECT revision FROM ops_published WHERE id=1").fetchone()
+            if pointer and pointer[0] != self._active.revision:
+                self._active = self._restore(conn, pointer[0])
+            view = self._active
+            publications = conn.execute("""SELECT revision, sha256, published_at, published_by, action, reason
+                FROM ops_publications ORDER BY revision DESC LIMIT 30""").fetchall()
+            workers = conn.execute("SELECT * FROM ops_worker_sync ORDER BY reported_at DESC LIMIT 100").fetchall()
+            baseline = self._baseline
             row = self._latest(conn)
             history = conn.execute(
                 "SELECT revision, created_at, editor, reason FROM ops_config_drafts ORDER BY revision DESC LIMIT 30"
             ).fetchall()
         return {
-            "baseline": deepcopy(self._baseline),
-            "draft": self._body(row),
+            **self._metadata(view), "current_environments": view.data(),
+            "published_history": [dict(entry) for entry in publications],
+            "workers": [{**dict(w), "in_sync": w["env_revision"] == view.revision and
+                         w["env_sha256"] in (None, view.sha256)} for w in workers],
+            "baseline": baseline,
+            "draft": self._body(row) if row else {"revision": 0, **deepcopy(baseline)},
             "history": [{**dict(item), "reason": DRAFT_REASONS.get(item["reason"], "未记录")} for item in history],
             "reason_options": dict(DRAFT_REASONS),
         }
@@ -236,10 +406,11 @@ class OpsConfigDraftStore:
             self._check_revision(self._latest(conn), base_revision)
         # Compare against the source of truth; successive saves aren't releases.
         changes: list[str] = []
+        baseline = self._baseline
         for title, before, after in (
-            ("服务器环境", _json(self._baseline["environment"], pretty=True), _json(snapshot["environment"], pretty=True)),
-            ("规划说明", self._baseline["catalog"]["guide"], snapshot["catalog"]["guide"]),
-            ("调用合同", _catalog_contracts(self._baseline["catalog"]), _catalog_contracts(snapshot["catalog"])),
+            ("服务器环境", _json(baseline["environment"], pretty=True), _json(snapshot["environment"], pretty=True)),
+            ("规划说明", baseline["catalog"]["guide"], snapshot["catalog"]["guide"]),
+            ("调用合同", _catalog_contracts(baseline["catalog"]), _catalog_contracts(snapshot["catalog"])),
         ):
             changes.extend(unified_diff(before.splitlines(), after.splitlines(), f"现有/{title}", f"草稿/{title}", lineterm=""))
         return {"changes": changes}

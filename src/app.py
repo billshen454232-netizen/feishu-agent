@@ -54,7 +54,7 @@ from .gvg_connection import GVG_QUERY_PATH
 from .gvg_topology import GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH
 from .execution_report import ExecutionReportStore
 from .feishu_client import FeishuClient
-from .message_jobs import WORKER_REGIONS, MessageJob, MessageJobStore
+from .message_jobs import WORKER_REGIONS, ConfigStale, MessageJob, MessageJobStore
 from .message_worker import MessageJobProcessor, MessageJobQueue, result_card_detail
 from .muliu_executor import MuliuExecutor
 from .muliu_firewall import MuliuFirewall
@@ -64,7 +64,7 @@ from .muliu_routing import MuliuPlanRouteResolver
 from .muliu_catalog_index import CatalogRecallHintStore
 from .muliu_planner import MuliuPlanner
 from .muliu_script_catalog import BACKEND_BAYE_CHECK, MuliuScriptCatalog
-from .muliu_worker import GatewayWorkerClient, MuliuWorker
+from .muliu_worker import GatewayWorkerClient, MuliuWorker, WorkerEnvironmentStore
 from .operation_message import build_execution_status_card, format_execution_result, mask_sensitive_operation_data
 from .script_knowledge_base import ScriptKnowledgeBase
 from .utils.diagnostics import install_stack_dump_signals
@@ -104,8 +104,27 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     threshold_store = ThresholdStore(config.job_queue.database_path)
     threshold_store.initialize()
     # The Planner sees hotfix keys from the live registry; executed plans use the static executable contracts.
-    script_catalog = HotfixPlannerCatalog(config.muliu.script_catalog_path, threshold_store)
-    executable_contracts = MuliuScriptCatalog(config.muliu.script_catalog_path).read_call_contracts()
+    ops_config_drafts = None
+    controlled = MuliuScriptCatalog(config.muliu.script_catalog_path)
+    if config.runtime.role == "gateway":
+        template = controlled.read()
+        controlled = MuliuScriptCatalog.from_text(template)
+        ops_config_drafts = OpsConfigDraftStore(
+            config.job_queue.database_path, Path(config.execution_interpretation.server_environments_path), template,
+        )
+        ops_config_drafts.initialize()
+    catalog_reader = ops_config_drafts.read_catalog if ops_config_drafts else None
+    script_catalog = HotfixPlannerCatalog(config.muliu.script_catalog_path, threshold_store, catalog_reader)
+    executable_contracts = controlled.read_call_contracts()
+
+    def capability_context() -> str:
+        if ops_config_drafts is None:
+            return script_catalog.read_capability_context()
+        with ops_config_drafts.pin() as view:
+            lines = [script_catalog.read_capability_context(), "当前环境服号映射："]
+            lines.extend(f"{m.name}：{','.join(m.server_ids)}" for m in view.assets.all_mappings())
+            return "\n".join(lines)
+
     route_store = ExecutionRouteStore(config.job_queue.database_path)
     route_store.initialize()
     team_kb_reviews = TeamKbReviewStore(config.job_queue.database_path)
@@ -136,7 +155,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     muliu_executor = MuliuExecutor(config.muliu) if config.runtime.role == "local" else None
     route_resolver = MuliuPlanRouteResolver(
         config.execution_interpretation.server_environments_path,
-        executable_contracts,
+        executable_contracts, ops_config_drafts,
     )
     script_knowledge_base = None
     if config.script_knowledge.enabled:
@@ -164,6 +183,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         muliu_firewall=muliu_firewall,
         muliu_executor=muliu_executor,
         route_resolver=route_resolver,
+        environments=ops_config_drafts,
         script_knowledge_base=script_knowledge_base,
         script_catalog=script_catalog,
         intent_router=MuliuIntentRouter(),
@@ -176,7 +196,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             answer_client=ai_client,
             curation_client=interpretation_ai_client,
             knowledge_base=script_knowledge_base,
-            capability_context=script_catalog.read_capability_context,
+            capability_context=capability_context,
             catalog_text=script_catalog.read,
             store=qa_store,
             knowledge_root=config.script_knowledge.path,
@@ -228,25 +248,13 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                 answer_client=admin_chat_client,
                 curation_client=admin_curation_client,
                 knowledge_base=script_knowledge_base,
-                capability_context=script_catalog.read_capability_context,
+                capability_context=capability_context,
                 catalog_text=script_catalog.read,
                 store=qa_store,
                 knowledge_root=config.script_knowledge.path,
             )
             plan_store = PlanStore(config.job_queue.database_path)
             plan_store.initialize()
-            ops_config_drafts = None
-            if config.runtime.role == "gateway" and verifier is not None and config.admin.ops_config_editor_email:
-                try:
-                    drafts = OpsConfigDraftStore(
-                        config.job_queue.database_path,
-                        Path(config.execution_interpretation.server_environments_path).read_text(encoding="utf-8"),
-                        Path(config.muliu.script_catalog_path).read_text(encoding="utf-8"),
-                    )
-                    drafts.initialize()
-                    ops_config_drafts = drafts
-                except (OSError, ValueError, sqlite3.Error) as exc:
-                    logger.error("ops configuration drafts disabled; initialization failed (%s)", type(exc).__name__)
             ops_config_simulator = None
             if ops_config_drafts is not None:
                 # Admin requests run on a separate event loop and need their own HTTP connections.
@@ -255,7 +263,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                 sandbox_thresholds = ThresholdStore(config.job_queue.database_path, read_only=True)
                 admin_planner = MuliuPlanner(
                     ai_client=admin_planning_client,
-                    script_catalog=HotfixPlannerCatalog(config.muliu.script_catalog_path, sandbox_thresholds),
+                    script_catalog=HotfixPlannerCatalog(config.muliu.script_catalog_path, sandbox_thresholds, catalog_reader),
                     max_steps=config.muliu.max_steps,
                     plan_expander=sandbox_thresholds.expand_plan,
                     enable_catalog_folding=True,
@@ -286,7 +294,6 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                     gateway_ai=gateway_ai_ctrl,
                     team_kb_model_broker=team_kb_model_broker,
                     ops_config_drafts=ops_config_drafts,
-                    ops_config_editor_email=config.admin.ops_config_editor_email,
                     ops_config_simulator=ops_config_simulator,
                 ),
                 port=config.admin.port,
@@ -324,6 +331,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     if leases is not None:
         _add_gateway_worker_routes(
             app, config, job_store, job_processor, route_store, executable_contracts, leases=leases,
+            environments=ops_config_drafts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
             team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
             team_kb_model_broker=team_kb_model_broker, report_store=report_store,
@@ -498,7 +506,11 @@ def _create_worker_app(config: Any) -> FastAPI:
     script_catalog = MuliuScriptCatalog(config.muliu.script_catalog_path)
     call_contracts = script_catalog.read_call_contracts()
     firewall = MuliuFirewall(config.muliu, call_contracts=call_contracts)
-    gateway_client = GatewayWorkerClient(config)
+    environments = WorkerEnvironmentStore(
+        Path(config.execution_interpretation.server_environments_path),
+        Path(config.job_queue.database_path).with_name(f"server-environments.{config.runtime.worker_id}.cache.json"),
+    )
+    gateway_client = GatewayWorkerClient(config, environments=environments)
     baye_checks = (
         BayeCheckCoordinator(config.baye_check, gateway_client.submit_followup) if config.baye_check.enabled else None
     )
@@ -508,7 +520,7 @@ def _create_worker_app(config: Any) -> FastAPI:
         gateway_client=gateway_client,
         route_resolver=MuliuPlanRouteResolver(
             config.execution_interpretation.server_environments_path,
-            call_contracts,
+            call_contracts, environments,
         ),
         call_contracts=call_contracts,
         baye_checks=baye_checks,
@@ -547,6 +559,7 @@ def _add_gateway_worker_routes(
     executable_contracts: Any = None,
     *,
     leases: _WorkerLeaseMonitor,
+    environments: OpsConfigDraftStore | None = None,
     feishu_client: Any = None,
     judge_ai_client: Any = None,
     team_kb_reviews: Optional[TeamKbReviewStore] = None,
@@ -571,6 +584,22 @@ def _add_gateway_worker_routes(
             raise HTTPException(status_code=400, detail="invalid worker id")
         return worker_id
 
+    @app.get("/internal/worker/server-environments", include_in_schema=False)
+    async def worker_environments(
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+        if_none_match: Optional[str] = Header(default=None),
+        current_revision: Optional[int] = None,
+    ) -> Response:
+        require_worker(authorization, x_feishu_worker_id)
+        if environments is None:
+            raise HTTPException(503, "environment registry unavailable")
+        view = environments.current()
+        headers = {"ETag": view.etag, "Cache-Control": "private, no-cache"}
+        if if_none_match == view.etag or (if_none_match is None and current_revision == view.revision):
+            return Response(status_code=304, headers=headers)
+        return Response(json.dumps(view.public(), ensure_ascii=False), media_type="application/json", headers=headers)
+
     @app.post("/api/worker/jobs/claim", include_in_schema=False)
     @app.post("/internal/worker/jobs/claim", include_in_schema=False)
     async def claim_worker_job(
@@ -589,8 +618,18 @@ def _add_gateway_worker_routes(
         region = payload.get("route_region")
         if region is not None and region not in WORKER_REGIONS:
             raise HTTPException(status_code=400, detail="invalid route_region")
+        revision, digest = payload.get("env_revision"), payload.get("env_sha256")
+        if "env_revision" in payload and (type(revision) is not int or not 0 <= revision < 2**63):
+            raise HTTPException(400, "invalid env_revision")
+        if "env_sha256" in payload and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise HTTPException(400, "invalid env_sha256")
         leases.scan()
-        job = job_store.claim_next_worker_job(worker_id, route_region=region)
+        job = job_store.claim_next_worker_job(
+            worker_id, route_region=region, env_revision=revision, env_sha256=digest,
+            baseline_sha256=environments.current().sha256 if environments else None,
+        )
+        if isinstance(job, ConfigStale):
+            return {"config_stale": True, "env_revision": job.revision, "env_sha256": job.sha256}
         if job is None:
             return Response(status_code=204)
         step_routes: list[str] = []

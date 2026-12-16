@@ -15,7 +15,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .ai_client import generate_with_provenance
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
@@ -473,12 +473,14 @@ def _parse_json_object(text: str) -> dict[str, Any]:
 class HotfixPlannerCatalog(MuliuScriptCatalog):
     """The Gateway Planner's view of the catalog: hotfix routes and key whitelist come from the live registry."""
 
-    def __init__(self, path: str | Path, store: ThresholdStore) -> None:
+    def __init__(self, path: str | Path, store: ThresholdStore, catalog_reader: Callable[[], str] | None = None) -> None:
         super().__init__(path)
         self._store = store
+        self._catalog_reader = catalog_reader
 
     def read(self) -> str:
-        return self._store.render_planner_catalog(super().read())
+        text = self._catalog_reader() if self._catalog_reader else super().read()
+        return self._store.render_planner_catalog(text)
 
 
 _LABELS = {

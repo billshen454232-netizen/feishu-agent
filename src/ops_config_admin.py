@@ -20,16 +20,15 @@ _MAX_SIMULATE_BYTES = 16 * 1024
 
 
 def create_ops_config_router(
-    store: OpsConfigDraftStore, editor_email: str, simulator: OpsConfigSimulator | None = None,
+    store: OpsConfigDraftStore, simulator: OpsConfigSimulator | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
-    def can_edit(request: Request) -> bool:
-        return bool(editor_email and request.state.access_user_email == editor_email)
+    def operator(request: Request) -> str:
+        identity = request.state.access_identity
+        return f"editor-{sha256(identity.encode()).hexdigest()[:12]}" if identity else "admin"
 
     async def read_edit(request: Request) -> Any:
-        if not can_edit(request):
-            raise HTTPException(403, "仅指定的 Cloudflare Access 用户可以编辑运维配置")
         if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             raise HTTPException(415, "运维配置请求必须使用 application/json")
         body = bytearray()
@@ -44,11 +43,11 @@ def create_ops_config_router(
         return HTMLResponse(OPS_CONFIG_HTML, headers=_NO_STORE)
 
     @router.get("/api/ops-config")
-    def state(request: Request) -> JSONResponse:
+    def state() -> JSONResponse:
         data = store.state()
         return JSONResponse({
             **data,
-            "can_edit": can_edit(request),
+            "can_edit": True,
             "simulator_enabled": simulator is not None,
             "capabilities": build_capabilities(data["baseline"]["catalog"]),
         }, headers=_NO_STORE)
@@ -78,7 +77,30 @@ def create_ops_config_router(
             raise error(400, "text 含无效的 Unicode 字符") from exc
         if simulator is None:
             raise error(503, "本管理台尚未启用在线试跑，请联系维护人员。")
-        return JSONResponse(await simulator.simulate(text.strip()), headers=_NO_STORE)
+        with store.pin():
+            return JSONResponse(await simulator.simulate(text.strip()), headers=_NO_STORE)
+
+    async def release(request: Request, mode: str) -> JSONResponse:
+        try:
+            payload = await read_edit(request)
+            result = await run_in_threadpool(store.publish, payload, editor=operator(request), mode=mode)
+        except DraftConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OpsConfigError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(result, headers=_NO_STORE)
+
+    @router.post("/api/ops-config/servers/publish")
+    async def servers(request: Request) -> JSONResponse:
+        return await release(request, "servers")
+
+    @router.post("/api/ops-config/publish")
+    async def publish(request: Request) -> JSONResponse:
+        return await release(request, "publish")
+
+    @router.post("/api/ops-config/rollback")
+    async def rollback(request: Request) -> JSONResponse:
+        return await release(request, "rollback")
 
     @router.get("/api/ops-config/revisions/{revision}")
     def revision_detail(revision: int) -> JSONResponse:
@@ -102,10 +124,7 @@ def create_ops_config_router(
     async def save(request: Request) -> JSONResponse:
         try:
             payload = await read_edit(request)
-            # The history is visible to read-only users; don't store or show the login account.
-            subject = request.state.access_user_subject
-            editor = f"editor-{sha256(subject.encode('utf-8', errors='surrogatepass')).hexdigest()[:12]}"
-            revision = await run_in_threadpool(store.save, payload, editor=editor)
+            revision = await run_in_threadpool(store.save, payload, editor=operator(request))
         except DraftConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except OpsConfigError as exc:

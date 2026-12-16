@@ -7,6 +7,7 @@ from typing import Literal
 
 from .muliu_plan import MuliuPlan
 from .muliu_script_catalog import BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, MuliuCallContracts
+from .environment_snapshot import EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .gvg_topology import GVG_TOPOLOGY_PATH
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
@@ -44,9 +45,16 @@ class MuliuRouteSnapshot:
 class MuliuPlanRouteResolver:
     """Resolve target servers only through registered call-contract variables."""
 
-    def __init__(self, server_environments_path: str, call_contracts: MuliuCallContracts) -> None:
+    def __init__(self, server_environments_path: str, call_contracts: MuliuCallContracts,
+                 source: EnvironmentSource | None = None) -> None:
         self._server_environments_path = server_environments_path
         self._call_contracts = call_contracts
+        self.source = source
+
+    def weekly_scope(self) -> WeeklyGvgScope:
+        if self.source:
+            return WeeklyGvgScope.from_data(self.source.current().data())
+        return WeeklyGvgScope.load(self._server_environments_path)
 
     def resolve(self, plan: MuliuPlan) -> MuliuRouteSnapshot:
         try:
@@ -59,7 +67,7 @@ class MuliuPlanRouteResolver:
                     raise ValueError("GVG 配置查询必须是国服的单步只读计划")
                 return MuliuRouteSnapshot.from_region("cn")
             if backends == {BACKEND_GVG_CHANGE}:
-                scope = WeeklyGvgScope.load(self._server_environments_path)
+                scope = self.weekly_scope()
                 targets = self._call_contracts.extract_server_ids(plan)
                 if (len(plan.steps) != 1 or len(set(targets)) != len(targets)
                         or not set(targets).issubset(scope.game_servers)):
@@ -75,7 +83,7 @@ class MuliuPlanRouteResolver:
             if plan.route_scope is not None:
                 return MuliuRouteSnapshot.from_region(plan.route_scope)
 
-            environments = ServerEnvironments.load(self._server_environments_path)
+            environments = self.source.current().assets if self.source else ServerEnvironments.load(self._server_environments_path)
             server_ids = self._call_contracts.extract_server_ids(plan)
             region = environments.route_region_for_server_ids(server_ids)
         except (ServerEnvironmentsError, ValueError) as exc:

@@ -52,6 +52,7 @@ from .execution_report import (
     result_scope,
 )
 from .qa_library import DOMAIN_TEAM_KB, QA_PENDING, QA_REUSED, QaService
+from .environment_snapshot import EnvironmentSource
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
 from .team_kb_questions import REPLY_HEADER as TEAM_KB_REPLY_HEADER
 from .team_kb_questions import strip_prefix as strip_team_kb_prefix
@@ -246,6 +247,7 @@ class MessageJobProcessor:
         blocked_guidance_ai_client: AIClient | None = None,
         blocked_guidance_timeout_seconds: float = 30.0,
         max_concurrent: int = 4,
+        environments: EnvironmentSource | None = None,
     ) -> None:
         if type(max_concurrent) is not int or max_concurrent < 1:
             raise ValueError("max_concurrent must be a positive integer")
@@ -262,6 +264,7 @@ class MessageJobProcessor:
         self._muliu_firewall = muliu_firewall
         self._muliu_executor = muliu_executor
         self._route_resolver = route_resolver
+        self._environments = environments
         self._script_knowledge_base = script_knowledge_base
         self._script_catalog = script_catalog
         # Retained as an optional observability hint. It must never choose the
@@ -333,6 +336,12 @@ class MessageJobProcessor:
         )
 
     async def process_one(self, message_id: str) -> None:
+        if self._environments:
+            with self._environments.pin():
+                return await self._process_one(message_id)
+        await self._process_one(message_id)
+
+    async def _process_one(self, message_id: str) -> None:
         job = self._store.get(message_id)
         if job is None:
             logger.warning("job missing message_id=%s", message_id)
@@ -645,7 +654,12 @@ class MessageJobProcessor:
         """Parse the stored plan and launch it after an atomic confirmation claim."""
         try:
             plan = parse_plan(pending_job.plan_json, max_steps=self._config.muliu.max_steps)
-        except MuliuPlanError as exc:
+            view = self._environments.current() if self._environments else None
+            if view and self._route_resolver:
+                with self._environments.pin(view):
+                    if self._route_resolver.resolve(plan).region != pending_job.route_region:
+                        raise MuliuRoutingError("确认期间服号路由已变更，请重新发起请求")
+        except (MuliuPlanError, MuliuRoutingError) as exc:
             error = str(exc)
             result = MuliuExecutionResult(
                 summary=pending_job.text,
@@ -681,7 +695,7 @@ class MessageJobProcessor:
                     status_card=build_execution_status_card(result, detail=result_card_detail(reply, result)),
                 )
                 return False
-            if not self._store.queue_for_worker(pending_job.message_id):
+            if not self._store.queue_for_worker(pending_job.message_id, env_revision=view.revision if view else 0):
                 error = "确认计划无法进入内网 Worker 队列"
                 result = MuliuExecutionResult(
                     summary=plan.summary,
@@ -834,7 +848,10 @@ class MessageJobProcessor:
                 raise MuliuPlanError("Muliu 防火墙尚未初始化")
             self._muliu_firewall.validate(plan)
             route = self._resolve_route_snapshot(plan)
-            if not self._store.queue_read_query_for_worker(job.message_id, _plan_to_json(plan), route.region):
+            if not self._store.queue_read_query_for_worker(
+                job.message_id, _plan_to_json(plan), route.region,
+                env_revision=self._environments.current().revision if self._environments else 0,
+            ):
                 raise MuliuPlanError("预检请求无法进入 Worker 队列。")
         except (MuliuFirewallError, MuliuRoutingError, MuliuPlanError) as exc:
             await self._reply_and_finish(job.message_id, format_rejection(str(exc)))
@@ -872,7 +889,8 @@ class MessageJobProcessor:
         mode, _, argument = plan.steps[0].args
         try:
             identifier, cluster, targets = parse_preview(log, job.message_id)
-            scope = WeeklyGvgScope.load(self._config.execution_interpretation.server_environments_path)
+            scope = (WeeklyGvgScope.from_data(self._environments.current().data()) if self._environments else
+                     WeeklyGvgScope.load(self._config.execution_interpretation.server_environments_path))
             keep = mode == "preview-keep"
             if (change_request(job.text) != (mode, argument) or cluster != scope.cluster
                     or not set(targets).issubset(scope.game_servers) or (keep and argument in targets)):
@@ -1135,7 +1153,7 @@ class MessageJobProcessor:
         is_failure = task.kind == INTERPRETATION_FAILURE
         max_chars = self._config.execution_interpretation.max_execution_data_chars
         environment_context = _load_environment_context(
-            self._config.execution_interpretation.server_environments_path
+            self._config.execution_interpretation.server_environments_path, self._environments
         )
         if is_failure:
             prompt = _build_failure_diagnosis_prompt(
@@ -1757,7 +1775,8 @@ class MessageJobProcessor:
     def _group_servers_by_region(self, server_ids: list[str]) -> list[tuple[str | None, str, list[str]]]:
         """Split servers by owning region (first-seen order); unknown servers go to a ``None`` group."""
         try:
-            environments = ServerEnvironments.load(self._config.execution_interpretation.server_environments_path)
+            environments = (self._environments.current().assets if self._environments else
+                            ServerEnvironments.load(self._config.execution_interpretation.server_environments_path))
         except ServerEnvironmentsError:
             logger.warning("clear notification: environments unavailable, using fallback group", exc_info=True)
             return [(None, "", list(server_ids))]
@@ -2148,10 +2167,10 @@ def _build_clean_execution_data(result: MuliuExecutionResult, *, max_chars: int)
     return "\n".join(lines).strip()[:max_chars]
 
 
-def _load_environment_context(path: str) -> str:
+def _load_environment_context(path: str, source: EnvironmentSource | None = None) -> str:
     """Load only validated environment ownership facts, never connection data."""
     try:
-        environments = ServerEnvironments.load(path)
+        environments = source.current().assets if source else ServerEnvironments.load(path)
     except ServerEnvironmentsError:
         logger.warning("execution interpretation environment context unavailable", exc_info=True)
         return "（环境资产配置当前不可用；不要据此推断环境归属。）"

@@ -55,7 +55,7 @@ def _body(store):
             "catalog": draft["catalog"]}
 
 
-def test_only_verified_editor_can_write(configuration):
+def test_shared_admin_guard_allows_loopback_and_verified_access(configuration):
     client, store = configuration
     payload = _body(store)
     assert "运维配置" in client.get("/").text
@@ -66,8 +66,12 @@ def test_only_verified_editor_can_write(configuration):
         {**_headers("viewer"), "x-admin-operator": EDITOR},
         _headers("no-subject"), _headers("service"),
     ):
-        assert client.get("/api/ops-config", headers=headers).json()["can_edit"] is False
-        assert client.put("/api/ops-config/draft", json=payload, headers=headers).status_code == 403
+        assert client.get("/api/ops-config", headers=headers).json()["can_edit"] is True
+        assert client.post("/api/ops-config/preview", json=payload, headers=headers).status_code == 200
+    for path in ("servers/publish", "publish", "rollback", "simulate", "preview"):
+        for bad in ({**CSRF, "x-admin-proxy": "bogus"}, _headers("invalid"), {},
+                    {"x-admin-proxy": "cloudflare-access", "cf-access-jwt-assertion": "viewer"}):
+            assert client.post(f"/api/ops-config/{path}", json={}, headers=bad).status_code == 403
     assert client.put("/api/ops-config/draft", json=payload, headers=_headers("invalid")).status_code == 403
     assert client.put("/api/ops-config/draft", json=payload, headers={
         key: value for key, value in _headers("owner").items() if key != "x-admin-request"
@@ -78,7 +82,7 @@ def test_only_verified_editor_can_write(configuration):
     assert response.headers["cache-control"] == "no-store"
 
 
-def test_preview_save_history_and_no_publish_route(configuration):
+def test_preview_save_history_and_reject_draft_payload_on_publish(configuration):
     client, store = configuration
     headers = _headers("owner")
     payload = _body(store)
@@ -103,7 +107,7 @@ def test_preview_save_history_and_no_publish_route(configuration):
     assert state["history"][0]["reason"] == state["reason_options"]["both"] == "同时调整环境和注册表"
     assert client.get("/api/ops-config/revisions/1", headers=_headers("viewer")).json() == state["draft"]
     assert client.get("/api/ops-config/revisions/2", headers=headers).status_code == 404
-    assert client.post("/api/ops-config/publish", json=payload, headers=headers).status_code == 404
+    assert client.post("/api/ops-config/publish", json=payload, headers=headers).status_code == 400
     assert client.put("/api/ops-config/draft", json=payload, headers=headers).status_code == 409
 
 
@@ -181,16 +185,11 @@ def test_db_compare_and_swap_with_two_store_instances(tmp_path):
     assert WeeklyGvgScope.from_data(first.revision(1)["environment"]) == WeeklyGvgScope.load(CONFIG / "server_environments.json")
 
 
-@pytest.mark.parametrize(("access_configured", "editor", "draft_status", "can_edit"), [
-    (True, "", 404, False),
-    (True, [EDITOR], 404, False),
-    (False, EDITOR, 404, False),
-    (True, f"{EDITOR},viewer@example.test", 200, False),
-    (True, f" {EDITOR.upper()} ", 200, True),
+@pytest.mark.parametrize(("access_configured", "editor"), [
+    (True, None), (False, None), (True, [EDITOR]), (False, EDITOR),
+    (True, f"{EDITOR},viewer@example.test"), (True, f" {EDITOR.upper()} "),
 ])
-def test_gateway_keeps_serving_with_optional_draft_configuration(
-    monkeypatch, tmp_path, access_configured, editor, draft_status, can_edit,
-):
+def test_gateway_keeps_serving_with_optional_draft_configuration(monkeypatch, tmp_path, access_configured, editor):
     from src.app import create_app
 
     admin_apps = []
@@ -207,7 +206,9 @@ def test_gateway_keeps_serving_with_optional_draft_configuration(
 
     monkeypatch.setattr("src.app.AdminServer", CaptureAdminServer)
     monkeypatch.setattr("src.app.CloudflareAccessVerifier", lambda *_: TestAccessVerifier())
-    admin_config = {"enabled": True, "ops_config_editor_email": editor}
+    admin_config = {"enabled": True}
+    if editor is not None:
+        admin_config["ops_config_editor_email"] = editor
     if access_configured:
         admin_config.update(access_team_domain="test.cloudflareaccess.com", access_aud="test-audience")
     config = tmp_path / "gateway-config.json"
@@ -230,15 +231,11 @@ def test_gateway_keeps_serving_with_optional_draft_configuration(
             headers = _headers("owner") if access_configured else CSRF
             home = admin.get("/", headers=headers)
             assert home.status_code == 200
-            assert ("运维配置" in home.text) is (draft_status == 200)
-            state = admin.get("/api/ops-config", headers=headers)
-            assert state.status_code == draft_status
-            if draft_status == 200:
-                assert state.json()["can_edit"] is can_edit
-            if can_edit:
-                assert state.json()["baseline"]["environment"] == json.loads(
-                    (CONFIG / "server_environments.json").read_text(encoding="utf-8")
-                )
-            else:
-                expected = 403 if draft_status == 200 else 404
-                assert admin.put("/api/ops-config/draft", json={}, headers=headers).status_code == expected
+            assert "运维配置" in home.text
+            state = admin.get("/api/ops-config", headers=headers).json()
+            assert state["can_edit"] is True
+            assert state["baseline"]["environment"] == json.loads(
+                (CONFIG / "server_environments.json").read_text(encoding="utf-8")
+            )
+            payload = {**state["baseline"], "base_revision": 0, "reason": "environment"}
+            assert admin.put("/api/ops-config/draft", json=payload, headers=headers).status_code == 200

@@ -5,6 +5,7 @@ import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +53,12 @@ class MessageJob:
     scope: str = ""
 
 
+@dataclass(frozen=True)
+class ConfigStale:
+    revision: int
+    sha256: str
+
+
 class MessageJobStore:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = Path(database_path)
@@ -94,6 +101,7 @@ class MessageJobStore:
             self._add_column_if_missing(conn, "confirmation_method", "TEXT NOT NULL DEFAULT 'text'")
             self._add_column_if_missing(conn, "include_execution_logs", "INTEGER NOT NULL DEFAULT 1")
             self._add_column_if_missing(conn, "route_region", "TEXT NOT NULL DEFAULT ''")
+            self._add_column_if_missing(conn, "env_revision", "INTEGER NOT NULL DEFAULT 0")
             self._add_column_if_missing(conn, "worker_id", "TEXT NOT NULL DEFAULT ''")
             self._add_column_if_missing(conn, "worker_leased_at", "INTEGER")
             self._add_column_if_missing(conn, "planning_model", "TEXT NOT NULL DEFAULT ''")
@@ -201,21 +209,21 @@ class MessageJobStore:
         """Record that a confirmed request is being submitted to Muliu."""
         self._update_status(message_id, "submission_in_progress", self._now(now))
 
-    def queue_read_query_for_worker(self, message_id: str, plan_json: str, route_region: str) -> bool:
+    def queue_read_query_for_worker(self, message_id: str, plan_json: str, route_region: str, *, env_revision: int = 0) -> bool:
         """Queue a query after the Gateway has validated its dedicated read contract."""
         with self._connect() as conn:
             updated = conn.execute(
                 """
                 UPDATE message_jobs
-                SET status = 'queued_for_worker', plan_json = ?, route_region = ?, updated_at = ?
+                SET status = 'queued_for_worker', plan_json = ?, route_region = ?, env_revision = ?, updated_at = ?
                 WHERE message_id = ? AND status = 'processing'
                 """,
-                (plan_json, route_region, self._now(None), message_id),
+                (plan_json, route_region, env_revision, self._now(None), message_id),
             )
             conn.commit()
         return updated.rowcount == 1
 
-    def queue_for_worker(self, message_id: str, now: int | None = None) -> bool:
+    def queue_for_worker(self, message_id: str, now: int | None = None, *, env_revision: int = 0) -> bool:
         """Make a locally validated, confirmed plan available to an intranet worker."""
         timestamp = self._now(now)
         with self._connect() as conn:
@@ -223,18 +231,19 @@ class MessageJobStore:
                 """
                 UPDATE message_jobs
                 SET status = 'queued_for_worker', worker_id = '', worker_leased_at = NULL,
-                    updated_at = ?
+                    env_revision = ?, updated_at = ?
                 WHERE message_id = ? AND status = 'confirmed'
                       AND route_region IN (?, ?)
                 """,
-                (timestamp, message_id, *WORKER_REGIONS),
+                (env_revision, timestamp, message_id, *WORKER_REGIONS),
             )
             conn.commit()
         return updated.rowcount == 1
 
     def claim_next_worker_job(
-        self, worker_id: str, now: int | None = None, *, route_region: str | None = None
-    ) -> MessageJob | None:
+        self, worker_id: str, now: int | None = None, *, route_region: str | None = None,
+        env_revision: int | None = None, env_sha256: str | None = None, baseline_sha256: str | None = None,
+    ) -> MessageJob | ConfigStale | None:
         """Lease one regional queue head. Legacy callers take the oldest available head."""
         if route_region is not None and route_region not in WORKER_REGIONS:
             raise ValueError("invalid worker route_region")
@@ -242,6 +251,17 @@ class MessageJobStore:
         timestamp = self._now(now)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # Publication and lease share the same SQLite write lock. Commit reports even on stale/idle claims.
+            if baseline_sha256 is not None:
+                reported_at = datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
+                conn.execute("INSERT OR REPLACE INTO ops_worker_sync VALUES (?,?,?,?)",
+                             (worker_id, env_revision, env_sha256, reported_at))
+                published = conn.execute("""SELECT revision, sha256 FROM ops_published
+                    JOIN ops_publications USING (revision) WHERE id=1""").fetchone()
+                revision, digest = tuple(published) if published else (0, baseline_sha256)
+                if ((env_revision is not None and env_revision != revision) or
+                        (env_sha256 is not None and env_sha256 != digest)):
+                    return ConfigStale(revision, digest)
             # Probe only the index head of each requested region, even for a long busy queue.
             candidates = []
             for region in regions:
@@ -253,7 +273,7 @@ class MessageJobStore:
                     continue
                 head = conn.execute(
                     """
-                    SELECT created_at, message_id FROM message_jobs
+                    SELECT created_at, message_id, env_revision FROM message_jobs
                     WHERE status = 'queued_for_worker' AND route_region = ?
                     ORDER BY created_at ASC, message_id ASC LIMIT 1
                     """,
@@ -263,8 +283,9 @@ class MessageJobStore:
                     candidates.append(head)
             row = min(candidates, key=tuple, default=None)
             if row is None:
-                conn.rollback()
                 return None
+            if env_revision is not None and env_revision < row["env_revision"]:
+                return ConfigStale(row["env_revision"], "")
             updated = conn.execute(
                 """
                 UPDATE message_jobs

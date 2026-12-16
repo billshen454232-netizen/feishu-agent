@@ -103,6 +103,24 @@ OPS_CONFIG_HTML = r"""<!doctype html>
     .grid, .cap-grid { grid-template-columns: 1fr; }
     .workspace > .panel { padding: 14px; }
   }
+  .server-tools { display: grid; grid-template-columns: 1fr 1fr 2fr 1.5fr auto; align-items: end; gap: 10px; }
+  .server-tools label { min-width: 0; margin: 0; }
+  .server-tools select, .server-tools input, .server-tools button { width: 100%; min-height: 38px; }
+  .server-table { max-height: 194px; overflow: auto; margin: 8px 0; border-block: 1px solid var(--line); }
+  .server-row { display: grid; grid-template-columns: 175px 1fr; gap: 10px; align-items: baseline; padding: 5px 0; }
+  .server-row + .server-row { border-top: 1px solid var(--line); }
+  .server-row button { padding: 1px 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .server-row button:hover { color: var(--bad); border-color: currentColor; }
+  .server-row > div { display: flex; flex-wrap: wrap; gap: 4px; }
+  .server-row strong, #server-history, #worker-sync { overflow-wrap: anywhere; }
+  #server-filter { max-width: 300px; }
+  #server-history .actions { padding: 6px 0; border-bottom: 1px solid var(--line); }
+  #server-history span { flex: 1; }
+  @media (max-width: 850px) {
+    .server-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .server-tools .actions { grid-column: 1 / -1; }
+    .server-row { grid-template-columns: 1fr; gap: 4px; }
+  }
 </style>
 </head>
 <body>
@@ -110,6 +128,26 @@ OPS_CONFIG_HTML = r"""<!doctype html>
   <div class="top"><h1>运维配置</h1><a class="back" href="/">审批台</a><a class="back" href="/routes">执行路线</a></div>
 </div></header>
 <main><div class="wrap workspace">
+  <section class="panel" aria-labelledby="servers-title">
+    <div class="actions"><h2 id="servers-title">服务器快速管理（免重启热更）</h2>
+      <strong id="server-version"></strong><button id="server-refresh" type="button">刷新状态</button></div>
+    <p class="hint" id="worker-sync">正在读取 Worker 同步状态…</p>
+    <fieldset id="server-controls" disabled>
+      <form id="server-form" class="server-tools">
+        <label><span>区域</span><select id="server-region" required></select></label>
+        <label><span>环境</span><select id="server-env" required></select></label>
+        <label><span>服号</span><input id="server-ids" required placeholder="逗号或空格分隔多个服号"></label>
+        <label><span>备注（可选）</span><input id="server-reason" maxlength="200" placeholder="请勿填写敏感信息"></label>
+        <div class="actions"><button class="primary" type="submit" value="add">校验并发布生效</button></div>
+      </form>
+      <p class="state" id="server-status" role="status"></p>
+      <div class="actions"><input type="search" id="server-filter" aria-label="筛选服号" placeholder="搜索区域、环境或服号">
+        <button type="submit" form="server-form" value="remove" class="remove">删除输入的服号</button>
+        <span class="hint">点击下方服号可单独删除，确认后生效。</span></div>
+      <div class="server-table" id="server-list"></div>
+      <details><summary>最近发布历史与回滚</summary><div id="server-history"></div></details>
+    </fieldset>
+  </section>
   <section class="panel sandbox" id="sandbox" aria-labelledby="sandbox-title">
     <h2 id="sandbox-title">在线试跑沙箱<span class="hint">（仅模拟解析，绝不执行）</span></h2>
     <p class="hint" id="sim-help">使用当前生效配置。请按和机器人对话的方式输入需求，勿填写凭据或其他敏感信息。</p>
@@ -376,6 +414,7 @@ async function request(progress, action) {
   status(progress);
   try { await action(); }
   catch (err) {
+    if (!live) serverStatus(err.message, true);
     status(err.message + (err.httpStatus === 409 ? "\n当前编辑未被覆盖。请先保留未保存内容，再重新读取草稿。" : ""), true);
   } finally {
     busy = false;
@@ -542,8 +581,109 @@ function showHistory(entries) {
   }
 }
 
+let live = null, publishing = false;
+function serverStatus(text, error = false) {
+  $("server-status").textContent = text;
+  $("server-status").classList.toggle("error", error);
+}
+function serverOptions(id, entries) {
+  const select = $(id), previous = select.value;
+  select.replaceChildren(...entries.map(([key, name]) => new Option(name, key)));
+  if (entries.some(([key]) => key === previous)) select.value = previous;
+}
+function selectEnvs() {
+  const data = live.current_environments;
+  const region = data.regions[$("server-region").value];
+  serverOptions("server-env", Object.keys(region.environments).map(key => [key, data.environment_labels?.[key] || key]));
+}
+function serverRows() {
+  const data = live.current_environments, list = $("server-list");
+  const query = $("server-filter").value.trim().toLowerCase();
+  list.replaceChildren();
+  for (const [region, item] of Object.entries(data.regions)) {
+    for (const [env, ids] of Object.entries(item.environments)) {
+      const label = `${item.name} / ${data.environment_labels?.[env] || env}`;
+      const matches = `${label} ${region} ${env}`.toLowerCase().includes(query) ? ids : ids.filter(id => id.includes(query));
+      if (!matches.length) continue;
+      const row = node("div", undefined, "server-row"), members = node("div");
+      for (const id of matches) {
+        const remove = button(id, () => releaseServers({region, env, action:"remove", server_ids:[id]}));
+        remove.title = `删除 ${label} 的 ${id} 服`;
+        remove.setAttribute("aria-label", remove.title);
+        members.append(remove);
+      }
+      row.append(node("strong", label), members);
+      list.append(row);
+    }
+  }
+  if (!list.childElementCount) list.append(node("p", "没有匹配的服号。", "hint"));
+}
+function showServers(data) {
+  live = data;
+  $("server-version").textContent = `生效 v${data.published_revision} · SHA-256 ${data.published_sha256.slice(0,12)}`;
+  $("server-version").title = data.published_sha256;
+  $("worker-sync").textContent = "Worker 同步  " + (data.workers.map(w =>
+    `${w.worker_id} ${w.env_revision == null ? "未上报版本" : `v${w.env_revision} ${w.in_sync ? "已对齐" : "待同步"}`} · ${new Date(w.reported_at).toLocaleString()}`
+  ).join("  /  ") || "暂无上报");
+  serverOptions("server-region", Object.entries(data.current_environments.regions).map(([key,r]) => [key,r.name]));
+  selectEnvs();
+  serverRows();
+  const history = $("server-history");
+  history.replaceChildren();
+  for (const entry of data.published_history) {
+    const row = node("div", undefined, "actions");
+    const date = entry.published_at ? new Date(entry.published_at).toLocaleString() : "";
+    row.append(node("span", `v${entry.revision} · ${entry.action} ${entry.reason} · ${entry.published_by} ${date}`));
+    if (entry.revision !== data.published_revision) {
+      row.append(button(`回滚到 v${entry.revision}`, () => releaseServers({target_revision:entry.revision})));
+    }
+    history.append(row);
+  }
+  if (!history.childElementCount) history.append(node("p", "当前使用初始基线，尚无发布记录。"));
+  $("server-controls").disabled = publishing;
+}
+async function releaseServers(change) {
+  if (publishing || busy || !live) return;
+  const rollback = change.target_revision !== undefined;
+  const summary = rollback ? `回滚全部环境到 v${change.target_revision}` :
+    `${change.region}/${change.env} ${change.action === "add" ? "新增" : "删除"} ${change.server_ids.join(", ")}`;
+  if (!confirm(`当前 v${live.published_revision}，确认${summary}？\n发布后立即生效。`)) return;
+  publishing = true;
+  $("server-controls").disabled = true;
+  serverStatus("正在校验并发布…");
+  let saved;
+  try {
+    saved = await api("POST", rollback ? "/rollback" : "/servers/publish", {
+      ...change, reason:$("server-reason").value.trim(), expected_published_revision:live.published_revision,
+    });
+    $("server-ids").value = $("server-reason").value = "";
+    showServers(await api("GET"));
+    serverStatus(`v${saved.published_revision} 已生效。可在下方沙箱试跑。`);
+  } catch (err) {
+    serverStatus((saved ? `v${saved.published_revision} 发布成功，刷新失败。` : "") + err.message, true);
+  } finally {
+    publishing = false;
+    $("server-controls").disabled = false;
+  }
+}
+$("server-region").addEventListener("change", selectEnvs);
+$("server-filter").addEventListener("input", serverRows);
+$("server-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const ids = $("server-ids").value.split(/[\s,，]+/).filter(Boolean);
+  if (!ids.length || ids.some(id => !/^[0-9]{3,8}$/.test(id))) return serverStatus("请输入 3–8 位数字服号。", true);
+  releaseServers({region:$("server-region").value, env:$("server-env").value,
+    action:event.submitter?.value || "add", server_ids:ids});
+});
+$("server-refresh").addEventListener("click", async () => {
+  if (publishing || busy) return;
+  try { showServers(await api("GET")); serverStatus("状态已刷新。"); }
+  catch (err) { serverStatus(err.message, true); }
+});
+
 async function load() {
   const data = await api("GET");
+  showServers(data);
   simulatorEnabled = data.simulator_enabled === true;
   $("sim-submit").disabled = !simulatorEnabled || simBusy;
   if (!simulatorEnabled) simulationStatus("本管理台尚未启用在线试跑。");
