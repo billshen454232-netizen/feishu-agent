@@ -1,5 +1,9 @@
+import asyncio
 import time
 import json
+
+import httpx
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -221,6 +225,53 @@ def test_create_app_with_enabled_knowledge_base(tmp_path):
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_gateway_regional_claim_does_not_wait_for_expiry_notification(monkeypatch, tmp_path):
+    config_path = write_config(tmp_path)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["runtime"] = {"role": "gateway", "worker_token": "worker-secret", "lease_timeout_seconds": 60}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    notified = []
+
+    async def slow_delivery(self, job, *args, **kwargs):
+        notified.append(job.message_id)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr("src.app.MessageJobProcessor.deliver_execution_result", slow_delivery)
+    app = create_app(config_path)
+    store = MessageJobStore(tmp_path / "jobs.sqlite3")
+    headers = {"Authorization": "Bearer worker-secret", "X-Feishu-Worker-Id": "worker-a"}
+    path = "/api/worker/jobs/claim"
+    legacy_path = "/internal/worker/jobs/claim"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway", headers=headers,
+    ) as client:
+        for mid, region in (("expired", "cn"), ("next", "cn"), ("other", "overseas")):
+            store.create_if_new(mid, "evt_" + mid, "oc", "ou", "查询")
+            store.mark_processing(mid)
+            assert store.queue_read_query_for_worker(mid, "{}", region)
+        assert store.claim_next_worker_job("worker-a", now=1, route_region="cn").message_id == "expired"
+        for value in ("global", " ", False, [], {}):
+            assert (await client.post(path, json={"route_region": value})).status_code == 400
+        assert (await client.post(legacy_path, content=b"bad")).status_code == 400
+        assert (await client.post(path, headers={"Authorization": "invalid"})).status_code == 401
+        response = await asyncio.wait_for(client.post(path, json={"route_region": "overseas"}), 2)
+        assert response.json()["message_id"] == "other"
+        assert store.get("expired").status == "submitted_result_unknown"
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await client.post(legacy_path, json={})).json()["message_id"] == "next"
+        assert (await client.post(path)).status_code == 204
+        assert not finished.is_set()
+    assert notified == ["expired"]
+    assert finished.is_set()
 
 
 def test_gateway_worker_result_route_persists_and_interprets_patch_query(monkeypatch, tmp_path):

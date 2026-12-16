@@ -1,4 +1,7 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 
 from src.message_jobs import MessageJobStore
 
@@ -306,7 +309,7 @@ def test_confirmed_worker_route_region_persists_with_the_job(tmp_path):
     assert job.route_region == "cn"
 
 
-def test_worker_claim_is_globally_serialized_and_owned_by_one_worker(tmp_path):
+def test_worker_claim_is_serialized_per_region_and_owned_by_one_worker(tmp_path):
     store = MessageJobStore(tmp_path / "jobs.sqlite3")
     store.initialize()
     _queue_confirmed_worker_job(store, "first", now=1000)
@@ -330,6 +333,63 @@ def test_worker_claim_is_globally_serialized_and_owned_by_one_worker(tmp_path):
     assert second is not None
     assert second.message_id == "second"
     assert second.worker_id == "worker-b"
+
+
+def _queue_query(store, message_id, region, now=1000):
+    store.create_if_new(message_id, "evt_" + message_id, "oc", "ou", "查询", now=now)
+    store.mark_processing(message_id, now=now)
+    assert store.queue_read_query_for_worker(message_id, "{}", region)
+
+
+def test_worker_region_race_and_recovery_preserve_both_leases(tmp_path):
+    store = MessageJobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    for region in ("cn", "overseas"):
+        for suffix in ("-b", "-a"):
+            _queue_query(store, region + suffix, region)
+
+    def claim(region):
+        return store.claim_next_worker_job("shared", now=1010, route_region=region)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = list(pool.map(claim, ["cn", "overseas", None] * 2))
+    assert sorted(job.message_id for job in jobs if job) == ["cn-a", "overseas-a"]
+    store.initialize()
+    assert store.expire_stale_unfinished(now=1020, recovery_window_seconds=10) == []
+    assert store.list_recoverable_unfinished(now=1020, recovery_window_seconds=60) == []
+    assert claim(None) is claim("cn") is claim("overseas") is None
+    assert store.renew_worker_lease("overseas-a", "shared", now=1035)
+    expired = store.expire_worker_leases(30, now=1041)
+    assert [(job.message_id, job.status) for job in expired] == [("cn-a", "submitted_result_unknown")]
+    assert store.complete_worker_job("cn-a", "shared", status="done") is None
+    assert store.claim_next_worker_job("other", route_region="cn").message_id == "cn-b"
+    assert store.claim_next_worker_job("other", route_region="overseas") is None
+    assert store.complete_worker_job("overseas-a", "shared", status="done")
+    assert store.claim_next_worker_job("legacy").message_id == "overseas-b"
+
+
+def test_legacy_worker_selects_oldest_free_region_and_ignores_dirty_rows(tmp_path):
+    store = MessageJobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    for region in ("", "global"):
+        _queue_query(store, "bad-" + region, region, now=900)
+        _queue_query(store, "busy-" + region, region, now=901)
+    with sqlite3.connect(store.database_path) as conn:
+        conn.execute("UPDATE message_jobs SET status='leased' WHERE message_id LIKE 'busy-%'")
+    _queue_query(store, "b", "cn")
+    _queue_query(store, "a", "overseas")
+    _queue_query(store, "z", "overseas", now=999)
+    with pytest.raises(ValueError, match="route_region"):
+        store.claim_next_worker_job("worker", route_region="unknown")
+    assert store.claim_next_worker_job("legacy").message_id == "z"
+    assert store.claim_next_worker_job("legacy").message_id == "b"
+    assert store.claim_next_worker_job("legacy") is None
+    assert store.complete_worker_job("z", "legacy", status="done")
+    assert store.complete_worker_job("b", "legacy", status="done")
+    _queue_query(store, "c", "cn")
+    assert store.claim_next_worker_job("legacy").message_id == "a"
+    assert store.claim_next_worker_job("legacy").message_id == "c"
+    assert store.claim_next_worker_job("legacy") is None
 
 
 def test_worker_lease_timeout_becomes_result_unknown_without_requeue(tmp_path):

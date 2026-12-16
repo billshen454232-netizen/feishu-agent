@@ -11,6 +11,7 @@ from typing import Any, Optional
 import httpx
 
 from .config import AppConfig, ConfigError, muliu_config_for_route
+from .message_jobs import WORKER_REGIONS
 from .muliu_executor import MuliuExecutionError, MuliuExecutionResult, MuliuExecutor, MuliuSubmittedError
 from .muliu_firewall import MuliuFirewall
 from .muliu_plan import MuliuPlanError, parse_plan
@@ -52,20 +53,27 @@ class GatewayWorkerClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def claim(self) -> ClaimedWorkerJob | None:
-        response = await self._request("POST", "/internal/worker/jobs/claim", {})
+    async def claim(self, route_region: str | None = None) -> ClaimedWorkerJob | None:
+        """Keep the original no-argument protocol entry point."""
+        return await self.claim_next_job(route_region)
+
+    async def claim_next_job(self, route_region: str | None = None) -> ClaimedWorkerJob | None:
+        if route_region is not None and route_region not in WORKER_REGIONS:
+            raise ValueError("invalid worker route_region")
+        payload = {} if route_region is None else {"route_region": route_region}
+        response = await self._request("POST", "/internal/worker/jobs/claim", payload)
         if response.status_code == 204:
             return None
         data = self._response_json(response)
         message_id = data.get("message_id")
         plan_json = data.get("plan_json")
-        route_region = data.get("route_region")
+        claimed_region = data.get("route_region")
         if (
             not isinstance(message_id, str)
             or not message_id
             or not isinstance(plan_json, str)
             or not plan_json
-            or not isinstance(route_region, str)
+            or not isinstance(claimed_region, str)
         ):
             raise GatewayWorkerClientError("gateway 返回的领取任务格式无效")
         raw_routes = data.get("step_routes") or []
@@ -74,7 +82,7 @@ class GatewayWorkerClient:
         return ClaimedWorkerJob(
             message_id=message_id,
             plan_json=plan_json,
-            route_region=route_region,
+            route_region=claimed_region,
             step_routes=tuple(raw_routes),
         )
 
@@ -151,7 +159,7 @@ class GatewayWorkerClient:
 
 
 class MuliuWorker:
-    """Sequential worker. It never receives user text or free-form commands."""
+    """One sequential polling loop per region, with a shared control plane."""
 
     def __init__(
         self,
@@ -170,45 +178,84 @@ class MuliuWorker:
         self._route_resolver = route_resolver
         self._call_contracts = call_contracts
         self._baye_checks = baye_checks
-        self._stopping = False
+        self._stopping = asyncio.Event()
+        self._sm_http: dict[str, httpx.Client] = {}
         self._sm_clients: dict[str, ServerManagerClient] = {}
         self._sm_inventory: dict[str, tuple[float, set[str]]] = {}
         self._gmt_clients: dict[str, GmtClient] = {}
 
     async def run_forever(self) -> None:
-        self._stopping = False
         logger.warning(
             "worker polling started worker_id=%s gateway=%s",
             self._config.runtime.worker_id,
             self._config.runtime.gateway_base_url,
         )
+        lanes = [asyncio.create_task(self._poll(region), name=f"muliu-{region}") for region in WORKER_REGIONS]
         try:
-            while not self._stopping:
-                try:
-                    job = await self._gateway_client.claim()
-                    if job is None:
-                        await asyncio.sleep(self._config.runtime.poll_interval_seconds)
-                        continue
-                    await self._execute_claimed_job(job)
-                except asyncio.CancelledError:
-                    raise
-                except GatewayWorkerClientError:
-                    logger.exception("gateway worker request failed")
-                    await asyncio.sleep(self._config.runtime.poll_interval_seconds)
-                except Exception:  # noqa: BLE001 - never let one malformed remote item kill the service
-                    logger.exception("unexpected Muliu worker loop error")
-                    await asyncio.sleep(self._config.runtime.poll_interval_seconds)
+            # Cancelling a to_thread awaiter does not stop its HTTP calls. Keep leases
+            # alive and drain accepted jobs before closing any shared resources.
+            await asyncio.wait(lanes)
         finally:
-            for gmt_client in self._gmt_clients.values():
-                gmt_client.http.close()
+            self.stop()
+            await asyncio.gather(*lanes, return_exceptions=True)
+            await self._close_clients()
+
+    async def _close_clients(self) -> None:
+        try:
+            if self._baye_checks is not None:
+                await self._baye_checks.stop()  # Follow-ups also use the gateway client.
+        finally:
+            clients = list(self._sm_http.values())
+            clients.extend(gmt.http for gmt in self._gmt_clients.values())
+            for client in clients:
+                try:
+                    client.close()
+                except Exception:
+                    logger.exception("worker regional client close failed")
+            self._sm_http.clear()
+            self._sm_clients.clear()
+            self._sm_inventory.clear()
             self._gmt_clients.clear()
             await self._gateway_client.close()
 
     def stop(self) -> None:
-        self._stopping = True
+        self._stopping.set()
 
-    async def _execute_claimed_job(self, job: ClaimedWorkerJob) -> None:
+    async def _poll(self, region: str) -> None:
+        while not self._stopping.is_set():
+            try:
+                if await self.run_once(region):
+                    continue
+            except GatewayWorkerClientError:
+                logger.exception("gateway worker request failed region=%s", region)
+            except Exception:  # noqa: BLE001 - isolate failures to this region
+                logger.exception("unexpected Muliu worker loop error region=%s", region)
+            try:
+                await asyncio.wait_for(self._stopping.wait(), self._config.runtime.poll_interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run_once(self, route_region: str | None = None) -> bool:
+        """Claim, execute and report one job. Return False if no work was available."""
+        job = await self._gateway_client.claim_next_job(route_region)
+        if job is None:
+            return False
+        await self._execute_claimed_job(job, route_region)
+        return True
+
+    async def _execute_claimed_job(self, job: ClaimedWorkerJob, region: str | None = None) -> None:
+        lost = asyncio.Event()
+        heartbeat = asyncio.create_task(self._heartbeat_until_done(job.message_id, lost))
         try:
+            await self._execute_and_report(job, region, lost)
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def _execute_and_report(self, job: ClaimedWorkerJob, region: str | None, lost: asyncio.Event) -> None:
+        try:
+            if region is not None and job.route_region != region:
+                raise MuliuRoutingError("Gateway 返回的执行区与领取通道不一致")
             plan = parse_plan(job.plan_json, max_steps=self._config.muliu.max_steps)
             self._firewall.validate(plan)
             gateway_snapshot = MuliuRouteSnapshot.from_region(job.route_region)
@@ -237,19 +284,18 @@ class MuliuWorker:
             await self._submit_baye_check(job, plan)
             return
 
-        if backend in {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:
-            execution_task = asyncio.create_task(asyncio.to_thread(self._execute_gvg, plan, job.message_id))
-        elif backend == BACKEND_GMT_TAB:
-            execution_task = asyncio.create_task(asyncio.to_thread(self._execute_gmt_tab, plan, local_snapshot.region))
-        else:
-            api_steps, api_runner = await self._api_route(plan, job, local_snapshot.region)
-            routed_executor = MuliuExecutor(routed_config)
-            execution_task = asyncio.create_task(
-                self._execute_with_read_only_retry(routed_executor, plan, job.message_id, api_steps, api_runner)
-            )
-        heartbeat_task = asyncio.create_task(self._heartbeat_until_done(job.message_id, execution_task))
         try:
-            result = await execution_task
+            if backend in {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:
+                result = await asyncio.to_thread(self._execute_gvg, plan, job.message_id)
+            elif backend == BACKEND_GMT_TAB:
+                result = await asyncio.to_thread(self._execute_gmt_tab, plan, local_snapshot.region)
+            else:
+                api_steps, api_runner = await self._api_route(plan, job, local_snapshot.region)
+                if lost.is_set():
+                    return  # Lease revoked during inventory lookup. Never start a new operation.
+                result = await self._execute_with_read_only_retry(
+                    MuliuExecutor(routed_config), plan, job.message_id, api_steps, api_runner
+                )
         except MuliuSubmittedError as exc:
             if exc.submitted:
                 result = MuliuExecutionResult(
@@ -278,9 +324,6 @@ class MuliuWorker:
                 step_results=[],
                 result_unknown_reason="内网 Worker 执行时发生异常：{}；请勿重复确认或重试".format(exc),
             )
-        finally:
-            heartbeat_task.cancel()
-            await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         accepted = await self._gateway_client.submit_result(job.message_id, result)
         if not accepted:
@@ -402,8 +445,8 @@ class MuliuWorker:
         if len(job.step_routes) != len(plan.steps):
             logger.warning("step route count mismatch message_id=%s", job.message_id)
             return None, None
-        client = self._sm_client(region)
         try:
+            client = self._sm_clients.get(region) or await asyncio.to_thread(self._sm_client, region)
             inventory = await self._sm_servers(region, client)
         except Exception:  # noqa: BLE001 - inventory unknown: stay on Muliu
             logger.warning("server manager inventory unavailable region=%s; using muliu", region, exc_info=True)
@@ -426,9 +469,13 @@ class MuliuWorker:
     def _sm_client(self, region: str) -> ServerManagerClient:
         if region not in self._sm_clients:
             settings = self._config.server_manager
+            # ServerManagerClient has no close method. Own its transport explicitly.
+            if region not in self._sm_http:
+                self._sm_http[region] = httpx.Client(timeout=settings.request_timeout_seconds)
             self._sm_clients[region] = ServerManagerClient(
                 settings.regions[region],
                 settings.env,
+                http_client=self._sm_http[region],
                 poll_interval_seconds=settings.poll_interval_seconds,
                 task_timeout_seconds=settings.task_timeout_seconds,
                 request_timeout_seconds=settings.request_timeout_seconds,
@@ -470,17 +517,16 @@ class MuliuWorker:
             result = await executor.execute_plan(plan)
         return result
 
-    async def _heartbeat_until_done(self, message_id: str, execution_task: asyncio.Task[MuliuExecutionResult]) -> None:
-        while not execution_task.done():
+    async def _heartbeat_until_done(self, message_id: str, lost: asyncio.Event) -> None:
+        while True:
             await asyncio.sleep(self._config.runtime.heartbeat_interval_seconds)
-            if execution_task.done():
-                return
             try:
                 active = await self._gateway_client.heartbeat(message_id)
-            except GatewayWorkerClientError:
+            except Exception:
                 logger.exception("worker heartbeat request failed message_id=%s", message_id)
-                return
+                continue
             if not active:
+                lost.set()
                 logger.error("worker lease is no longer active message_id=%s", message_id)
                 return
 

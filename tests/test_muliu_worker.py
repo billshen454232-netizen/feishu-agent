@@ -1,7 +1,9 @@
 import asyncio
 import json
 import re
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -345,54 +347,170 @@ async def test_worker_reports_local_validation_failure_without_executing(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_worker_does_not_claim_concurrently_while_execution_runs(tmp_path, monkeypatch):
-    config = make_config()
-    started = asyncio.Event()
-    release = asyncio.Event()
-    plan = make_plan()
+async def test_worker_parallel_lanes_heartbeat_and_drain_independently(tmp_path, monkeypatch):
+    plans = {"cn": make_cn_plan(), "overseas": make_plan()}
+    claims = dict.fromkeys(plans, 0)
+    started = {r: asyncio.Event() for r in plans}
+    release = {r: asyncio.Event() for r in plans}
+    beats = {r: asyncio.Event() for r in plans}
+    cn_repolled = asyncio.Event()
+    closed = []
 
     class BlockingExecutor:
-        def __init__(self, _config):
-            pass
+        def __init__(self, config):
+            self.region = config.username
 
-        async def execute_plan(self, _plan):
-            started.set()
-            await release.wait()
+        async def execute_plan(self, plan):
+            started[self.region].set()
+            await release[self.region].wait()
+            if self.region == "cn":
+                raise RuntimeError("cn failed")
             return success_result(plan)
 
-    class ClaimingGatewayClient(RecordingGatewayClient):
-        def __init__(self):
-            super().__init__()
-            self.claims = 0
-
-        async def claim(self):
-            self.claims += 1
-            if self.claims == 1:
-                return ClaimedWorkerJob(
-                    "om_request",
-                    json.dumps({
-                        "kind": "operation",
-                        "summary": plan.summary,
-                        "steps": [{"path": plan.steps[0].path, "args": plan.steps[0].args, "description": plan.steps[0].description}],
-                    }),
-                    "overseas",
-                )
+    class Gateway(RecordingGatewayClient):
+        async def claim_next_job(self, route_region):
+            claims[route_region] += 1
+            if claims[route_region] == 1:
+                return ClaimedWorkerJob(route_region, plan_json(plans[route_region]), route_region)
+            if route_region == "cn":
+                cn_repolled.set()
+                raise GatewayWorkerClientError("cn temporarily unavailable")
             return None
 
+        async def heartbeat(self, message_id):
+            beats[message_id].set()
+            return True
+
+        async def close(self):
+            closed.append(len(self.results))
+
     monkeypatch.setattr("src.muliu_worker.MuliuExecutor", BlockingExecutor)
-    gateway = ClaimingGatewayClient()
-    worker = MuliuWorker(config, AcceptAllFirewall(), gateway, make_route_resolver(tmp_path))
+    gateway = Gateway()
+    worker = MuliuWorker(make_config(), AcceptAllFirewall(), gateway, make_route_resolver(tmp_path))
+    before = asyncio.all_tasks()
     task = asyncio.create_task(worker.run_forever())
-    await started.wait()
-    await asyncio.sleep(0.03)
+    try:
+        for event in (*started.values(), *beats.values()):
+            await asyncio.wait_for(event.wait(), timeout=2)
+        assert claims == {"cn": 1, "overseas": 1}
+        release["cn"].set()
+        await asyncio.wait_for(cn_repolled.wait(), timeout=2)
+        assert gateway.results[0][0] == "cn" and gateway.results[0][1].result_unknown
+        assert claims["overseas"] == 1
+        worker.stop()
+        beats["overseas"].clear()
+        await asyncio.wait_for(beats["overseas"].wait(), timeout=2)
+        assert not closed
+    finally:
+        worker.stop()
+        for event in release.values():
+            event.set()
+        await asyncio.wait_for(task, timeout=2)
+    assert gateway.results[1][0] == "overseas" and gateway.results[1][1].succeeded
+    assert closed == [2]
+    assert not asyncio.all_tasks() - before
 
-    assert gateway.claims == 1
 
-    release.set()
-    await asyncio.sleep(0)
-    worker.stop()
-    await asyncio.wait_for(task, timeout=1)
-    assert gateway.closed is True
+@pytest.mark.asyncio
+async def test_cancel_worker_drains_thread_before_clients_close(tmp_path, monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    order = []
+
+    class Gateway(RecordingGatewayClient):
+        async def claim_next_job(self, route_region):
+            if route_region == "cn":
+                return ClaimedWorkerJob("om_cn", plan_json(make_cn_plan()), "cn")
+            return None
+
+        async def close(self):
+            order.append("gateway")
+
+    class ThreadExecutor:
+        def __init__(self, config):
+            pass
+
+        async def execute_plan(self, plan):
+            loop.call_soon(started.set)
+            assert await asyncio.to_thread(release.wait, 5)
+            order.append("executed")
+            return success_result(plan)
+
+    async def stop_followups():
+        order.append("followups")
+
+    monkeypatch.setattr("src.muliu_worker.MuliuExecutor", ThreadExecutor)
+    gateway = Gateway()
+    worker = MuliuWorker(make_config(), AcceptAllFirewall(), gateway, make_route_resolver(tmp_path),
+                         baye_checks=SimpleNamespace(stop=stop_followups))
+    worker._sm_http["cn"] = SimpleNamespace(close=lambda: order.append("sm"))
+    worker._gmt_clients["overseas"] = SimpleNamespace(http=SimpleNamespace(close=lambda: order.append("gmt")))
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.wait_for(worker._stopping.wait(), 2)
+        assert not order
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    assert order == ["executed", "followups", "sm", "gmt", "gateway"]
+    assert gateway.results[0][1].succeeded
+
+
+@pytest.mark.asyncio
+async def test_worker_lost_lease_during_inventory_does_not_execute(tmp_path, monkeypatch):
+    inventory = asyncio.Event()
+    revoked = asyncio.Event()
+    release = asyncio.Event()
+
+    class Gateway(RecordingGatewayClient):
+        async def claim_next_job(self, route_region):
+            return ClaimedWorkerJob("om_cn", plan_json(make_cn_plan()), "cn")
+
+        async def heartbeat(self, message_id):
+            self.heartbeats.append(message_id)
+            if len(self.heartbeats) == 1:
+                raise GatewayWorkerClientError("transient")
+            revoked.set()
+            return False
+
+    async def slow_inventory(*args):
+        inventory.set()
+        await release.wait()
+        return None, None
+
+    gateway = Gateway()
+    worker = MuliuWorker(make_config(), AcceptAllFirewall(), gateway, make_route_resolver(tmp_path))
+    monkeypatch.setattr(worker, "_api_route", slow_inventory)
+    monkeypatch.setattr("src.muliu_worker.MuliuExecutor", RecordingExecutor)
+    RecordingExecutor.instances = []
+    task = asyncio.create_task(worker.run_once("cn"))
+    try:
+        await asyncio.wait_for(inventory.wait(), timeout=2)
+        await asyncio.wait_for(revoked.wait(), timeout=2)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+    assert not RecordingExecutor.instances and not gateway.results
+    assert gateway.heartbeats == ["om_cn", "om_cn"]
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_claim_returned_to_wrong_lane_and_supports_legacy_call(tmp_path, monkeypatch):
+    class Gateway(RecordingGatewayClient):
+        async def claim_next_job(self, route_region):
+            return ClaimedWorkerJob("om_cn", plan_json(make_cn_plan()), "cn")
+
+    gateway = Gateway()
+    worker = MuliuWorker(make_config(), AcceptAllFirewall(), gateway, make_route_resolver(tmp_path))
+    monkeypatch.setattr("src.muliu_worker.MuliuExecutor", RecordingExecutor)
+    assert await worker.run_once("overseas")
+    assert "通道不一致" in gateway.results[0][1].failure_reason
+    assert await worker.run_once()
+    assert gateway.results[1][1].succeeded
 
 
 @pytest.mark.asyncio
@@ -465,7 +583,8 @@ def test_gateway_client_accepts_only_the_minimal_route_region_claim_shape():
     )
 
 
-def test_gateway_client_sends_only_authenticated_protocol_headers():
+@pytest.mark.parametrize("region", [None, "cn", "overseas"])
+def test_gateway_client_sends_only_authenticated_protocol_headers(region):
     config = make_config()
     seen = {}
 
@@ -481,7 +600,7 @@ def test_gateway_client_sends_only_authenticated_protocol_headers():
     async def exercise():
         async with httpx.AsyncClient(transport=transport) as http_client:
             client = GatewayWorkerClient(config, http_client=http_client)
-            assert await client.claim() is None
+            assert await client.claim_next_job(region) is None
             await client.close()
 
     asyncio.run(exercise())
@@ -490,7 +609,7 @@ def test_gateway_client_sends_only_authenticated_protocol_headers():
         "url": "https://gateway.example.com/internal/worker/jobs/claim",
         "authorization": "Bearer shared-token",
         "worker_id": "jenkins-worker-1",
-        "body": {},
+        "body": {} if region is None else {"route_region": region},
     }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 
 from .ai_client import SwitchableAIClient, create_ai_client
 from .config import ConfigError, describe_gateway_ai, load_config, resolve_gateway_channel, update_gateway_ai
@@ -53,7 +54,7 @@ from .gvg_connection import GVG_QUERY_PATH
 from .gvg_topology import GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH
 from .execution_report import ExecutionReportStore
 from .feishu_client import FeishuClient
-from .message_jobs import MessageJobStore
+from .message_jobs import WORKER_REGIONS, MessageJob, MessageJobStore
 from .message_worker import MessageJobProcessor, MessageJobQueue, result_card_detail
 from .muliu_executor import MuliuExecutor
 from .muliu_firewall import MuliuFirewall
@@ -192,6 +193,11 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         is_wiki_only_chat=job_processor.is_wiki_only_chat,
     )
 
+    leases = (
+        _WorkerLeaseMonitor(job_store, job_processor, config.runtime.lease_timeout_seconds)
+        if config.runtime.role == "gateway" else None
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         install_stack_dump_signals()
@@ -200,18 +206,6 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             logger.warning("job expired message_id=%s", job.message_id)
         lease_task: asyncio.Task[None] | None = None
         team_kb_task: asyncio.Task[None] | None = None
-        if config.runtime.role == "gateway":
-            team_kb_task = asyncio.create_task(
-                _watch_team_kb_questions(team_kb_questions, job_processor, duty_queries, feishu_client=feishu_client)
-            )
-            await _deliver_expired_worker_leases(
-                job_store,
-                job_processor,
-                config.runtime.lease_timeout_seconds,
-            )
-            lease_task = asyncio.create_task(
-                _watch_worker_leases(job_store, job_processor, config.runtime.lease_timeout_seconds)
-            )
         recoverable = job_store.list_recoverable_unfinished(None, config.job_queue.recovery_window_seconds)
         for job in recoverable:
             await job_queue.enqueue(job.message_id)
@@ -298,14 +292,22 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             )
             admin_server.start()
         try:
+            if leases is not None:
+                leases.scan()
+                lease_task = asyncio.create_task(leases.watch())
+                team_kb_task = asyncio.create_task(
+                    _watch_team_kb_questions(team_kb_questions, job_processor, duty_queries, feishu_client=feishu_client)
+                )
             yield
         finally:
-            if admin_server is not None:
-                admin_server.stop()
             for task in (lease_task, team_kb_task):
                 if task is not None:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+            if leases is not None:
+                await leases.drain()
+            if admin_server is not None:
+                admin_server.stop()
             await job_processor.stop()
 
     app = FastAPI(title="Feishu Muliu Server Operations Bot", lifespan=lifespan)
@@ -318,9 +320,9 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     async def feishu_events(payload: dict[str, Any]) -> dict[str, Any]:
         return await event_handler.handle(payload)
 
-    if config.runtime.role == "gateway":
+    if leases is not None:
         _add_gateway_worker_routes(
-            app, config, job_store, job_processor, route_store, executable_contracts,
+            app, config, job_store, job_processor, route_store, executable_contracts, leases=leases,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
             team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
             team_kb_model_broker=team_kb_model_broker, report_store=report_store,
@@ -516,18 +518,15 @@ def _create_worker_app(config: Any) -> FastAPI:
         if install_stack_dump_signals():
             logger.warning("stack dumps enabled: kill -USR1 (threads) / -USR2 (asyncio tasks) pid")
         task = asyncio.create_task(worker.run_forever())
-        if baye_checks is not None:
-            resumed = baye_checks.resume()
-            if resumed:
-                logger.warning("baye checks resumed after restart: %s", resumed)
         try:
+            if baye_checks is not None:
+                resumed = baye_checks.resume()
+                if resumed:
+                    logger.warning("baye checks resumed after restart: %s", resumed)
             yield
         finally:
             worker.stop()
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            if baye_checks is not None:
-                await baye_checks.stop()
+            await task
 
     app = FastAPI(title="Feishu Muliu Intranet Worker", lifespan=lifespan)
 
@@ -546,6 +545,7 @@ def _add_gateway_worker_routes(
     route_store: Optional[ExecutionRouteStore] = None,
     executable_contracts: Any = None,
     *,
+    leases: _WorkerLeaseMonitor,
     feishu_client: Any = None,
     judge_ai_client: Any = None,
     team_kb_reviews: Optional[TeamKbReviewStore] = None,
@@ -570,18 +570,26 @@ def _add_gateway_worker_routes(
             raise HTTPException(status_code=400, detail="invalid worker id")
         return worker_id
 
+    @app.post("/api/worker/jobs/claim", include_in_schema=False)
     @app.post("/internal/worker/jobs/claim", include_in_schema=False)
     async def claim_worker_job(
+        request: Request,
         authorization: Optional[str] = Header(default=None),
         x_feishu_worker_id: Optional[str] = Header(default=None),
     ) -> Any:
         worker_id = require_worker(authorization, x_feishu_worker_id)
-        await _deliver_expired_worker_leases(
-            job_store,
-            job_processor,
-            config.runtime.lease_timeout_seconds,
-        )
-        job = job_store.claim_next_worker_job(worker_id)
+        body = await request.body()
+        try:
+            payload = json.loads(body) if body else {}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid claim body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="invalid claim body")
+        region = payload.get("route_region")
+        if region is not None and region not in WORKER_REGIONS:
+            raise HTTPException(status_code=400, detail="invalid route_region")
+        leases.scan()
+        job = job_store.claim_next_worker_job(worker_id, route_region=region)
         if job is None:
             return Response(status_code=204)
         step_routes: list[str] = []
@@ -1331,43 +1339,56 @@ async def _deliver_expired_team_kb_questions(store: TeamKbQuestionStore, job_pro
             logger.exception("team kb timeout reply failed id=%s", question["question_id"])
 
 
-def _expire_worker_leases(job_store: MessageJobStore, lease_timeout_seconds: float) -> list[Any]:
-    expired = job_store.expire_worker_leases(lease_timeout_seconds)
-    for job in expired:
-        logger.warning("worker lease expired message_id=%s worker_id=%s", job.message_id, job.worker_id)
-    return expired
+class _WorkerLeaseMonitor:
+    """Commit expirations before claiming. Own slow Feishu deliveries until shutdown."""
 
+    def __init__(self, store: MessageJobStore, processor: MessageJobProcessor, timeout: float) -> None:
+        self._store = store
+        self._processor = processor
+        self._timeout = timeout
+        self._notifications: set[asyncio.Task[None]] = set()
 
-async def _watch_worker_leases(
-    job_store: MessageJobStore,
-    job_processor: MessageJobProcessor,
-    lease_timeout_seconds: float,
-) -> None:
-    """Turn a lost lease into an explicit card/result-unknown notification."""
-    interval_seconds = min(max(1.0, lease_timeout_seconds / 3), 30.0)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        await _deliver_expired_worker_leases(
-            job_store,
-            job_processor,
-            lease_timeout_seconds,
-        )
+    def scan(self) -> None:
+        for job in self._store.expire_worker_leases(self._timeout):
+            logger.warning("worker lease expired message_id=%s worker_id=%s", job.message_id, job.worker_id)
+            task = asyncio.create_task(self._notify(job))
+            self._notifications.add(task)
+            task.add_done_callback(self._notifications.discard)
 
+    async def watch(self) -> None:
+        interval = min(max(1.0, self._timeout / 3), 30.0)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                self.scan()
+            except sqlite3.Error:
+                logger.exception("worker lease scan failed")
 
-async def _deliver_expired_worker_leases(
-    job_store: MessageJobStore,
-    job_processor: MessageJobProcessor,
-    lease_timeout_seconds: float,
-) -> None:
-    for job in _expire_worker_leases(job_store, lease_timeout_seconds):
-        result = _worker_lease_unknown_result(job)
-        reply = format_execution_result(result)
-        await job_processor.deliver_execution_result(
-            job,
-            job.confirmation_message_id or job.message_id,
-            reply,
-            status_card=build_execution_status_card(result, detail=result_card_detail(reply, result)),
-        )
+    async def _notify(self, job: MessageJob) -> None:
+        try:
+            result = _worker_lease_unknown_result(job)
+            reply = format_execution_result(result)
+            await self._processor.deliver_execution_result(
+                job,
+                job.confirmation_message_id or job.message_id,
+                reply,
+                status_card=build_execution_status_card(result, detail=result_card_detail(reply, result)),
+            )
+        except Exception:
+            logger.exception("worker lease notification failed message_id=%s", job.message_id)
+
+    async def drain(self) -> None:
+        tasks = tuple(self._notifications)
+        if not tasks:
+            return
+        try:
+            await asyncio.wait(tasks, timeout=2)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    logger.warning("cancelling slow worker lease notification at shutdown")
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _worker_lease_unknown_result(job: Any):

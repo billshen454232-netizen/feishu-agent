@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+WORKER_REGIONS = ("cn", "overseas")
+
 JobStatus = Literal[
     "queued",
     "processing",
@@ -99,6 +101,10 @@ class MessageJobStore:
             self._add_column_if_missing(conn, "resume_used", "INTEGER NOT NULL DEFAULT 0")
             for column in ("thread_id", "root_id", "scope"):
                 self._add_column_if_missing(conn, column, "TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_jobs_worker_queue "
+                "ON message_jobs (status, route_region, created_at, message_id)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_message_jobs_thread_scope ON message_jobs (thread_id, scope) "
                 "WHERE thread_id != '' AND scope != ''"
@@ -207,36 +213,43 @@ class MessageJobStore:
                 SET status = 'queued_for_worker', worker_id = '', worker_leased_at = NULL,
                     updated_at = ?
                 WHERE message_id = ? AND status = 'confirmed'
-                      AND route_region IN ('cn', 'overseas')
+                      AND route_region IN (?, ?)
                 """,
-                (timestamp, message_id),
+                (timestamp, message_id, *WORKER_REGIONS),
             )
             conn.commit()
         return updated.rowcount == 1
 
-    def claim_next_worker_job(self, worker_id: str, now: int | None = None) -> MessageJob | None:
-        """Atomically lease the next plan while globally serializing Muliu execution."""
+    def claim_next_worker_job(
+        self, worker_id: str, now: int | None = None, *, route_region: str | None = None
+    ) -> MessageJob | None:
+        """Lease one regional queue head. Legacy callers take the oldest available head."""
+        if route_region is not None and route_region not in WORKER_REGIONS:
+            raise ValueError("invalid worker route_region")
+        regions = WORKER_REGIONS if route_region is None else (route_region,)
         timestamp = self._now(now)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            active_lease = conn.execute(
-                "SELECT 1 FROM message_jobs WHERE status = 'leased' LIMIT 1"
-            ).fetchone()
-            if active_lease is not None:
-                conn.rollback()
-                return None
-            row = conn.execute(
-                """
-                SELECT message_id, event_id, chat_id, chat_type, user_id, text,
-                       status, attempts, created_at, updated_at, last_error,
-                       plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
-                FROM message_jobs
-                WHERE status = 'queued_for_worker'
-                ORDER BY created_at ASC
-                LIMIT 1
-                """
-            ).fetchone()
+            # Probe only the index head of each requested region, even for a long busy queue.
+            candidates = []
+            for region in regions:
+                busy = conn.execute(
+                    "SELECT 1 FROM message_jobs WHERE status = 'leased' AND route_region = ? LIMIT 1",
+                    (region,),
+                ).fetchone()
+                if busy is not None:
+                    continue
+                head = conn.execute(
+                    """
+                    SELECT created_at, message_id FROM message_jobs
+                    WHERE status = 'queued_for_worker' AND route_region = ?
+                    ORDER BY created_at ASC, message_id ASC LIMIT 1
+                    """,
+                    (region,),
+                ).fetchone()
+                if head is not None:
+                    candidates.append(head)
+            row = min(candidates, key=tuple, default=None)
             if row is None:
                 conn.rollback()
                 return None
