@@ -60,7 +60,7 @@ def test_list_pagination_filters_and_masked_read(kb, tmp_path):
                 'OPENAI_API_KEY="synthetic key includes spaces"\n'
                 'Authorization: Bearer example-test-token\n'
                 '-----BEGIN PRIVATE KEY-----\nsynthetic-private-material\n-----END PRIVATE KEY-----\n'
-                '最后一行\n' + '\n'.join(f"用例 {n}" for n in range(100)))
+                '最后一行\n' + '\n'.join(f"用例 {n}" for n in range(200)))
     publish(tmp_path, "系统组/乙.md", '---\ntitle: "补兵边界"\n---\n第二份\n')
     publish(tmp_path, "赛季组/丙.md", '---\ntitle: "不同内容"\n---\n第三份\n')
     wiki = kb.WikiTools(tmp_path, index(kb))
@@ -74,12 +74,13 @@ def test_list_pagination_filters_and_masked_read(kb, tmp_path):
     assert (got["start_line"], got["end_line"], got["text"].split("\n")[-1]) == (5, 11, "最后一行")
     assert got["text"].count("\n") == 6 and got["text"].count("***") == 3
     assert all(secret not in repr(got) for secret in ("synthetic key", "example-test-token", "synthetic-private-material"))
-    bounded = wiki.call("read_wiki_doc", {"doc_id": doc["doc_id"], "end_line": 500})
-    assert bounded["end_line"] == kb.MAX_LINE_COUNT and bounded["truncated"]
-    assert bounded["next_line"] == kb.MAX_LINE_COUNT + 1
+    bounded = wiki.call("read_wiki_doc", {"doc_id": doc["doc_id"]})
+    assert bounded["end_line"] == 180 and bounded["truncated"]
+    assert bounded["next_line"] == 181
     a.write_text("x" * (kb.MAX_READ_CHARS + 120) + "\nnext", encoding="utf-8")
     long_line = wiki.call("read_wiki_doc", {"doc_id": doc["doc_id"]})
-    assert len(long_line["text"]) == kb.MAX_READ_CHARS and long_line["next_line"] == 1
+    assert len(long_line["text"]) == 10000 and long_line["next_line"] == 1
+    assert wiki.call("read_wiki_doc", {"doc_id": doc["doc_id"], "max_chars": 6000})["text"] == "x" * 6000
     assert long_line["truncated"] and long_line["next_char_offset"] == kb.MAX_READ_CHARS
     rest = wiki.call("read_wiki_doc", {"doc_id": doc["doc_id"], "start_line": long_line["next_line"],
                                       "char_offset": long_line["next_char_offset"]})

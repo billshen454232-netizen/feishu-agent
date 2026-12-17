@@ -13,7 +13,8 @@ import normalize
 
 DEFAULTS = {"context_window": 32000, "reserve_tokens": 2048, "compact_ratio": 0.9,
             "keep_recent_turns": 4, "max_tool_calls": None, "import_reserve_tokens": 4096,
-            "max_wiki_retrieval_rounds": 12, "trace_retrieval_decisions": False, "output_judge": "on_error"}
+            "max_wiki_retrieval_rounds": 12, "trace_retrieval_decisions": False, "output_judge": "on_error",
+            "tool_history_chars": 14000, "keep_recent_tool_rounds": 2}
 
 
 def settings_from_config(config):
@@ -21,7 +22,8 @@ def settings_from_config(config):
         raise ValueError("ai.json 的 pi 必须是对象")
     settings = {key: config.get(key, value) for key, value in DEFAULTS.items()}
     for key, minimum, maximum in (("context_window", 4096, 1000000), ("reserve_tokens", 512, 8192),
-                                  ("keep_recent_turns", 1, 12), ("import_reserve_tokens", 512, 8192)):
+                                  ("keep_recent_turns", 1, 12), ("import_reserve_tokens", 512, 8192),
+                                  ("tool_history_chars", 0, 1000000), ("keep_recent_tool_rounds", 0, 12)):
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ValueError(f"ai.json 的 pi.{key} 须为 {minimum}–{maximum} 的整数")
     if type(settings["trace_retrieval_decisions"]) is not bool:
@@ -181,6 +183,8 @@ class EvidenceStore:
     """Host-side SQLite store for raw retrieved document facts outside model context."""
 
     RETENTION_SECONDS = 7 * 86400
+    COLUMNS = ('evidence_id', 'doc_id', 'title', 'path', 'group_name', 'owner', 'tool_name',
+               'lines', 'sections', 'match_reason', 'preview', 'content')
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -208,6 +212,17 @@ class EvidenceStore:
                 );
                 CREATE INDEX IF NOT EXISTS wiki_evidence_qid ON wiki_evidence(question_id, seq);
             """)
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                columns = {row[1] for row in db.execute('PRAGMA table_info(wiki_evidence)')}
+                for name, default in (('evidence_id', ''), ('lines', ''), ('sections', '[]'),
+                                      ('match_reason', ''), ('preview', '')):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE wiki_evidence ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
+                if 'lines' not in columns:
+                    db.execute('UPDATE wiki_evidence SET lines=line_range')
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS wiki_evidence_handle "
+                           "ON wiki_evidence(question_id, evidence_id) WHERE evidence_id <> ''")
 
     def record(self, question_id: str, entries: list[dict], tool_name: str, *, now: int | None = None) -> int:
         if not question_id or not entries:
@@ -215,45 +230,61 @@ class EvidenceStore:
         ts = int(time.time()) if now is None else int(now)
         inserted = 0
         with closing(sqlite3.connect(self.path, timeout=4)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
             cur_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM wiki_evidence WHERE question_id=?",
                                  (question_id,)).fetchone()[0]
-            existing = {
-                (r[0], r[1], r[2])
-                for r in db.execute("SELECT doc_id, line_range, content FROM wiki_evidence WHERE question_id=?",
-                                    (question_id,)).fetchall()
-            }
             for item in entries:
-                doc_id = str(item.get("doc_id") or "")
-                line_range = str(item.get("line_range") or "")[:40]
-                content = safe(str(item.get("content") or ""), 6000)
-                if not doc_id or not content or (doc_id, line_range, content) in existing:
+                doc_id = str(item.get('doc_id') or '')
+                lines = safe(str(item.get('lines') or item.get('line_range') or ''), 40)
+                content = normalize.mask_text(str(item.get('content') or ''))
+                if not doc_id or not content.strip():
                     continue
                 cur_seq += 1
-                existing.add((doc_id, line_range, content))
+                evidence_id = item.get('evidence_id') or f'EV-{cur_seq:03d}'
+                sections = [safe(str(section), 120) for section in (item.get('sections') or [])[:12]]
                 db.execute(
-                    "INSERT INTO wiki_evidence(question_id, seq, doc_id, title, path, group_name, owner, "
-                    "tool_name, line_range, content, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (question_id, cur_seq, doc_id, str(item.get("title") or "")[:200],
-                     str(item.get("path") or "")[:300], str(item.get("group") or "")[:60],
-                     str(item.get("owner") or "")[:60], tool_name[:40], line_range, content, ts),
+                    'INSERT INTO wiki_evidence(question_id, seq, doc_id, title, path, group_name, owner, '
+                    'tool_name, line_range, content, created_at, evidence_id, lines, sections, match_reason, preview) '
+                    'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (question_id, cur_seq, doc_id, safe(str(item.get('title') or ''), 200),
+                     safe(str(item.get('path') or ''), 1024), safe(str(item.get('group') or ''), 160),
+                     safe(str(item.get('owner') or ''), 160), tool_name[:40], lines, content, ts,
+                     evidence_id, lines, json.dumps(sections, ensure_ascii=False),
+                     safe(str(item.get('match_reason') or ''), 300),
+                     safe(str(item.get('preview') or ' '.join(content.split())), 220)),
                 )
                 inserted += 1
-            db.execute("DELETE FROM wiki_evidence WHERE created_at < ?", (ts - self.RETENTION_SECONDS,))
+            db.execute('DELETE FROM wiki_evidence WHERE created_at < ? AND question_id <> ?',
+                       (ts - self.RETENTION_SECONDS, question_id))
         return inserted
+
+    @classmethod
+    def _entry(cls, row):
+        entry = dict(zip(cls.COLUMNS, row))
+        entry['group'] = entry.pop('group_name')
+        entry['line_range'] = entry['lines']  # Judge and other older consumers.
+        entry['sections'] = json.loads(entry['sections'])
+        return entry
+
+    def get(self, question_id: str, evidence_id: str) -> dict | None:
+        if not question_id or not evidence_id:
+            return None
+        with closing(sqlite3.connect(self.path, timeout=4)) as db:
+            row = db.execute(
+                f"SELECT {', '.join(self.COLUMNS)} FROM wiki_evidence "
+                "WHERE question_id=? AND evidence_id=? AND evidence_id <> ''", (question_id, evidence_id),
+            ).fetchone()
+        return self._entry(row) if row is not None else None
+
+    def ids_for(self, question_id: str) -> list[str]:
+        with closing(sqlite3.connect(self.path, timeout=4)) as db:
+            return [row[0] for row in db.execute(
+                "SELECT evidence_id FROM wiki_evidence WHERE question_id=? AND evidence_id <> '' ORDER BY seq",
+                (question_id,))]
 
     def list_for(self, question_id: str) -> list[dict]:
         if not question_id:
             return []
         with closing(sqlite3.connect(self.path, timeout=4)) as db:
-            rows = db.execute(
-                "SELECT doc_id, title, path, group_name, owner, tool_name, line_range, content "
-                "FROM wiki_evidence WHERE question_id=? ORDER BY seq ASC",
-                (question_id,),
-            ).fetchall()
-        return [
-            {
-                "doc_id": r[0], "title": r[1], "path": r[2], "group": r[3],
-                "owner": r[4], "tool_name": r[5], "line_range": r[6], "content": r[7],
-            }
-            for r in rows
-        ]
+            return [self._entry(row) for row in db.execute(
+                f"SELECT {', '.join(self.COLUMNS)} FROM wiki_evidence WHERE question_id=? ORDER BY seq", (question_id,))]

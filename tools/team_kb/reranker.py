@@ -15,6 +15,8 @@ DEFAULTS = {
     "timeout_ms": 1500,
     "candidate_k": 18,
     "hybrid": True,
+    "score_scale": "probability",
+    "prefetch_min_score": 0.60,
 }
 MAX_RESPONSE_BYTES = 64 * 1024
 
@@ -26,13 +28,27 @@ def parse_config(config):
         raise ValueError("ai.json 的 pi.reranker 必须是对象")
     settings = {key: config.get(key, default) for key, default in DEFAULTS.items()}
     for key, default in DEFAULTS.items():
-        if type(settings[key]) is not type(default):
+        if (type(settings[key]) not in (int, float) if key == "prefetch_min_score"
+                else type(settings[key]) is not type(default)):
             raise ValueError(f"ai.json 的 pi.reranker.{key} 类型不合法")
         if isinstance(default, str):
             settings[key] = settings[key].strip()
     for key, low, high in (("timeout_ms", 200, 10000), ("candidate_k", 4, 40)):
         settings[key] = max(low, min(high, settings[key]))
+    if settings["score_scale"] not in ("probability", "logit"):
+        raise ValueError("ai.json 的 pi.reranker.score_scale 须为 probability 或 logit")
+    if not 0 <= settings["prefetch_min_score"] <= 1:
+        raise ValueError("ai.json 的 pi.reranker.prefetch_min_score 须在 0–1 之间")
     return settings
+
+
+def relevance_probability(score, scale):
+    """Normalize for thresholding without changing the scores used by ordinary search."""
+    if scale == "probability" and 0 <= score <= 1:
+        return score
+    # BGE can also serve raw logits. An out-of-range batch identifies that scale.
+    exp = math.exp(-abs(score))
+    return exp / (1 + exp) if score < 0 else 1 / (1 + exp)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -48,13 +64,16 @@ class Reranker:
             return None
         return cls(**{key: value for key, value in settings.items() if key != "enabled"})
 
-    def __init__(self, *, url, model, timeout_ms, candidate_k, hybrid):
+    def __init__(self, *, url, model, timeout_ms, candidate_k, hybrid,
+                 score_scale=DEFAULTS["score_scale"], prefetch_min_score=DEFAULTS["prefetch_min_score"]):
         self.url, self.model, self.timeout_ms = url, model, timeout_ms
         self.candidate_k, self.hybrid = candidate_k, hybrid
+        self.score_scale, self.prefetch_min_score = score_scale, prefetch_min_score
 
     @property
     def config_key(self):
-        return self.url, self.model, self.timeout_ms, self.candidate_k, self.hybrid
+        return (self.url, self.model, self.timeout_ms, self.candidate_k, self.hybrid,
+                self.score_scale, self.prefetch_min_score)
 
     def rerank(self, query, documents):
         """Return scores indexed by input order, or None if the batch failed."""

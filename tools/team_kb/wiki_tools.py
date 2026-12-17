@@ -28,13 +28,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 import normalize
 import qa
+from reranker import DEFAULTS as RERANK_DEFAULTS, relevance_probability
 
 MAX_DOC_BYTES = 6 * 1024 * 1024
 MAX_QUERY = 240
 MAX_HITS = 12
 MAX_PAGE = 40
-MAX_LINE_COUNT = 80
-MAX_READ_CHARS = 6000
+MAX_LINE_COUNT = 180
+MAX_READ_CHARS = 10000
+PREFETCH_DOCS = 3
+PREFETCH_TOTAL_CHARS = 5000
+PREFETCH_DOC_CHARS = 1800
 MAX_SNIPPET = 420
 MAX_RECENT_DOCS = 64
 MAX_RECENT_BYTES = 4 * 1024 * 1024
@@ -64,6 +68,8 @@ ASSIGNMENT = re.compile(
 )
 COOKIE = re.compile(r"(?i)\b(?:set-)?cookie[\"']?[ \t]*:[^\n|]*")
 METADATA = re.compile(r"(?m)^(title|owner):[ \t]*(.*)$")
+HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 SENSITIVE_LITERAL = re.compile(
     r"(?i)\bBearer[ \t]+[A-Za-z0-9=_./+-]{8,}|"
     r"\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis(?:s)?|amqps?)://[^\s|<>]+|"
@@ -90,6 +96,10 @@ def _mask(text: str) -> str:
     text = PRIVATE_KEY.sub(lambda m: "***" + "\n" * m[0].count("\n"), text)
     text = ASSIGNMENT.sub("***", COOKIE.sub("***", text))
     return normalize.mask_text(SENSITIVE_LITERAL.sub("***", CONTROL.sub(" ", text)))
+
+
+def evidence_match_reason(channel: str, query: str) -> str:
+    return f'{channel}：{_mask(query)}'
 
 
 def _log_label(value: object) -> str:
@@ -261,6 +271,61 @@ def _snippet(text: str, pattern: re.Pattern) -> tuple[int, str] | None:
     return None
 
 
+def _sections(lines: list[str], start: int, end: int, path: str) -> list[str]:
+    """Collect the active Markdown heading stack and headings inside the window."""
+    stack = []
+    sections = dict.fromkeys(path.split('/')[:-1])
+    fence = ''
+    for number, line in enumerate(lines, 1):
+        if number > end:
+            break
+        marker = FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ''
+        elif marker:
+            fence = marker[1]
+        elif heading := HEADING.match(line):
+            level = len(heading[1])
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, heading[2][:120]))
+        if number == start or (number > start and stack):
+            sections.update(dict.fromkeys(label for _, label in stack))
+    return list(sections)[:12]
+
+
+def _prose_window(lines: list[str], anchor: int, budget: int, terms: set[str]) -> tuple[int, int, str]:
+    """Expand around a hit, preferring whole lines and stopping at section boundaries."""
+    lo = hi = anchor - 1
+    size = len(lines[lo])
+    if size > budget:
+        line = lines[lo]
+        positions = [line.lower().find(term) for term in terms]
+        first_hit = min((pos for pos in positions if pos >= 0), default=0)
+        offset = min(max(0, first_hit - budget // 3), size - budget)
+        return anchor, anchor, line[offset:offset + budget]
+    # Keep the paragraph first, then add neighbors on either side within the section.
+    for paragraph in (True, False):
+        while True:
+            moved = False
+            if (lo > 0 and not HEADING.match(lines[lo])
+                    and (not paragraph or lines[lo - 1].strip())
+                    and size + len(lines[lo - 1]) + 1 <= budget):
+                lo -= 1
+                size += len(lines[lo]) + 1
+                moved = True
+            if (hi + 1 < len(lines) and not HEADING.match(lines[hi + 1])
+                    and (not paragraph or lines[hi + 1].strip())
+                    and size + len(lines[hi + 1]) + 1 <= budget):
+                hi += 1
+                size += len(lines[hi]) + 1
+                moved = True
+            if not moved:
+                break
+    return lo + 1, hi + 1, '\n'.join(lines[lo:hi + 1])
+
+
 class WikiTools:
     """Dispatch the five retrieval tools using only the publish directory."""
 
@@ -282,34 +347,63 @@ class WikiTools:
         return self._reranker is not None and self._reranker.hybrid
 
     def initial_evidence(self, question: str, group_hint: str = "") -> list[dict]:
-        lookup, paths = self.index.initial_candidates(question, preferred_group=group_hint)
-        if not paths:
+        query = _mask(qa.INTRO_PREFIX.sub('', question).strip(' \t？?。！!')[:MAX_QUERY])
+        terms = set(qa.grams(query))
+        if not terms:
             return []
-        docs = {doc.rel: doc for doc in self._catalog()}
-        features = self._features()
-        terms = sorted(set(qa.grams(lookup)), key=lambda term: (-len(term), term))
-        patterns = [re.compile(re.escape(term), re.IGNORECASE) for term in [lookup, *terms]]
+        ranker = self._reranker
+        candidate_k = ranker.candidate_k if ranker is not None else RERANK_DEFAULTS['candidate_k']
+        diagnostics = {}
+        fused, lexical, vector = self._hybrid_candidates(query, candidate_k, '', diagnostics, use_vector=True,
+                                                         preferred_group=group_hint)
+        reranked = (self._rerank_candidates(query, fused, candidate_k, diagnostics, gate_prefetch=True)
+                    if ranker is not None else fused)
+        lexical_hits = {r['doc_id']: r for r in lexical['results']}
+        vector_hits = {r['doc_id']: r for r in vector['results']}
+        docs = {doc.doc_id: doc for doc in self._catalog()}
+        remaining = PREFETCH_TOTAL_CHARS
         evidence = []
-        for path in paths:
-            doc = docs.get(path)
+        for result in reranked['results']:
+            doc_id = result['doc_id']
+            doc = docs.get(doc_id)
             text = self._read(doc) if doc is not None else None
             if not text:
                 continue
-            ranked = []
-            for number, line in enumerate(text.splitlines(), 1):
-                if not line.startswith('|'):
+            bm_hit, vec_hit = lexical_hits.get(doc_id, {}), vector_hits.get(doc_id, {})
+            channel = '+'.join(label for hit, label in ((bm_hit, 'BM25'), (vec_hit, '向量')) if hit)
+            lines = text.rstrip('\n').split('\n')
+            frontmatter_end = text.find('\n---\n', 4) if text.startswith('---\n') else -1
+            body_offset = text.count('\n', 0, frontmatter_end) + 2 if frontmatter_end >= 0 else 0
+            body = lines[body_offset:]
+            if not any(line.strip() for line in body):
+                continue
+            match_line = result.get('line') or vec_hit.get('line') or 1
+            anchor = max(1, min(match_line - body_offset, len(body)))
+            # Prefer a matching body line over an equally relevant heading or chunk start.
+            ranked_lines = ((len(terms.intersection(qa.grams(line))), not HEADING.match(line),
+                             -abs(number - anchor), number) for number, line in enumerate(body, 1))
+            matched, _, _, best_line = max(ranked_lines)
+            if matched:
+                anchor = best_line
+            start, end, content = _prose_window(body, anchor, min(PREFETCH_DOC_CHARS, remaining), terms)
+            if diagnostics.get('rerank_status') != 'ok':
+                distinctive = (len(terms) == 1 and len(next(iter(terms))) >= 4
+                                 and (bm_hit.get('line') is not None or query.casefold() in result['title'].casefold()))
+                coverage = len(terms.intersection(qa.grams(content))) / len(terms)
+                lexical_ok = bm_hit and (distinctive or (matched >= 2 and coverage >= 0.55))
+                score = vec_hit.get('score', 0)
+                vector_ok = score >= 0.85 or (score >= 0.72 and matched >= 1 and bool(bm_hit))
+                if not lexical_ok and not vector_ok:
                     continue
-                matches = [pattern.search(line) for pattern in patterns]
-                score = 10 * bool(matches[0]) + sum(match is not None for match in matches[1:])
-                if score:
-                    # Keep the matching phrase visible even when it occurs late in a case row.
-                    match = next(match for match in matches if match is not None)
-                    offset = max(0, match.start() - MAX_SNIPPET // 2)
-                    ranked.append((-score, number, line[offset:offset + MAX_SNIPPET].strip()))
-            if ranked:
-                snippets = [{"line": line, "text": snippet} for _, line, snippet in sorted(ranked)[:4]]
-                scope = next((line[2:][:240] for line in text.splitlines() if line.startswith('> ')), '')
-                evidence.append(self._result(doc, self._source(doc, features, text), scope=scope, excerpts=snippets))
+            else:
+                channel += '+本地重排'
+            start, end = start + body_offset, end + body_offset
+            evidence.append({**result, 'content': content, 'lines': f'L{start}-L{end}',
+                             'sections': _sections(lines, start, end, result['path']),
+                             'match_reason': f'{channel}：{query}'})
+            remaining -= len(content)
+            if len(evidence) == PREFETCH_DOCS or remaining <= 0:
+                break
         return evidence
 
     def call(self, name: str, args: dict) -> dict:
@@ -333,6 +427,13 @@ class WikiTools:
                 raise _ToolError("invalid_arguments")
             payload = method(args, diagnostics) if search else method(args)
             result = {"ok": True, "sources": [], **payload}
+            if name in ("search_wiki", "semantic_search_wiki", "search_recent_wiki") and result.get("results"):
+                docs = {doc.doc_id: doc for doc in self._catalog()}
+                for hit in result["results"]:
+                    doc = docs.get(hit["doc_id"])
+                    text = self._read(doc) if doc is not None and hit.get("line") else None
+                    line = hit.get("line") or 1
+                    hit["sections"] = _sections(text.split('\n') if text else [], line, line, hit["path"])
         except _ToolError as exc:
             result = {"ok": False, "error": str(exc), "sources": []}
         except sqlite3.Error as exc:
@@ -504,20 +605,23 @@ class WikiTools:
         if self._reranker is None:
             return self._bm25_candidates(query, limit, group)
 
-        candidate_k = self._reranker.candidate_k
+        fused, _, _ = self._hybrid_candidates(query, self._reranker.candidate_k, group, diagnostics,
+                                              use_vector=self._reranker.hybrid)
+        return self._rerank_candidates(query, fused, limit, diagnostics)
+
+    def _hybrid_candidates(self, query, candidate_k, group, diagnostics, *, use_vector, preferred_group=''):
         lexical = self._bm25_candidates(query, candidate_k, group, loose=True)
         vector = {"results": [], "sources": [], "partial": False}
-        if self._reranker.hybrid and self.embedding is not None:
+        if use_vector and self.embedding is not None:
             try:
                 vector = self._semantic_candidates(query, candidate_k, group)
             except Exception as exc:
                 diagnostics["vector_failed"] = True
                 logger.warning("Team KB hybrid vector recall failed (%s)", type(exc).__name__)
-        fused = self._fuse(lexical, vector, candidate_k)
-        return self._rerank_candidates(query, fused, limit, diagnostics)
+        return self._fuse(lexical, vector, candidate_k, preferred_group), lexical, vector
 
     @staticmethod
-    def _fuse(lexical: dict, vector: dict, limit: int) -> dict:
+    def _fuse(lexical: dict, vector: dict, limit: int, preferred_group: str = '') -> dict:
         scores, representatives = {}, {}
         for candidates in (lexical, vector):
             for rank, (result, source) in enumerate(zip(candidates["results"], candidates["sources"]), 1):
@@ -525,12 +629,17 @@ class WikiTools:
                 scores[doc_id] = scores.get(doc_id, 0.0) + 1 / (RRF_CONSTANT + rank)
                 if doc_id not in representatives or rank < representatives[doc_id][0]:
                     representatives[doc_id] = (rank, result, source)
+        if preferred_group:
+            for key, (_, result, _) in representatives.items():
+                if result['group'].casefold() == preferred_group.casefold():
+                    scores[key] *= 1.08
         ordered = sorted(scores, key=scores.__getitem__, reverse=True)[:limit]
         return {"results": [representatives[key][1] for key in ordered],
                 "sources": [representatives[key][2] for key in ordered],
                 "partial": lexical["partial"] or vector["partial"]}
 
-    def _rerank_candidates(self, query: str, candidates: dict, limit: int, diagnostics: dict) -> dict:
+    def _rerank_candidates(self, query: str, candidates: dict, limit: int, diagnostics: dict,
+                           *, gate_prefetch: bool = False) -> dict:
         results = candidates["results"]
         if not results:
             return candidates
@@ -547,6 +656,12 @@ class WikiTools:
         order = range(len(results))
         if scores is not None:
             order = sorted(order, key=scores.__getitem__, reverse=True)
+            if gate_prefetch:
+                scale = getattr(self._reranker, 'score_scale', RERANK_DEFAULTS['score_scale'])
+                if any(not 0 <= score <= 1 for score in scores):
+                    scale = 'logit'
+                threshold = getattr(self._reranker, 'prefetch_min_score', RERANK_DEFAULTS['prefetch_min_score'])
+                order = [idx for idx in order if relevance_probability(scores[idx], scale) >= threshold]
         selected = order[:limit]
         return {**candidates, "results": [results[idx] for idx in selected],
                 "sources": [sources[idx] for idx in selected]}
@@ -716,7 +831,7 @@ class WikiTools:
         if not re.fullmatch(r"[0-9a-f]{32}", doc_id):
             raise _ToolError("invalid_doc_id")
         start = _integer(args, "start_line", 1, 1, 2**31 - 1)
-        end = _integer(args, "end_line", start + MAX_LINE_COUNT - 1, start, 2**32)
+        end = _integer(args, "end_line", 2**32, start, 2**32)
         doc = next((doc for doc in self._catalog() if doc.doc_id == doc_id), None)
         if doc is None:
             raise _ToolError("doc_not_found")
@@ -750,6 +865,7 @@ class WikiTools:
             next_line, next_offset = number + 1, 0
         last = start + len(pieces) - 1
         return {"document": self._result(doc, source), "sources": [source], "text": "\n".join(pieces),
+                "sections": _sections(lines, start, last, source['path']),
                 "start_line": start, "end_line": last, "total_lines": len(lines),
                 "truncated": bool(next_offset) or last < min(end, len(lines)),
                 "next_line": next_line if next_line <= len(lines) else None, "next_char_offset": next_offset}

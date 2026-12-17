@@ -174,7 +174,7 @@ def test_wiki_diagnostics_and_qa_tool_registration(modules, tmp_path, monkeypatc
     from types import SimpleNamespace
 
     client, kb = modules
-    publish(tmp_path, "G/rules.md", "alpha beta vector first\n" + "line\n" * 100)
+    publish(tmp_path, "G/rules.md", "alpha beta vector first\n" + "line\n" * 200)
     ranker = client.Reranker.from_config(cfg)
     if ranker is not None:
         monkeypatch.setattr(ranker, "rerank", lambda query, docs: None if ranker.hybrid else [0.0] * len(docs))
@@ -187,13 +187,13 @@ def test_wiki_diagnostics_and_qa_tool_registration(modules, tmp_path, monkeypatc
     search = wiki.call("search_wiki", {"query": "alpha beta", "group": "G"})
     doc_id = search["results"][0]["doc_id"]
     read = wiki.call("read_wiki_doc", {"doc_id": doc_id, "start_line": 2, "end_line": 200})
-    assert (read["start_line"], read["end_line"], read["truncated"]) == (2, 81, True)
+    assert (read["start_line"], read["end_line"], read["truncated"]) == (2, 181, True)
     secret = "do-not-log-this-fixture"
     semantic = wiki.call("semantic_search_wiki", {"query": f"api_key={secret} " + "长" * 70, "group": "G"})
     assert semantic["ok"] and semantic["results"]
     search_log, read_log, semantic_log = [r.message for r in caplog.records if "wiki_call" in r.message]
     assert "query='alpha beta' group='G' ok=True hits=1 partial=False" in search_log
-    assert f"doc_id={doc_id} start_line=2 end_line=81" in read_log
+    assert f"doc_id={doc_id} start_line=2 end_line=181" in read_log
     assert f"query='*** {'长' * 46}'" in semantic_log and secret not in caplog.text
     for log in (search_log, semantic_log):
         assert f"rerank_status={status} rerank_ms=" in log and "elapsed_ms=" in log
@@ -234,7 +234,9 @@ def test_card_ai_parsing_and_wiki_cache_refresh(modules, tmp_path):
     config = {"enabled": True, "timeout_ms": 12, "candidate_k": 500, "hybrid": False}
     enabled = reload_ai(config)
     assert enabled is not disabled and enabled is reload_ai(config)
-    assert enabled._reranker.config_key == (client.DEFAULTS["url"], client.DEFAULTS["model"], 200, 40, False)
+    assert enabled._reranker.config_key[:5] == (client.DEFAULTS["url"], client.DEFAULTS["model"], 200, 40, False)
+    gate_changed = reload_ai({**config, "prefetch_min_score": 0.7, "score_scale": "logit"})
+    assert gate_changed is not enabled and gate_changed._reranker.config_key[5:] == ("logit", 0.7)
     changed = reload_ai({**config, "timeout_ms": 20000, "candidate_k": 0})
     assert changed is not enabled and changed._reranker.config_key[2:4] == (10000, 4)
     assert reload_ai({"enabled": False})._reranker is None

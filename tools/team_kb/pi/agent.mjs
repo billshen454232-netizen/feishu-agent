@@ -67,9 +67,10 @@ const groupOpt = opt(str({ maxLength: 100 }));
 const search = { query: str({ minLength: 1, maxLength: 240 }), group: groupOpt, limit: opt(int({ minimum: 1, maximum: 12 })) };
 const researchTask = union([query, obj({ task: query, group: groupOpt })]);
 const retrievalTools = new Set(['search_wiki', 'search_recent_wiki', 'semantic_search_wiki',
-  'list_wiki_docs', 'read_wiki_doc', 'delegate_wiki_research']);
+  'list_wiki_docs', 'read_wiki_doc', 'read_evidence', 'delegate_wiki_research']);
 const wikiSearchTools = new Set(['search_wiki', 'search_recent_wiki', 'semantic_search_wiki']);
-const readSectionGuidance = '命中候选后，优先在同一轮内并行调用 read_wiki_doc，一次读完最相关的 2-3 篇文档的目标章节。按命中行选足够宽的窗口，避免连续多轮碎片化读取。';
+const readSectionGuidance = '命中候选后，优先在同一轮内并行调用 read_wiki_doc，利用 180 行 / 10K 字符窗口一次读完最相关的 2-3 篇文档的目标章节。按命中行选择起点，超出窗口再按返回的行号和偏移续读。';
+const researchNotesGuidance = '读完工具结果后若要继续查证，请在发出 toolCall 的同一条 assistant 文本中先用 1–3 句记下已核实的模块、关键数值或规则与待补查点。无需增加轮次，跨轮对比可结合这些笔记及 EV-xxx 证据卡。';
 const negativeEvidenceGuidance = '查证缺失规则时，若经 2-3 轮检索并精读最相关的 2-3 篇正本，仍找不到所问的具体数值、上限或条款，立即停止扩散搜索，回答「Wiki 未记载该规则」并列出已核实的文档及范围。';
 const convergenceReminder = '收敛提醒：现在基于已有证据归纳作答；具体规则未找到时说明 Wiki 未记载及已核实范围。仅在有明确的新线索或关键证据缺口时继续定向补查。';
 const decisionReasons = ['single_lookup', 'known_document', 'dependent_checks', 'independent_checks', 'more_evidence', 'other'];
@@ -86,8 +87,14 @@ const definitions = {
     query: opt(query), group: groupOpt, offset: opt(int({ minimum: 0, maximum: 10000 })), limit,
   }],
   read_wiki_doc: ['按目录或检索返回的文档 ID 分段读取原文。', {
-    doc_id: str({ minLength: 1, maxLength: 250 }), start_line: opt(int({ minimum: 1, maximum: 100000 })),
-    char_offset: opt(int({ minimum: 0 })), max_chars: opt(int({ minimum: 1, maximum: 6000 })), limit,
+    doc_id: str({ minLength: 1, maxLength: 250 }), start_line: opt(int({ minimum: 1, maximum: 2147483647 })),
+    end_line: opt(int({ minimum: 1, maximum: 4294967296 })),
+    char_offset: opt(int({ minimum: 0 })), max_chars: opt(int({ minimum: 1, maximum: 10000 })),
+    limit: opt(int({ minimum: 1, maximum: 180 })),
+  }],
+  read_evidence: ['用本次问答的 EV-xxx 句柄直取缓存原文。默认从字符 0 起最多 10000 字符，按 next_char_offset 续读。', {
+    evidence_id: str({ minLength: 6, maxLength: 19 }), char_offset: opt(int({ minimum: 0 })),
+    max_chars: opt(int({ minimum: 1, maximum: 10000 })),
   }],
   submit_import_card: ['提交一张已写好的功能卡。传入文档 ID、按要求填写的卡片全文和原文工具给出的证据编号。提交后会返回逐张校验结果。', {
     doc_id: str({ minLength: 1, maxLength: 250 }),
@@ -133,51 +140,71 @@ function compactIndexForToolResult(toolName, rawText) {
   }
   if (!parsed || typeof parsed !== 'object' || parsed._archived || parsed.error) return null;
   let index = Array.isArray(parsed._evidence_index) ? parsed._evidence_index : null;
-  if (!index && Array.isArray(parsed.results)) {
-    index = parsed.results.slice(0, 8).map((r) => ({
-      doc_id: r?.doc_id, title: r?.title, line: r?.line,
-    })).filter((r) => r.doc_id || r.title);
-  }
+  if (!index && toolName === 'read_evidence' && parsed.evidence_id) index = [parsed];
+  if (!index && Array.isArray(parsed.results)) index = parsed.results;
   if (!index && parsed.document) {
-    index = [{
-      doc_id: parsed.document.doc_id,
-      title: parsed.document.title,
-      lines: parsed.start_line ? `${parsed.start_line}-${parsed.end_line || ''}` : undefined,
-    }];
+    index = [{ ...parsed.document, preview: parsed.text, sections: parsed.sections,
+      lines: parsed.start_line ? `L${parsed.start_line}-L${parsed.end_line || ''}` : undefined }];
   }
-  if (!index || !index.length) return null;
-  const stub = JSON.stringify({
-    _archived: true,
-    tool: toolName,
-    index: index.slice(0, 10),
-    note: '完整原文已存入宿主证据库，此轮仅保留索引',
-  });
-  return stub.length < rawText.length ? stub : null;
+  const cards = (index ?? []).filter((item) => item?.doc_id || item?.evidence_id).map((item) => ({
+    evidence_id: item.evidence_id, doc_id: item.doc_id, title: item.title,
+    lines: item.lines ?? (item.line ? `L${item.line}` : undefined),
+    sections: item.sections, match_reason: item.match_reason,
+    preview: String(item.preview ?? item.snippet ?? item.content ?? '').trim().slice(0, 220),
+  }));
+  const note = cards.some((card) => card.evidence_id)
+    ? '完整原文已存入本地 SQLite 缓存（纯内存模式存于宿主）。可用 read_evidence(evidence_id) 还原，或用 read_wiki_doc 按行号续读。'
+    : '工具结果已缩短。可用 read_wiki_doc 按文档 ID 和行号续读，或重试对应工具。';
+  const archive = (fields) => JSON.stringify({ _archived: true, tool: toolName, ...fields, note });
+  if (cards.length) {
+    const full = archive({ index: cards });
+    if (full.length < rawText.length) return full;
+    const short = archive({ index: cards.map((card) => ({ ...card, preview: card.preview.slice(0, 32) })) });
+    if (short.length < rawText.length) return short;
+    const handles = archive({ evidence_ids: cards.map((item) => item.evidence_id).filter(Boolean) });
+    if (handles.length < rawText.length) return handles;
+  }
+  const preview = archive({ preview: rawText.slice(0, 100) });
+  return preview.length < rawText.length ? preview : null;
 }
 
-function foldEarlierToolResults(messages) {
-  let lastAssistantIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'assistant') {
-      lastAssistantIdx = i;
-      break;
+function foldEarlierToolResults(messages, charBudget, keepRounds) {
+  let lastAssistant = -1;
+  let toolRounds = 0;
+  let lastToolRound = -1;
+  const toolResults = [];
+  for (const [index, message] of messages.entries()) {
+    if (message.role === 'assistant') lastAssistant = index;
+    if (message.role !== 'toolResult') continue;
+    if (lastToolRound !== lastAssistant) {
+      lastToolRound = lastAssistant;
+      toolRounds++;
     }
+    if (!retrievalTools.has(message.toolName)) continue;
+    const raw = message.content?.[0]?.type === 'text' ? message.content[0].text : '';
+    toolResults.push({ index, round: toolRounds, raw });
   }
-  if (lastAssistantIdx <= 0) return messages;
-  return messages.map((msg, idx) => {
-    if (idx >= lastAssistantIdx || msg.role !== 'toolResult' || !retrievalTools.has(msg.toolName)) return msg;
-    const rawText = msg.content?.[0]?.type === 'text' ? msg.content[0].text : '';
-    const folded = compactIndexForToolResult(msg.toolName, rawText);
-    if (!folded) return msg;
-    return { ...msg, content: [{ type: 'text', text: folded }] };
-  });
+  const historical = toolResults.filter((item) => item.index < lastAssistant);
+  let fullChars = historical.reduce((sum, item) => sum + item.raw.length, 0);
+  const folded = messages.slice();
+  for (const { index, round, raw } of historical) {
+    if (round > toolRounds - keepRounds && fullChars <= charBudget) break;
+    const message = messages[index];
+    const compact = compactIndexForToolResult(message.toolName, raw);
+    if (compact === null) continue;
+    fullChars -= raw.length;
+    folded[index] = { ...message, content: [{ type: 'text', text: compact }] };
+  }
+  return folded;
 }
 
 function compactCarryResult(result) {
   if (!result || typeof result !== 'object') return result;
   const copy = { ...result };
-  if (typeof copy.text === 'string' && copy.text.length > 400) {
-    copy.text = copy.text.slice(0, 400) + '…（完整正文已存入宿主证据库）';
+  for (const key of ['text', 'content']) {
+    if (typeof copy[key] === 'string' && copy[key].length > 400) {
+      copy[key] = copy[key].slice(0, 400) + '…（完整正文已存入宿主证据库）';
+    }
   }
   return copy;
 }
@@ -252,7 +279,7 @@ async function run(config) {
       '\n首轮 task_timing 与每次工具返回的 _task_timing 是宿主提供的任务时限，单位为毫秒。工具阶段结束后会进入作答阶段，' +
       '总时限一到，当前请求会被中止。根据剩余时间安排查证。已有足够证据时直接作答，缺少必要证据时说明已核实范围。' +
       (hybridSearch ? `\nsearch_wiki：${hybridDescription}` : '') +
-      (wikiQa ? `\n${readSectionGuidance}\n${negativeEvidenceGuidance}` : '');
+      (wikiQa ? `\n${readSectionGuidance}\n${negativeEvidenceGuidance}\n${researchNotesGuidance}` : '');
     let history = config.history ?? {};
     let compacted = false;
     let calls = 0;
@@ -287,6 +314,8 @@ async function run(config) {
       const hasFallback = modelIndex < config.models.length - 1;
       if (Date.now() >= deadline) break;
       const window = Math.min(settings.context_window, entry.context_window ?? settings.context_window);
+      const toolHistoryBudget = Math.floor((settings.tool_history_chars ?? 14000) * window / 32000);
+      const recentToolRounds = settings.keep_recent_tool_rounds ?? 2;
       const reserve = Math.min(settings.reserve_tokens, Math.floor(window / 2));
       const usable = Math.min(Math.floor(window * settings.compact_ratio), window - reserve);
       let requestCount = 0;
@@ -309,8 +338,15 @@ async function run(config) {
         (!hybridSearch || name !== 'semantic_search_wiki')).map((name) => {
         let [description, properties] = definitions[name];
         if (hybridSearch && name === 'search_wiki') description = hybridDescription;
-        if (wikiQa && name === 'read_wiki_doc') {
-          description += ` 默认从 start_line 起最多 80 行、6000 字符。${readSectionGuidance}`;
+        if (name === 'read_wiki_doc') {
+          if (config.tool_names.includes('submit_import_card')) {
+            const { end_line, ...importProperties } = properties;
+            properties = { ...importProperties, start_line: opt(int({ minimum: 1, maximum: 100000 })),
+              max_chars: opt(int({ minimum: 1, maximum: 6000 })), limit };
+          } else {
+            description += ' 默认从 start_line 起最多 180 行、10000 字符。';
+            if (wikiQa) description += readSectionGuidance;
+          }
         }
         const traceChoice = trace && retrievalTools.has(name);
         const parameters = obj(traceChoice ? { ...properties, decision_reason: decisionReason } : properties);
@@ -374,7 +410,7 @@ async function run(config) {
           }
           const applyInput = (item) => item.role === 'user'
             ? { ...item, content: messageText(carriedEvidence, initialEvidence, timing) } : item;
-          let messages = foldEarlierToolResults(context.messages.map(applyInput));
+          let messages = foldEarlierToolResults(context.messages.map(applyInput), toolHistoryBudget, recentToolRounds);
           if (!compacted && config.scoped && (history.more || estimate(messages) >= usable) &&
               (history.more || history.turns?.length > settings.keep_recent_turns)) {
             const next = await callHost('compact_history', { keep: settings.keep_recent_turns });
@@ -396,7 +432,15 @@ async function run(config) {
               if (messages[index].role !== 'toolResult') continue;
               const original = messages[index];
               const detail = '此工具结果超出当前上下文容量。可按原 ID 用较小的 max_chars 或 limit 续读，也可缩小检索范围。';
-              messages[index] = { ...original, content: [{ type: 'text', text: detail }] };
+              const raw = original.content?.[0]?.type === 'text' ? original.content[0].text : '';
+              const compact = compactIndexForToolResult(original.toolName, raw);
+              if (compact) {
+                messages[index] = { ...original, content: [{ type: 'text', text: compact }] };
+                if (estimate(messages) <= window - reserve) break;
+              }
+              if (raw.length > detail.length) {
+                messages[index] = { ...original, content: [{ type: 'text', text: detail }] };
+              }
             }
           }
           if (estimate(messages) > window - reserve && config.scoped && history.turns?.length) {

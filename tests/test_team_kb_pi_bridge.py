@@ -126,8 +126,10 @@ def test_scoped_agent_compacts_then_reads_document_without_forced_search(monkeyp
     expected = [("compact_history", {"keep": 4}), ("read_wiki_doc", {"doc_id": "a"})]
     if long_result:
         expected.append(("read_wiki_doc", {"doc_id": "a", "max_chars": 200}))
-        assert any(message["role"] == "tool" and "超出当前上下文容量" in message["content"]
-                   for message in requests[1]["messages"])
+        limited = next(message for message in requests[1]["messages"] if message["role"] == "tool")
+        assert "原" * 6000 not in limited["content"]
+        assert any(call["id"] == limited["tool_call_id"] for message in requests[1]["messages"]
+                   for call in message.get("tool_calls", []))
     assert calls == expected
     assert "Pi model_http" in caplog.text and "'status': 200" in caplog.text
     assert "Pi model_first_chunk" in caplog.text
@@ -451,7 +453,8 @@ def test_pi_agent_fails_over_when_primary_model_stalls(monkeypatch):
     not shutil.which("node") or not (TOOLS / "pi/node_modules/@earendil-works/pi-agent-core").is_dir(),
     reason="Pi Node dependencies not installed",
 )
-def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(monkeypatch):
+@pytest.mark.parametrize('settings, fold_second_round', [({}, False), ({'tool_history_chars': 150}, True)])
+def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(monkeypatch, settings, fold_second_round):
     monkeypatch.syspath_prepend(str(TOOLS))
     import pi_qa
 
@@ -467,8 +470,13 @@ def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(m
                                          "function": {"name": "read_wiki_doc", "arguments": json.dumps({"doc_id": "a" * 32})}}]}
                 finish = "tool_calls"
             elif idx == 2:
-                delta = {"tool_calls": [{"index": 0, "id": "r2", "type": "function",
-                                         "function": {"name": "read_wiki_doc", "arguments": json.dumps({"doc_id": "b" * 32})}}]}
+                delta = {"content": "已核对第一轮规则，继续查第二份。", "tool_calls": [
+                    {"index": 0, "id": "r2", "type": "function",
+                     "function": {"name": "read_wiki_doc", "arguments": json.dumps({"doc_id": "b" * 32})}}]}
+                finish = "tool_calls"
+            elif idx == 3:
+                delta = {"tool_calls": [{"index": 0, "id": "r3", "type": "function",
+                                         "function": {"name": "read_evidence", "arguments": '{"evidence_id":"EV-001"}'}}]}
                 finish = "tool_calls"
             elif req["model"] == "primary":
                 delta = {"content": "<｜DSML｜calls>\n<｜DSML｜invoke name=\"read_wiki_doc\">\n</｜DSML｜calls>"}
@@ -486,6 +494,9 @@ def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(m
             self.wfile.write(b"data: [DONE]\n\n")
 
     def tool(name, args):
+        if name == 'read_evidence':
+            assert args == {'evidence_id': 'EV-001'}
+            return {'ok': True, 'evidence_id': 'EV-001', 'content': '缓存复读结果'}
         doc_id = args["doc_id"]
         label = "第一轮超长正文" if doc_id == "a" * 32 else "第二轮最新正文"
         return {
@@ -493,7 +504,9 @@ def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(m
             "start_line": 1,
             "end_line": 50,
             "text": label + ("细节" * 200),
-            "_evidence_index": [{"doc_id": doc_id, "title": f"文档-{doc_id[:4]}", "lines": "L1-L50"}],
+            "_evidence_index": [{"evidence_id": 'EV-001' if doc_id[0] == 'a' else 'EV-002',
+                                 "doc_id": doc_id, "title": f"文档-{doc_id[:4]}", "lines": "L1-L50",
+                                 "sections": ['结算'], "match_reason": '按文档行号精读', "preview": '规则摘录'}],
         }
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
@@ -504,22 +517,32 @@ def test_agent_folds_earlier_tool_results_to_index_and_rejects_raw_dsml_markup(m
             timings = []
             text, model = pi_qa.run_agent(
                 [{"model": m, "base_url": endpoint, "api_key": "fixture"} for m in ("primary", "backup")],
-                15, "Wiki", "测试短上下文折叠", tool, tool_names=("read_wiki_doc",), timings=timings,
+                15, "Wiki", "测试短上下文折叠", tool, tool_names=("read_wiki_doc", "read_evidence"),
+                timings=timings, settings=settings,
             )
         finally:
             srv.shutdown()
             t.join()
 
     assert (text, model) == ("备用模型给出干净回答", "backup")
-    assert len(timings) == 4
-    assert timings[0]["round"] == 1 and timings[0]["tools"] == ["read_wiki_doc"] and timings[0]["stop"] == "toolUse"
-    assert timings[1]["round"] == 2 and timings[1]["tools"] == ["read_wiki_doc"] and timings[1]["stop"] == "toolUse"
-    assert timings[3]["round"] == 1 and timings[3]["stop"] == "stop" and all(t["ms"] >= 0 for t in timings)
-    # Round 2 sees full Round 1 text; Round 3 folds Round 1 to index stub while keeping Round 2 full!
+    assert len(timings) == 5
+    assert [entry['tools'] for entry in timings[:3]] == [['read_wiki_doc'], ['read_wiki_doc'], ['read_evidence']]
+    assert timings[-1]["round"] == 1 and timings[-1]["stop"] == "stop" and all(t["ms"] >= 0 for t in timings)
     r2_tools = [m["content"] for m in requests[1]["messages"] if m["role"] == "tool"]
     assert len(r2_tools) == 1 and "第一轮超长正文" in r2_tools[0]
     r3_tools = [m["content"] for m in requests[2]["messages"] if m["role"] == "tool"]
-    assert len(r3_tools) == 2
-    assert '"_archived":true' in r3_tools[0] and "第一轮超长正文" not in r3_tools[0] and ("a" * 32) in r3_tools[0]
-    assert "第二轮最新正文" in r3_tools[1]
+    assert len(r3_tools) == 2 and "第二轮最新正文" in r3_tools[1]
+    assert ('"_archived":true' in r3_tools[0]) == fold_second_round
+    assert ('第一轮超长正文' in r3_tools[0]) != fold_second_round
+    final_messages = requests[3]['messages']
+    r4_tools = [m['content'] for m in final_messages if m['role'] == 'tool']
+    card = json.loads(r4_tools[0])
+    assert card['_archived'] and len(r4_tools[0]) < len(r2_tools[0])
+    assert card['index'] == [{'evidence_id': 'EV-001', 'doc_id': 'a' * 32, 'title': '文档-aaaa',
+                              'lines': 'L1-L50', 'sections': ['结算'], 'match_reason': '按文档行号精读',
+                              'preview': '规则摘录'}]
+    assert all(text in card['note'] for text in ('SQLite', 'read_evidence(evidence_id)', 'read_wiki_doc'))
+    assert ('第二轮最新正文' in r4_tools[1]) != fold_second_round
+    assert '缓存复读结果' in r4_tools[2]
+    assert any(m['role'] == 'assistant' and '继续查第二份' in (m.get('content') or '') for m in final_messages)
 

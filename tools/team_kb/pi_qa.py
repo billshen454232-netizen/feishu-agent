@@ -215,7 +215,10 @@ def _agent_exchange(child, payload, tool, *, timings=None):
         try:
             response = tool(name, args)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error):
-            response = {"error": "工具暂不可用。"}
+            if name == 'read_evidence':
+                response = {'ok': False, 'error': 'evidence_unavailable', 'available_evidence_ids': []}
+            else:
+                response = {'error': '工具暂不可用。'}
         send({"id": msg_id, "result": response} if msg_id is not None else response)
 
     try:

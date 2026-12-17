@@ -795,6 +795,7 @@ def test_pi_receives_initial_evidence_and_can_keep_a_checkpoint(tmp_path, checkp
             assert question["question"] == "介绍一下亲卫队"
             evidence = question["initial_wiki_evidence"]
             assert len(evidence) == 1 and evidence[0]["title"] == "亲卫队"
+            assert evidence[0]["evidence_id"] == "EV-001" and "亲卫队" in evidence[0]["sections"]
             assert "显示今日补兵额度已全部消耗" in json.dumps(evidence, ensure_ascii=False)
             assert "10.20.30.40" not in user["content"]
             assert {tool["function"]["name"] for tool in request["tools"]} >= {"search_wiki", "read_wiki_doc"}
@@ -1139,8 +1140,8 @@ def test_search_indexes_non_case_markdown_headings_prose_and_tables_without_dupl
     assert table_hits["row_total"] == 1
     assert table_hits["rows"][0]["find"] == "韬光养晦"
 
-    _, qa_candidates = kb.index.qa.initial_candidates("陆抗的自带战法是什么")
-    assert "战斗组/全量知识库.md" in qa_candidates
+    prefetch = kb.wiki_tools().initial_evidence("陆抗的自带战法是什么")
+    assert any(item["path"] == "战斗组/全量知识库.md" for item in prefetch)
 
 
 def test_default_kb_holds_all_uploads_until_admin_approves_and_prevents_cross_group_duplicates(tmp_path):
@@ -1490,26 +1491,8 @@ def test_question_poller_workers_and_api_channel_quota(tmp_path):
     assert seen_paths == ["/internal/team-kb/questions?wait=25&limit=3"]
 
 
-def test_group_hint_boosts_initial_candidates_and_injects_soft_prompt(monkeypatch):
+def test_group_hint_reaches_prefetch_and_prompt_when_subagents_are_enabled(monkeypatch):
     from types import SimpleNamespace
-    features = [
-        {"title": "战斗结算规则", "path": "战斗组/张三/战斗结算规则.md", "group": "战斗组", "owner": "张三", "cases": 5},
-        {"title": "系统结算规则", "path": "系统组/李四/系统结算规则.md", "group": "系统组", "owner": "李四", "cases": 5},
-        {"title": "赛季功能开放", "path": "赛季组/S7功能开放.md", "group": "赛季组", "owner": "", "cases": 0},
-    ]
-    rows = [
-        {"path": "战斗组/张三/战斗结算规则.md", "title": "战斗结算规则", "module": "战斗结算", "item": "连击结算顺序", "expected": "先计算增伤", "_text": "战斗结算 连击结算顺序"},
-        {"path": "系统组/李四/系统结算规则.md", "title": "系统结算规则", "module": "系统结算", "item": "活动结算发奖", "expected": "邮件发放", "_text": "系统结算 活动结算发奖"},
-        {"path": "赛季组/S7功能开放.md", "title": "赛季功能开放", "module": "特色玩法", "item": "举荐系统", "expected": "S7 汉祚黄天开启", "_text": "S7 汉祚黄天 举荐系统"},
-    ]
-    idx = qa.QAIndex(features, rows)
-    # Equal base scores -> preferred_group="系统组" puts 系统组 first, preferred_group="战斗组" puts 战斗组 first.
-    _, cand_sys = idx.initial_candidates("结算规则", preferred_group="系统组")
-    _, cand_bat = idx.initial_candidates("结算规则", preferred_group="战斗组")
-    assert cand_sys[0].startswith("系统组/") and cand_bat[0].startswith("战斗组/")
-    # Non-matching group hint never suppresses cross-group hit ("举荐系统").
-    _, cand_cross = idx.initial_candidates("举荐系统", preferred_group="战斗组")
-    assert cand_cross[0] == "赛季组/S7功能开放.md"
 
     seen_calls = []
 
@@ -1525,10 +1508,13 @@ def test_group_hint_boosts_initial_candidates_and_injects_soft_prompt(monkeypatc
             prefetch_hints.append(group_hint)
             return [{"doc_id": "doc1", "title": "战斗结算规则", "path": "战斗组/张三/战斗结算规则.md", "group": "战斗组", "owner": "张三", "excerpts": [{"line": 1, "text": "先计算增伤"}]}]
 
-    ai = SimpleNamespace(models=[{"model": "test-model"}], timeout=20, pi_embedding=None, pi_system_prompt=None, pi_subagents=None, pi_settings={})
+    FakeWiki.index = SimpleNamespace(features=[{"group": "战斗组"}, {"group": "系统组"}])
+    ai = SimpleNamespace(models=[{"model": "test-model"}], timeout=20, pi_embedding=None, pi_system_prompt=None,
+                         pi_subagents=object(), pi_settings={})
     res = qa.answer_with_agent("结算规则", ai, [], FakeWiki(), group_hint="战斗组")
     assert res["ok"] and prefetch_hints == ["战斗组"]
     assert seen_calls[0][1] == "战斗组" and "来源线索：当前提问来自「战斗组」关联问答群" in seen_calls[0][0]
+    assert "现有分组：" in seen_calls[0][0]
 
 
 
