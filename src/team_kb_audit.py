@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import csv
+from html import escape
 import io
 import json
 from pathlib import Path
@@ -1145,15 +1146,26 @@ class TeamKbAuditStore:
     ) -> dict[str, Any]:
         """Two-phase server-side paginated query for Team KB feedback & failed items."""
         ts = int(time.time()) if now is None else int(now)
-        raw_days = int(days or 0)
-        window_days = 0 if raw_days <= 0 else min(raw_days, 30)
-        cutoff = 0 if window_days == 0 else max(0, ts - window_days * 86400)
         p = max(1, int(page or 1))
         ps = max(1, min(int(page_size or 15), 50))
+        window_days, st_filter, clean_group = self._workbench_feedback_filters(days, status, group)
+        data = self._query_workbench_feedback(
+            days=window_days, status=st_filter, group=clean_group, now=ts, offset=(p - 1) * ps, limit=ps,
+        )
+        return {**data, "page": p, "page_size": ps, "days": window_days}
+
+    @staticmethod
+    def _workbench_feedback_filters(days: int, status: str, group: Optional[str]) -> tuple[int, str, str]:
+        window_days = max(0, min(int(days or 0), 30))
         st_filter = str(status or "open").strip()
         if st_filter not in ("open", "all", "archived"):
             st_filter = "open"
-        clean_group = str(group or "all").strip()
+        return window_days, st_filter, str(group or "").strip() or "all"
+
+    def _query_workbench_feedback(
+        self, *, days: int, status: str, group: str, now: int, offset: int, limit: int,
+    ) -> dict[str, Any]:
+        cutoff = max(0, now - days * 86400) if days else 0
 
         meta_rows: list[tuple[int, str, str, str, str]] = []  # (event_at, src_table, id, status, group)
         seen_ids: set[str] = set()
@@ -1217,9 +1229,9 @@ class TeamKbAuditStore:
                     meta_rows.append((int(r["event_at"] or 0), "q", qid, st_val, grp))
 
             open_total = sum(1 for _, _, _, st_val, _ in meta_rows if st_val != "archived")
-            if st_filter == "open":
+            if status == "open":
                 st_rows = [m for m in meta_rows if m[3] != "archived"]
-            elif st_filter == "archived":
+            elif status == "archived":
                 st_rows = [m for m in meta_rows if m[3] == "archived"]
             else:
                 st_rows = list(meta_rows)
@@ -1229,26 +1241,29 @@ class TeamKbAuditStore:
                 group_counts[grp] = group_counts.get(grp, 0) + 1
             total_status = len(st_rows)
 
-            if clean_group and clean_group != "all":
-                matched = [m for m in st_rows if m[4] == clean_group]
-            else:
-                matched = st_rows
+            matched = [m for m in st_rows if m[4] == group] if group != "all" else st_rows
             matched.sort(key=lambda m: (-m[0], m[2]))
             total = len(matched)
-            page_slice = matched[(p - 1) * ps : p * ps]
+            selected = matched[offset : offset + limit]
 
-            qa_ids = [m[2] for m in page_slice if m[1] == "qa"]
-            q_ids = [m[2] for m in page_slice if m[1] == "q"]
+            def load_rows(sql: str, ids: list[str]):
+                # Keep export batches within older SQLite bind-parameter limits.
+                for start in range(0, len(ids), 500):
+                    batch = ids[start : start + 500]
+                    placeholders = ",".join("?" * len(batch))
+                    yield from conn.execute(f"{sql} IN ({placeholders})", batch)
+
+            qa_ids = [m[2] for m in selected if m[1] == "qa"]
+            q_ids = [m[2] for m in selected if m[1] == "q"]
             by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
             if qa_ids:
-                ph = ",".join("?" * len(qa_ids))
                 q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
                 q_cols = (
                     "COALESCE(q.group_hint, '') AS group_hint, COALESCE(q.error, '') AS q_error"
                     if has_questions else "'' AS group_hint, '' AS q_error"
                 )
-                for row in conn.execute(f"SELECT r.*, {q_cols} FROM qa_records r {q_join} WHERE r.message_id IN ({ph})", qa_ids).fetchall():
+                for row in load_rows(f"SELECT r.*, {q_cols} FROM qa_records r {q_join} WHERE r.message_id", qa_ids):
                     mid = str(row["message_id"])
                     try:
                         parsed_sources = json.loads(row["sources_json"] or "{}")
@@ -1275,8 +1290,7 @@ class TeamKbAuditStore:
                         "event_at": int(row["feedback_at"] or row["created_at"] or 0),
                     }
             if q_ids:
-                ph = ",".join("?" * len(q_ids))
-                for row in conn.execute(f"SELECT * FROM team_kb_questions WHERE question_id IN ({ph})", q_ids).fetchall():
+                for row in load_rows("SELECT * FROM team_kb_questions WHERE question_id", q_ids):
                     qid = str(row["question_id"])
                     try:
                         sources = json.loads(row["sources_json"] or "[]")
@@ -1302,17 +1316,73 @@ class TeamKbAuditStore:
                         "event_at": int(row["answered_at"] or row["asked_at"] or 0),
                     }
 
-        items = [by_key[(m[1], m[2])] for m in page_slice if (m[1], m[2]) in by_key]
+        items = [by_key[(m[1], m[2])] for m in selected if (m[1], m[2]) in by_key]
         return {
             "items": items,
             "total": total,
             "total_status": total_status,
             "open_count": open_total,
             "group_counts": group_counts,
-            "page": p,
-            "page_size": ps,
-            "days": window_days,
         }
+
+    def export_workbench_feedback(
+        self, *, fmt: str = "csv", days: int = 0, status: str = "open",
+        group: Optional[str] = None, limit: int = 1000,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        days, status, group = self._workbench_feedback_filters(days, status, group)
+        data = self._query_workbench_feedback(
+            days=days, status=status, group=group, now=now, offset=0, limit=max(0, int(limit)),
+        )
+        stamp = time.strftime("%Y%m%d", time.localtime(now))
+        headers = [
+            "ID", "类型", "状态", "归属组", "反馈人", "时间", "问题",
+            "当时机器人原回答(原结论)", "引用来源", "失败原因", "回答模型",
+        ]
+        rows = []
+        for item in data["items"]:
+            sources = (s.get("path") or s.get("title") for s in item["sources"] if isinstance(s, dict))
+            event_at = item["event_at"]
+            rows.append([
+                item["id"], item["kind"], item["status"], item["group"] or "未分组", item["feedback_user"],
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event_at)) if event_at else "",
+                item["question"], item["original_answer"], ", ".join(str(s) for s in sources if s),
+                item["error"], item["answer_model"],
+            ])
+
+        if fmt == "md":
+            def md_cell(cell: str) -> str:
+                text = re.sub(r"([\\`*\[\]|~])", r"\\\1", escape(cell, quote=False))
+                return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+
+            day_label = f"近 {days} 天" if days else "全部时间"
+            status_label = {"open": "待处理", "all": "全部状态", "archived": "已归档"}[status]
+            group_label = "全部分组" if group == "all" else md_cell(group)
+            lines = [
+                "# 知识库点踩与异常", "",
+                f"筛选范围：{day_label} · {status_label} · {group_label} · 导出 {len(rows)} / {data['total']} 条", "",
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join(["---"] * len(headers)) + " |",
+            ]
+            lines.extend("| " + " | ".join(md_cell(cell) or "-" for cell in row) + " |" for row in rows)
+            content = "\n".join(lines) + "\n"
+            media_type = "text/markdown; charset=utf-8"
+        else:
+            fmt = "csv"
+            buf = io.StringIO(newline="")
+            writer = csv.writer(buf)
+            writer.writerow(headers)
+            def csv_cell(cell: str) -> str:
+                # Prevent spreadsheet apps from evaluating user-provided text as formulas.
+                if cell.startswith(("\t", "\r", "\n")) or cell.lstrip().startswith(("=", "+", "-", "@")):
+                    return "'" + cell
+                return cell
+
+            writer.writerows([csv_cell(cell) for cell in row] for row in rows)
+            content = "\ufeff" + buf.getvalue()
+            media_type = "text/csv; charset=utf-8"
+
+        return {"ok": True, "content": content, "media_type": media_type, "filename": f"feedback-anomalies-{stamp}.{fmt}"}
 
     def workbench_audit_page(
         self,

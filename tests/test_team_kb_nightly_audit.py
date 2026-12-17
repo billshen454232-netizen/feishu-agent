@@ -1,10 +1,14 @@
+import csv
 import importlib.util
+import io
 import json
+import re
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -629,6 +633,86 @@ def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, t
             httpd.server_close()
 
 
+def test_export_workbench_feedback_matches_list_filters_and_order(monkeypatch, tmp_path):
+    db_path = tmp_path / "feedback.sqlite3"
+    store = TeamKbAuditStore(db_path)
+    qa = QaStore(db_path)
+    questions = TeamKbQuestionStore(db_path)
+    store.initialize()
+    qa.initialize()
+    questions.initialize()
+    now = int(time.time())
+    monkeypatch.setattr("src.team_kb_audit.time.time", lambda: now)
+    group = "系统组 & 工具"
+    question = '问题, 带"引号"\n第二行 | <备注>'
+    original = '原回答, "结论"\r\n下一行'
+
+    def record(mid, at, *, grp=group, text="问题", answer="原回答", status="pending", sources=None):
+        if sources is None:
+            sources = [{"group": grp, "title": "文档"}] if grp else []
+        qa.record(mid, text, answer, sources={"team_kb": sources}, model="model-qa",
+                  elapsed_ms=1, domain=DOMAIN_TEAM_KB, now=at - 1, status=status)
+        assert qa.set_feedback(mid, "down", user_id="ou_export", user_name="反馈人甲", now=at)
+
+    def fail(mid, at, *, error):
+        questions.ask(mid, "oc_export", "失败问题", now=at - 2, group_hint=group)
+        assert [q["id"] for q in questions.claim(now=at - 1)] == [mid]
+        assert questions.finish(mid, {"ok": False, "text": "", "sources": [], "model": "model-failed", "error": error}, now=at)
+
+    def csv_rows(**filters):
+        result = store.export_workbench_feedback(**filters)
+        assert result["ok"] is True and result["content"].startswith("\ufeff")
+        return list(csv.DictReader(io.StringIO(result["content"][1:], newline="")))
+
+    sources = [{"group": group, "path": '系统组/手册, "A".md'}, {"title": "备用来源"}]
+    record("target-z", now - 100, text=question, answer=original, sources=sources)
+    fail("target-a", now - 100, error="timeout")
+    for i in range(53):
+        record(f"target-{i:02d}", now - 120 - i)
+    record("other-newer", now - 10, grp="其他组")
+    record("ungrouped", now - 20, grp="", text="=1+1")
+    record("old", now - 2 * 86400)
+    record("archived", now - 30, status="archived")
+    record("dismissed", now - 35, status="dismissed")
+    fail("cached", now - 40, error="cached_timeout")
+
+    filters = {"days": 1, "status": "open", "group": group}
+    rows = csv_rows(**filters)
+    page1 = store.workbench_feedback_page(**filters, page_size=50, now=now)
+    page2 = store.workbench_feedback_page(**filters, page=2, page_size=50, now=now)
+    assert page1["total"] == len(rows) == 55
+    assert [row["ID"] for row in rows] == [item["id"] for item in page1["items"] + page2["items"]]
+    assert [row["ID"] for row in csv_rows(**filters, limit=2)] == ["target-a", "target-z"]
+    assert rows[0]["类型"] == "failed" and rows[0]["失败原因"] == "timeout"
+    assert rows[0]["回答模型"] == "model-failed" and rows[0]["当时机器人原回答(原结论)"] == ""
+    assert rows[1] == {
+        "ID": "target-z", "类型": "down", "状态": "pending", "归属组": group, "反馈人": "反馈人甲",
+        "时间": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 100)),
+        "问题": question, "当时机器人原回答(原结论)": original,
+        "引用来源": '系统组/手册, "A".md, 备用来源', "失败原因": "", "回答模型": "model-qa",
+    }
+    assert csv_rows(days=1, status="archived", group=group)[0]["ID"] == "archived"
+    assert len(csv_rows(days=1, status="all", group=group)) == 56
+    assert csv_rows(group=group)[-1]["ID"] == "old"
+    assert csv_rows(days=1, status="unknown", group="all")[0]["ID"] == "other-newer"
+    ungrouped = csv_rows(days=1, group="未分组")
+    assert [(r["ID"], r["归属组"], r["问题"]) for r in ungrouped] == [("ungrouped", "未分组", "'=1+1")]
+
+    result = store.export_workbench_feedback(group="不存在")
+    assert result["media_type"] == "text/csv; charset=utf-8"
+    assert re.fullmatch(r"feedback-anomalies-\d{8}\.csv", result["filename"])
+    assert list(csv.reader(io.StringIO(result["content"].removeprefix("\ufeff")))) == [list(rows[1])]
+    md = store.export_workbench_feedback(fmt="md", **filters, limit=2)
+    assert md["ok"] is True and md["media_type"] == "text/markdown; charset=utf-8"
+    assert re.fullmatch(r"feedback-anomalies-\d{8}\.md", md["filename"])
+    assert not md["content"].startswith("\ufeff")
+    assert "近 1 天 · 待处理 · 系统组 &amp; 工具 · 导出 2 / 55 条" in md["content"]
+    assert '问题, 带"引号"<br>第二行 \\| &lt;备注&gt;' in md["content"]
+    assert '原回答, "结论"<br>下一行' in md["content"]
+    assert "备用来源" in md["content"] and "timeout" in md["content"]
+    assert "导出 0 / 0 条" in store.export_workbench_feedback(fmt="md", group="不存在")["content"]
+
+
 def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_path):
     import http.cookiejar
     import threading
@@ -715,8 +799,17 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             "uploaded_at": now - 40,
         }]})
 
+        feedback_export_path = "/api/workbench/feedback/export"
+        feedback_gateway_path = "/internal/team-kb/workbench/feedback/export"
+        assert gw_client.get(feedback_gateway_path).status_code == 401
+        assert gw_client.get(feedback_gateway_path, headers={"Authorization": "Bearer secret-token"}).status_code == 400
+        export_queries = []
+
         def gw_bridge(method, path, payload=None):
             if method == "GET":
+                url = urlsplit(path)
+                if url.path == feedback_gateway_path:
+                    export_queries.append(parse_qs(url.query))
                 r = gw_client.get(path, headers=gw_headers)
             else:
                 r = gw_client.post(path, headers=gw_headers, json=payload or {})
@@ -752,8 +845,14 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
 
         try:
             with urllib.request.urlopen(base + "/workbench.html", timeout=5) as resp:
-                assert resp.status == 200 and "知识库组员协作工作台" in resp.read().decode("utf-8")
+                html = resp.read().decode("utf-8")
+                assert resp.status == 200 and "知识库组员协作工作台" in html
+                for button_id, label in (("group-csv", "导出当前分组 CSV"), ("all-csv", "导出全部 CSV"), ("md", "导出 Markdown")):
+                    assert f'<a id="fb-export-{button_id}" class="btn btn-outline btn-sm" href="#">{label}</a>' in html
+                assert "'api/workbench/feedback/export?format='" in html
 
+            assert call("GET", feedback_export_path)[0] == 401
+            assert export_queries == []
             st, _ = call("GET", "/api/workbench/overview?days=3")
             assert st == 401
 
@@ -788,6 +887,34 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             st, rvp_raw = call("GET", "/api/workbench/reviews?status=pending&page=1&page_size=1")
             rvp = json.loads(rvp_raw)
             assert st == 200 and rvp["total"] == 1 and rvp["items"][0]["review_id"] == "rev-wb-1"
+
+            filters = urlencode({"days": 3, "status": "open", "group": "系统组", "page_size": 1})
+            with opener.open(base + feedback_export_path + "?" + filters, timeout=5) as resp:
+                content = resp.read()
+                assert resp.status == 200 and content.startswith(b"\xef\xbb\xbf")
+                assert resp.headers["Content-Type"] == "text/csv; charset=utf-8"
+                assert int(resp.headers["Content-Length"]) == len(content)
+                assert re.fullmatch(r'attachment; filename="feedback-anomalies-\d{8}\.csv"', resp.headers["Content-Disposition"])
+                assert resp.headers["Cache-Control"] == "no-store"
+            rows = list(csv.DictReader(io.StringIO(content.decode("utf-8-sig"))))
+            assert [row["ID"] for row in rows] == ["om_fail_today", "om_down_today"]
+            assert rows[0]["失败原因"] == "timeout" and rows[1]["当时机器人原回答(原结论)"] == "原回答：可以转化8块。"
+            assert export_queries[-1] == {"format": ["csv"], "days": ["3"], "status": ["open"], "group": ["系统组"]}
+
+            with opener.open(base + feedback_export_path + "?format=md&days=1&status=all", timeout=5) as resp:
+                assert resp.headers["Content-Type"] == "text/markdown; charset=utf-8"
+                assert "近 1 天 · 全部状态 · 全部分组" in resp.read().decode("utf-8")
+            assert export_queries[-1] == {"format": ["md"], "days": ["1"], "status": ["all"]}
+
+            with monkeypatch.context() as patch:
+                patch.setattr(server.Handler, "gateway_call", None)
+                assert call("GET", feedback_export_path)[0] == 503
+
+                def failing_gateway(*args):
+                    raise RuntimeError("gateway unavailable")
+
+                patch.setattr(server.Handler, "gateway_call", failing_gateway)
+                assert call("GET", feedback_export_path)[0] == 502
 
             st, csv_text = call("GET", "/api/workbench/audit/export?format=csv&group=%E7%B3%BB%E7%BB%9F%E7%BB%84")
             assert st == 200 and "原回答(原结论)" in csv_text and "原回答：需要12小时。" in csv_text

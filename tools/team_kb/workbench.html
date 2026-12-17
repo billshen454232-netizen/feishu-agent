@@ -144,7 +144,7 @@
   </div>
 
   <h1>知识库组员协作工作台</h1>
-  <p class="subtitle">集中查看与处理：点踩与异常问答、夜间巡检缺口（含当时机器人原回答与 CSV 导出）、待审核上传文档进度，以及已处理问题记录。</p>
+  <p class="subtitle">集中查看与处理：点踩与异常问答和夜间巡检缺口均可查看当时机器人原回答并导出 CSV，也可跟进上传文档审核进度与已处理问题记录。</p>
 
   <div class="user-bar" id="user-bar" hidden>
     <span>已登录域账号：<strong id="user-display"></strong></span>
@@ -203,6 +203,9 @@
             <option value="all">全部状态</option>
             <option value="archived">已解决/已归档</option>
           </select>
+          <a id="fb-export-group-csv" class="btn btn-outline btn-sm" href="#">导出当前分组 CSV</a>
+          <a id="fb-export-all-csv" class="btn btn-outline btn-sm" href="#">导出全部 CSV</a>
+          <a id="fb-export-md" class="btn btn-outline btn-sm" href="#">导出 Markdown</a>
         </div>
       </div>
       <div id="fb-list"></div>
@@ -591,11 +594,31 @@
         });
       }
 
+      function feedbackFilterQuery() {
+        return 'days=' + encodeURIComponent(state.days) + '&status=' + encodeURIComponent(state.fbStatus);
+      }
+
+      function syncFeedbackExportLinks() {
+        var url = 'api/workbench/feedback/export?format=';
+        var filters = '&' + feedbackFilterQuery();
+        var group = state.selectedGroup !== 'all' ? '&group=' + encodeURIComponent(state.selectedGroup) : '';
+        $('fb-export-group-csv').href = url + 'csv' + filters + group;
+        $('fb-export-all-csv').href = url + 'csv' + filters;
+        $('fb-export-md').href = url + 'md' + filters + group;
+      }
+
       function renderFeedbackPage(data) {
         $('fb-days').value = String(state.days);
         $('fb-status').value = state.fbStatus;
         if (data.open_count != null && state.days === 0) $('cnt-feedback').textContent = data.open_count;
+        var requestedGroup = state.selectedGroup;
         renderGroupPills('fb-group-pills', data.group_counts || {}, data.total_status || 0);
+        syncFeedbackExportLinks();
+        if (requestedGroup !== state.selectedGroup) {
+          state.page = 1;
+          writeHash();
+          return loadActiveTab();
+        }
         renderPager('fb-pager', data.total || 0, data.page || 1, data.page_size || state.pageSize);
 
         var wrap = $('fb-list');
@@ -845,8 +868,9 @@
 
         var url;
         if (state.tab === 'feedback') {
-          url = 'api/workbench/feedback?days=' + encodeURIComponent(state.days)
-            + '&status=' + encodeURIComponent(state.fbStatus)
+          syncFeedbackExportLinks();
+          $('fb-pager').hidden = true;
+          url = 'api/workbench/feedback?' + feedbackFilterQuery()
             + '&group=' + encodeURIComponent(state.selectedGroup)
             + '&page=' + state.page + '&page_size=' + state.pageSize;
         } else if (state.tab === 'audit') {
@@ -876,7 +900,7 @@
           }
           if (Array.isArray(res.data.groups) && res.data.groups.length) state.groups = res.data.groups;
           $('meta-clock').textContent = '上次同步：' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
-          if (state.tab === 'feedback') renderFeedbackPage(res.data);
+          if (state.tab === 'feedback') return renderFeedbackPage(res.data);
           else if (state.tab === 'audit') renderAuditPage(res.data);
           else if (state.tab === 'reviews') renderReviewsPage(res.data);
           else renderResolvedPage(res.data);

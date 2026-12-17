@@ -1147,6 +1147,20 @@ def _add_gateway_worker_routes(
         data = team_kb_audit.workbench_feedback_page(days=days, status=status, group=group, page=page, page_size=page_size)
         return {"ok": True, **data}
 
+    @app.get("/internal/team-kb/workbench/feedback/export", include_in_schema=False)
+    async def internal_export_workbench_feedback(
+        format: str = "csv",
+        days: int = 0,
+        status: str = "open",
+        group: Optional[str] = None,
+        authorization: Optional[str] = Header(default=None),
+        x_feishu_worker_id: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        require_team_kb_questions(authorization, x_feishu_worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=404, detail="team kb audit unavailable")
+        return team_kb_audit.export_workbench_feedback(fmt=format, days=days, status=status, group=group)
+
     @app.get("/internal/team-kb/workbench/audit", include_in_schema=False)
     async def get_internal_workbench_audit(
         status: str = "open",

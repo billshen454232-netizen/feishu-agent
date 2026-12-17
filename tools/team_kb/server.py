@@ -1362,7 +1362,8 @@ class Handler(BaseHTTPRequestHandler):
             data["groups"] = groups
             data["public_url"] = self.kb.public_url
             return self._json(200, data)
-        if url.path == "/api/workbench/audit/export":
+        if url.path in ("/api/workbench/audit/export", "/api/workbench/feedback/export"):
+            is_feedback = url.path == "/api/workbench/feedback/export"
             if self.auth is not None:
                 session = self.auth.session_from_headers(self.headers.get("Cookie", ""))
                 if session is None:
@@ -1374,18 +1375,30 @@ class Handler(BaseHTTPRequestHandler):
             status_val = str((qs.get("status") or [""])[0] or "").strip()
             group_val = str((qs.get("group") or [""])[0] or "").strip()
             query_parts = [f"format={fmt}"]
+            gateway_path = "/internal/team-kb/audit/export"
+            fallback_name = f"nightly-audit.{fmt}"
+            if is_feedback:
+                gateway_path = "/internal/team-kb/workbench/feedback/export"
+                fallback_name = f"feedback-anomalies.{fmt}"
+                try:
+                    days = max(0, min(int((qs.get("days") or ["0"])[0]), 30))
+                except ValueError:
+                    days = 0
+                query_parts.append(f"days={days}")
             if status_val:
                 query_parts.append(f"status={quote(status_val, safe='')}")
             if group_val:
                 query_parts.append(f"group={quote(group_val, safe='')}")
             try:
-                res = dict(self._call_gateway("GET", "/internal/team-kb/audit/export?" + "&".join(query_parts)) or {})
+                res = dict(self._call_gateway("GET", gateway_path + "?" + "&".join(query_parts)) or {})
+                if is_feedback and not res.get("ok"):
+                    raise ValueError(str(res.get("error") or "网关未返回导出结果"))
             except Exception as exc:  # noqa: BLE001
-                logger.warning("export workbench audit failed: %s", exc)
+                logger.warning("export %s failed: %s", url.path, exc)
                 return self._json(502, {"ok": False, "error": f"导出失败：{exc}"})
             body = str(res.get("content") or "").encode("utf-8")
             media_type = str(res.get("media_type") or ("text/markdown; charset=utf-8" if fmt == "md" else "text/csv; charset=utf-8"))
-            filename = re.sub(r'[^A-Za-z0-9._-]+', "-", str(res.get("filename") or f"nightly-audit.{fmt}")).strip("-") or f"nightly-audit.{fmt}"
+            filename = re.sub(r'[^A-Za-z0-9._-]+', "-", str(res.get("filename") or fallback_name)).strip("-") or fallback_name
             self.send_response(200)
             self.send_header("Content-Type", media_type)
             self.send_header("Content-Length", str(len(body)))
