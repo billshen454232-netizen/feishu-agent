@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ad_auth  # noqa: E402
 import build_site  # noqa: E402
 import cards  # noqa: E402
+import gap_coverage  # noqa: E402
 import nightly_audit  # noqa: E402
 import normalize  # noqa: E402
 import pi_context  # noqa: E402
@@ -326,6 +327,7 @@ class KnowledgeBase:
         self.ai_config_path: Optional[Path] = None
         self._ai_lock = threading.Lock()
         self._on_index_loaded = None
+        self.coverage_queue: Optional[gap_coverage.CoverageQueue] = None
         self._tools_lock = threading.Lock()
         self._wiki_tools = None
         self._wiki_index = None
@@ -846,6 +848,8 @@ class KnowledgeBase:
                 build_site.build(self.root)
                 self._git_commit(uploader, written)
                 self._reload_index()
+                if self.coverage_queue:
+                    self.coverage_queue.submit(written)
         return {"ok": True, "errors": [], "files": results}
 
     def _one_file(self, item: Dict, uploader: str, group: str, owner: str, stamp: str, inbox: Path, written: List[str]) -> Dict:
@@ -1158,6 +1162,8 @@ class KnowledgeBase:
                 destination, message = "_rejected", "已拒绝，未入库"
             (pending / destination).mkdir(exist_ok=True)
             box.rename(pending / destination / review_id)
+            if destination == '_done' and meta.get('kind') != 'import' and self.coverage_queue:
+                self.coverage_queue.submit([meta['path']])
         logger.warning("review applied id=%s action=%s", review_id, decision.get("action"))
         return True, message
 
@@ -1499,6 +1505,24 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True},
                 headers={"Set-Cookie": f"{ad_auth.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
             )
+        if path == '/api/workbench/coverage/reopen':
+            session = self.auth.session_from_headers(self.headers.get('Cookie', '')) if self.auth else None
+            if not session or not session.get('username'):
+                return self._json(401, {'ok': False, 'error': '请先使用公司 Windows 域账号登录'})
+            if self.gateway_call is None:
+                return self._json(503, {'ok': False, 'error': '尚未连接网关'})
+            payload, err = self._read_json_body(8192)
+            if err:
+                return self._json(err[0], err[1])
+            try:
+                result = self._call_gateway('POST', '/internal/team-kb/workbench/coverage/reopen', {
+                    'item_type': payload.get('item_type'), 'item_id': payload.get('item_id'),
+                    'operator': session['username'],
+                })
+            except Exception as exc:
+                logger.warning('reopen coverage failed: %s', exc)
+                return self._json(502, {'ok': False, 'error': '退回失败，请刷新后重试'})
+            return self._json(200, result)
         wb_audit_confirm = re.fullmatch(r"/api/workbench/audit/items/([0-9]+)/confirm", path)
         if wb_audit_confirm:
             return self._confirm_to_gateway(
@@ -2410,6 +2434,8 @@ class CardWorker(threading.Thread):
                     build_site.build(self.kb.root)
                     self.kb._git_commit(state["uploader"], [part["path"] for part in state["parts"]], include_cards=True)
                     self.kb._reload_index()
+                    if self.kb.coverage_queue:
+                        self.kb.coverage_queue.submit([part['path'] for part in state['parts']])
                 state["status"] = "done"
                 _save_import_state(folder, state)
         except (OSError, ValueError, cards.CardError) as exc:
@@ -2523,6 +2549,8 @@ def main() -> None:
         sync_thread = GatewaySync(kb, *gateway)
         Handler.gateway_call = staticmethod(lambda method, path, payload=None: gateway_request(*gateway, method, path, payload))
         Handler.sync = sync_thread
+        if ai is not None and ai.wiki_engine == 'pi':
+            kb.coverage_queue = gap_coverage.CoverageQueue(kb, Handler.gateway_call)
         sync_thread.start()
         ModelTaskPoller(kb, *gateway, sync=sync_thread).start()
         QuestionPoller(kb, *gateway, agent_pool=agent_pool).start()
@@ -2555,6 +2583,8 @@ def main() -> None:
             logger.warning("team-kb service listening on 127.0.0.1:%s", args.port)
             server.serve_forever()
     finally:
+        if kb.coverage_queue:
+            kb.coverage_queue.close()
         if snapshot_scheduler is not None:
             snapshot_scheduler.stop()
         if agent_pool is not None:

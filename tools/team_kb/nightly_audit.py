@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 import build_site
 import cards
+import gap_coverage
 import normalize
 import qa
 import qa_vector_store
@@ -482,6 +483,23 @@ def should_run_scheduled(kb, cfg: dict[str, Any], *, now: Optional[float] = None
     return state.get("last_run_date") != today
 
 
+def _recheck_gaps(kb, gateway_call, saved, max_recheck):
+    # Gateway returns the actual inserted IDs. Never infer them from question text or ordering.
+    gaps = list(saved.get('boosted_gaps') or [])
+    if max_recheck > 0:
+        try:
+            data = gateway_call('GET', f'{gap_coverage.WORKBENCH}/open-gaps?limit={min(1000, max_recheck + 200)}')
+            history = []
+            for row in data.get('items') or []:
+                if row.get('report_id') and row['report_id'] == saved.get('report_id'):
+                    continue
+                history.append(row)
+            gaps.extend(history[:max_recheck])
+        except Exception:
+            logger.exception('nightly open-gap fetch failed')
+    gap_coverage.check_and_mark(gaps, kb, gateway_call)
+
+
 def run_once(
     kb,
     gateway_call: Callable[..., dict],
@@ -489,6 +507,7 @@ def run_once(
     tools: Optional[wiki_tools.WikiTools] = None,
     force: bool = False,
     now: Optional[int] = None,
+    max_recheck: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Run one nightly audit if scheduled (20:00), manually requested by Admin, or ``force=True``."""
     ai = getattr(kb, "ai", None)
@@ -616,6 +635,12 @@ def run_once(
         state["last_run_date"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
         state["last_run_at"] = ts
     _save_state(kb, state)
+    if ai is not None:
+        try:
+            cap = int(cfg.get('max_recheck', 20) if max_recheck is None else max_recheck)
+            _recheck_gaps(kb, gateway_call, saved, cap)
+        except Exception:
+            logger.exception('nightly gap verification failed after report submission')
     logger.warning("nightly audit finished raw=%d clusters=%d boosted_cards=%d",
                    len(raw_items), len(report_items), len(updated_cards))
     return saved

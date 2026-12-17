@@ -87,7 +87,7 @@
     .badge.open, .badge.down, .badge.pending { background: #fff3d6; color: #946200; }
     .badge.failed, .badge.gap, .badge.rejected { background: #fdecec; color: #b42318; }
     .badge.reviewing, .badge.correcting, .badge.retrieved { background: #e6f2ff; color: #195b9e; }
-    .badge.resolved, .badge.archived, .badge.approved { background: #e6f8ee; color: #1e6e46; }
+    .badge.covered, .badge.resolved, .badge.archived, .badge.approved { background: #e6f8ee; color: #1e6e46; }
     .item-q { font-size: 15px; font-weight: 600; margin: 8px 0 6px; }
     .meta-line { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
     .orig-box {
@@ -201,6 +201,7 @@
           <select id="fb-status" style="width:auto;padding:5px 10px;font-size:12px;">
             <option value="open">仅看待处理</option>
             <option value="all">全部状态</option>
+            <option value="covered">已覆盖</option>
             <option value="archived">已解决/已归档</option>
           </select>
           <a id="fb-export-group-csv" class="btn btn-outline btn-sm" href="#">导出当前分组 CSV</a>
@@ -220,6 +221,7 @@
           <select id="audit-status" style="width:auto;padding:5px 10px;font-size:12px;">
             <option value="open" selected>仅看待处理</option>
             <option value="all">全部状态</option>
+            <option value="covered">已覆盖</option>
             <option value="reviewing">审核中</option>
             <option value="resolved">已确认</option>
             <option value="dismissed">已忽略</option>
@@ -607,9 +609,41 @@
         $('fb-export-md').href = url + 'md' + filters + group;
       }
 
+      function attachCoverage(card, item, type) {
+        var box = document.createElement('div');
+        box.className = 'status-banner ok';
+        var reason = {doc_update: '文档更新', weight_optimization: '权重优化'}[item.coverage_reason] || '未知';
+        box.innerHTML = '<span class="badge covered">原因：' + esc(reason) + '</span>' +
+          '<div class="meta-line">命中文档：<code>' + esc(item.coverage_doc || '—') + '</code> · 自测耗时 ' +
+          (Number(item.coverage_elapsed_ms || 0) / 1000).toFixed(1) + 's</div>' +
+          '<div class="draft-box"><strong>自测新回答：</strong>' + esc(String(item.coverage_answer || '—').slice(0, 500)) + '</div>' +
+          '<button type="button" class="btn btn-primary btn-sm">仍未解决 / 退回待处理</button>';
+        var button = box.querySelector('button');
+        button.addEventListener('click', function () {
+          button.disabled = true;
+          fetch('api/workbench/coverage/reopen', {
+            method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({item_type: type, item_id: type === 'audit' ? item.item_id : item.id})
+          }).then(function (response) {
+            return response.json().then(function (data) {
+              if (!response.ok || !data.ok) throw new Error(data.error || '退回失败');
+              state.page = 1;
+              writeHash();
+              return refreshCurrentView();
+            });
+          }).catch(function (err) {
+            button.disabled = false;
+            $('global-err').textContent = err.message;
+            $('global-err').hidden = false;
+          });
+        });
+        card.appendChild(box);
+      }
+
       function renderFeedbackPage(data) {
         $('fb-days').value = String(state.days);
         $('fb-status').value = state.fbStatus;
+        $('fb-status').querySelector('[value="covered"]').textContent = '已覆盖 (' + (data.covered_count || 0) + ')';
         if (data.open_count != null && state.days === 0) $('cnt-feedback').textContent = data.open_count;
         var requestedGroup = state.selectedGroup;
         renderGroupPills('fb-group-pills', data.group_counts || {}, data.total_status || 0);
@@ -632,7 +666,7 @@
           var card = document.createElement('div');
           card.className = 'item-card';
           var kindLabel = it.kind === 'down' ? '点踩 👎' : (it.kind === 'failed' ? '超时/失败' : '纠错中');
-          var statusLabel = it.status === 'archived' ? '已归档解决' : (it.status === 'correcting' ? '文档审核/纠错中' : '待补充');
+          var statusLabel = it.status === 'covered' ? '已覆盖' : it.status === 'archived' ? '已归档解决' : (it.status === 'correcting' ? '文档审核/纠错中' : '待补充');
           var srcs = (it.sources || []).map(function (s) { return '<code>' + esc(s.path || s.title) + '</code>'; }).join('、');
           var orig = it.original_answer ? it.original_answer : (it.error ? '（本次未生成回答 · 原因：' + it.error + '）' : '（暂无原回答记录）');
           card.innerHTML =
@@ -647,7 +681,9 @@
             '<div class="orig-box"><strong>当时机器人原回答（原结论）：</strong>\n' + esc(orig) + '</div>' +
             (srcs ? '<div class="meta-line">引用来源：' + srcs + '</div>' : '');
 
-          if (it.status !== 'archived') {
+          if (it.status === 'covered') {
+            attachCoverage(card, it, 'feedback');
+          } else if (it.status !== 'archived') {
             attachLazyActions(card, {
               endpoint: 'api/workbench/feedback/' + encodeURIComponent(it.id) + '/confirm',
               question: it.question,
@@ -665,12 +701,14 @@
       function renderAuditPage(data) {
         var rep = data.report;
         var sc = data.summary_counts || {active: 0, open: 0, reviewing: 0, resolved: 0, dismissed: 0};
-        $('cnt-audit').textContent = sc.open || 0;
+        var openCount = data.open_count != null ? data.open_count : sc.open || 0;
+        $('cnt-audit').textContent = openCount;
 
         var summaryCards = [
           {k: '巡检批次', v: rep ? rep.report_id : '暂无'},
           {k: '有效总数', v: sc.active || 0},
-          {k: '待处理', v: sc.open || 0},
+          {k: '待处理', v: openCount},
+          {k: '已覆盖', v: data.covered_count || sc.covered || 0},
           {k: '审核中', v: sc.reviewing || 0},
           {k: '已解决', v: sc.resolved || 0}
         ];
@@ -706,8 +744,8 @@
           card.innerHTML =
             '<div class="item-head"><div class="badges">' +
               '<span class="badge">#' + esc(it.item_id) + '</span>' +
-              '<span class="badge ' + esc(st) + '">' + esc(st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : (st === 'dismissed' ? '已忽略' : '已确认'))) + '</span>' +
-              '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? '已召回 · 已补卡' : (it.category === 'irrelevant' ? '无关/问错群' : '知识缺口')) + '</span>' +
+              '<span class="badge ' + esc(st) + '">' + esc(st === 'covered' ? '已覆盖' : st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : (st === 'dismissed' ? '已忽略' : '已确认'))) + '</span>' +
+              '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? (it.card_updated ? '已召回 · 已补卡' : '已召回') : (it.category === 'irrelevant' ? '无关/问错群' : '知识缺口')) + '</span>' +
               '<span class="badge">归属组：' + esc(grp) + '</span>' +
               (it.suggested_owner ? '<span class="badge">建议对接：' + esc(it.suggested_owner) + '</span>' : '') +
               '<span class="badge">触发 ' + esc(it.hit_count || 1) + ' 次 · ' + esc(it.failure_types || '') + '</span>' +
@@ -718,7 +756,9 @@
             (paths ? '<div class="meta-line">参考文档：' + paths + '</div>' : '') +
             (it.draft_answer ? '<div class="draft-box"><strong>巡检整理的候选回答：</strong>\n' + esc(it.draft_answer) + '</div>' : '');
 
-          if (st === 'reviewing') {
+          if (st === 'covered') {
+            attachCoverage(card, it, 'audit');
+          } else if (st === 'reviewing') {
             var ban = document.createElement('div');
             ban.className = 'status-banner info';
             ban.textContent = '已提交管理员审核（提交人：' + (it.submitted_by || '—') + ' · 审核单：' + (it.review_id || '—') + '），可在「待审核上传进度」Tab 查看审批进展。';

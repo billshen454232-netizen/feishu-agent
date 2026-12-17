@@ -271,9 +271,19 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
     monkeypatch.setattr(server.cards.CardAI, "complete", fake_complete)
     monkeypatch.setattr(server.cards, "commit", lambda *a, **kw: None)
 
-    posted_reports = []
+    posted_reports, marks = [], []
+    def fake_verify(gap, **kwargs):
+        assert posted_reports
+        return dict(gap, reason='weight_optimization')
+    monkeypatch.setattr(server.gap_coverage, 'verify_gap_coverage', fake_verify)
 
     def fake_gw(method, path, payload=None):
+        if '/open-gaps?' in path:
+            return {'items': [{'item_type': 'audit', 'item_id': 42, 'report_id': posted_reports[0]['report_id']},
+                              *[{'item_type': 'feedback', 'item_id': str(i)} for i in range(30)]]}
+        if path.endswith('/coverage/mark'):
+            marks.extend(payload['entries'])
+            return {'marked': len(marks)}
         if method == "GET" and path.startswith("/internal/team-kb/nightly-queue"):
             return {
                 "window_start": 100,
@@ -287,7 +297,8 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
             }
         if method == "POST" and path == "/internal/team-kb/nightly-report":
             posted_reports.append(payload)
-            return {"report_id": payload["report_id"], "clusters": len(payload["items"]), "summary": {"ok": 1}}
+            return {"report_id": payload["report_id"], "clusters": len(payload["items"]), "summary": {"ok": 1},
+                    "boosted_gaps": [{"item_type": "audit", "item_id": 42}]}
         return {}
 
     ts_1959 = int(datetime(2026, 12, 7, 19, 59).timestamp())
@@ -299,6 +310,7 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
     # After 20:00 -> executes triage, boosts card, clears failure cache, pushes report.
     saved = nightly_audit.run_once(kb, fake_gw, now=ts_2001)
     assert saved is not None and len(posted_reports) == 1
+    assert [m['item_id'] for m in marks] == [42, *map(str, range(20))]
     items_by_q = {it["question"]: it for it in posted_reports[0]["items"]}
     assert items_by_q["网页端充值黄金怎么赠送"]["hit_count"] == 3  # 2 cached failures + 1 down
     assert items_by_q["网页端充值黄金怎么赠送"]["category"] == "retrieved"
@@ -443,7 +455,15 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
         assert c1.status_code == 200 and c1.json()["item"]["status"] == "resolved"
         assert any("无法行动" in row["answer"] for row in qa_store.team_kb_sync_items())
 
-        # 2) Upload review -> reviewing -> approve closes / reject reopens.
+        # 2) A document can address both the audit item and the original down vote.
+        qa_store.record('down-review', season_item['question'], '原回答', sources={'team_kb': []},
+                        model='test', elapsed_ms=1, domain=DOMAIN_TEAM_KB)
+        qa_store.set_feedback('down-review', 'down', user_id='u')
+        def link_feedback(review_id):
+            response = client.post('/internal/team-kb/feedback/down-review/confirm', headers=headers,
+                                   json={'mode': 'upload_review', 'review_id': review_id, 'operator': '金阳'})
+            assert response.status_code == 200 and response.json()['item']['status'] == 'correcting'
+
         assert client.post("/internal/team-kb/reviews", headers=headers, json={"items": [{
             "id": "rev-audit-1",
             "path": "赛季组/金阳/中兴活动.md",
@@ -460,11 +480,13 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
             json={"mode": "upload_review", "review_id": "rev-audit-1", "operator": "金阳"},
         )
         assert c2.status_code == 200 and c2.json()["item"]["status"] == "reviewing"
+        link_feedback('rev-audit-1')
 
         assert admin.post("/api/team-kb/reviews/rev-audit-1/decision", headers=adm_hdr, json={"action": "reject", "note": "缺阶段条件"}).status_code == 200
         assert client.post("/internal/team-kb/reviews/rev-audit-1/applied", headers=headers, json={"ok": True}).status_code == 200
         reopened = next(it for it in client.get("/internal/team-kb/audit/items", headers=headers).json()["items"] if it["item_id"] == season_item["item_id"])
         assert reopened["status"] == "open" and reopened["review_id"] == ""
+        assert qa_store.get_record('down-review')['status'] == 'pending'
 
         # Resubmit and approve -> auto-resolves audit item.
         assert client.post("/internal/team-kb/reviews", headers=headers, json={"items": [{
@@ -482,10 +504,16 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
             headers=headers,
             json={"mode": "upload_review", "review_id": "rev-audit-2", "operator": "金阳"},
         ).status_code == 200
+        link_feedback('rev-audit-2')
         assert admin.post("/api/team-kb/reviews/rev-audit-2/decision", headers=adm_hdr, json={"action": "approve"}).status_code == 200
+        assert qa_store.get_record('down-review')['status'] == 'correcting'
         assert client.post("/internal/team-kb/reviews/rev-audit-2/applied", headers=headers, json={"ok": True}).status_code == 200
         resolved = next(it for it in client.get("/internal/team-kb/audit/items", headers=headers).json()["items"] if it["item_id"] == season_item["item_id"])
         assert resolved["status"] == "resolved"
+        assert qa_store.get_record('down-review')['status'] == 'archived'
+        log = audit_store.workbench_resolved_page()['items']
+        fb = next(row for row in log if row['source_type'] == 'feedback')
+        assert fb['doc_path'] == '赛季组/金阳/中兴活动.md' and fb['submit_mode'] == 'upload_doc'
 
 
 def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, tmp_path):
@@ -689,7 +717,7 @@ def test_export_workbench_feedback_matches_list_filters_and_order(monkeypatch, t
         "ID": "target-z", "类型": "down", "状态": "pending", "归属组": group, "反馈人": "反馈人甲",
         "时间": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 100)),
         "问题": question, "当时机器人原回答(原结论)": original,
-        "引用来源": '系统组/手册, "A".md, 备用来源', "失败原因": "", "回答模型": "model-qa",
+        "引用来源": '系统组/手册, "A".md, 备用来源', "失败原因": "", "回答模型": "model-qa", "覆盖原因": "",
     }
     assert csv_rows(days=1, status="archived", group=group)[0]["ID"] == "archived"
     assert len(csv_rows(days=1, status="all", group=group)) == 56
@@ -851,6 +879,14 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
                     assert f'<a id="fb-export-{button_id}" class="btn btn-outline btn-sm" href="#">{label}</a>' in html
                 assert "'api/workbench/feedback/export?format='" in html
 
+                assert html.count('<option value="covered">已覆盖</option>') == 2
+                assert "仍未解决 / 退回待处理" in html and "fetch('api/workbench/coverage/reopen'" in html
+                assert "it.card_updated ? '已召回 · 已补卡' : '已召回'" in html
+                assert "attachCoverage(card, it, 'feedback')" in html and "attachCoverage(card, it, 'audit')" in html
+                assert 'return refreshCurrentView()' in html and 'coverage_elapsed_ms' in html
+
+            reopen_path = '/api/workbench/coverage/reopen'
+            assert call('POST', reopen_path, {})[0] == 401
             assert call("GET", feedback_export_path)[0] == 401
             assert export_queries == []
             st, _ = call("GET", "/api/workbench/overview?days=3")
@@ -867,6 +903,22 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             assert down_it["original_answer"] == "原回答：可以转化8块。" and down_it["group"] == "系统组"
             assert ov["audit"]["items"][0]["sample_answer"] == "原回答：需要12小时。"
             assert len(ov["reviews"]["pending"]) == 1 and ov["reviews"]["pending"][0]["review_id"] == "rev-wb-1"
+
+            internal = '/internal/team-kb/workbench'
+            assert gw_client.get(internal + '/open-gaps').status_code in (401, 403)
+            gaps = gw_bridge('GET', internal + '/open-gaps?limit=3')['items']
+            assert len(gaps) == 3
+            entries = [dict(g, reason='doc_update', coverage_doc='系统组/规则.md') for g in gaps]
+            assert gw_bridge('POST', internal + '/coverage/mark', {'entries': entries})['marked'] == 3
+            counts = json.loads(call('GET', '/api/workbench/summary')[1])['counts']
+            assert counts['feedback_open'] == counts['audit_open'] == 0
+            for tab, count in [('audit', 1), ('feedback', 2)]:
+                page = json.loads(call('GET', '/api/workbench/' + tab + '?status=covered')[1])
+                assert page['total'] == page['covered_count'] == count and page['open_count'] == 0
+                assert '文档更新' in call('GET', '/api/workbench/' + tab + '/export?status=covered&format=md')[1]
+            for entry in entries:
+                st, raw = call('POST', reopen_path, dict(entry, operator='forged'))
+                assert st == 200 and json.loads(raw)['item']['reopened_by'] == 'shentao'
 
             # Server-side paginated per-tab endpoints + summary counts
             st, sum_raw = call("GET", "/api/workbench/summary")

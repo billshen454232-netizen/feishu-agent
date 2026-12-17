@@ -1,7 +1,7 @@
 """Gateway storage for nightly Team KB gap-audit queues and triage reports."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import csv
 from html import escape
 import io
@@ -16,7 +16,10 @@ from .operation_message import _lark_md_safe, mask_sensitive_operation_data
 from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
 
 AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous", "irrelevant"})
-AUDIT_ITEM_STATUSES = frozenset({"open", "reviewing", "resolved", "dismissed"})
+AUDIT_ITEM_STATUSES = frozenset({"open", "reviewing", "covered", "resolved", "dismissed"})
+COVERAGE_LABELS = {"doc_update": "文档更新", "weight_optimization": "权重优化"}
+COVERAGE_FIELDS = ("coverage_reason", "coverage_doc", "coverage_answer", "coverage_elapsed_ms",
+                   "covered_at", "reopened_at", "reopened_by")
 _CONFIRM_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+(?:/[^\s<>\"']*)?$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 CHAT_SPLIT_RE = re.compile(r"[\s,，;；]+")
@@ -170,6 +173,24 @@ class TeamKbAuditStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_items_report_status
                     ON team_kb_audit_items (report_id, status, hit_count DESC);
+                CREATE TABLE IF NOT EXISTS team_kb_feedback_coverage (
+                    item_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'covered',
+                    coverage_reason TEXT NOT NULL DEFAULT '',
+                    coverage_doc TEXT NOT NULL DEFAULT '',
+                    coverage_answer TEXT NOT NULL DEFAULT '',
+                    coverage_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                    covered_at INTEGER NOT NULL DEFAULT 0,
+                    reopened_at INTEGER NOT NULL DEFAULT 0,
+                    reopened_by TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS team_kb_feedback_review_links (
+                    item_id TEXT PRIMARY KEY, review_id TEXT NOT NULL,
+                    question TEXT NOT NULL, group_name TEXT NOT NULL, submitter TEXT NOT NULL,
+                    doc_path TEXT NOT NULL, previous_status TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_feedback_review_id ON team_kb_feedback_review_links(review_id);
                 CREATE TABLE IF NOT EXISTS team_kb_audit_control (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL DEFAULT ''
@@ -199,6 +220,13 @@ class TeamKbAuditStore:
                 ("submitted_by", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_doc", "TEXT NOT NULL DEFAULT ''"),
+                ("coverage_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("coverage_doc", "TEXT NOT NULL DEFAULT ''"),
+                ("coverage_answer", "TEXT NOT NULL DEFAULT ''"),
+                ("coverage_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("covered_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("reopened_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("reopened_by", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE team_kb_audit_items ADD COLUMN {col} {col_def}")
@@ -582,12 +610,22 @@ class TeamKbAuditStore:
             run_requested = int(ctrl.get("run_requested_at") or 0) > 0
 
             items: list[dict[str, Any]] = []
+            exclude_closed = ''
+            if self._has_table(conn, 'qa_records'):
+                exclude_closed += (" AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id=question_id "
+                                   "AND r.status IN ('archived','dismissed')) ")
+            if self._has_table(conn, 'qa_archive'):
+                exclude_closed += (" AND NOT EXISTS (SELECT 1 FROM qa_archive a WHERE a.source_message_id=question_id "
+                                   "AND a.status='active') ")
             if self._has_table(conn, "team_kb_questions"):
                 rows = conn.execute(
                     "SELECT question_id, text, asked_at, answered_at, answer, error, model "
                     "FROM team_kb_questions "
                     "WHERE source = 'team_kb' AND status = 'failed' "
                     "  AND COALESCE(error, '') != 'cached_timeout' "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=question_id AND c.status='covered') "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=question_id) "
+                    f"{exclude_closed}"
                     "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ? "
                     "ORDER BY COALESCE(NULLIF(answered_at, 0), asked_at) ASC",
                     (start_ts,),
@@ -607,6 +645,8 @@ class TeamKbAuditStore:
                     "SELECT message_id, question, answer, sources_json, feedback_at, reviewed_at, created_at, answer_model "
                     "FROM qa_records "
                     "WHERE domain = ? AND feedback = 'down' "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=message_id AND c.status='covered') "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=message_id) "
                     "  AND COALESCE(NULLIF(feedback_at, 0), NULLIF(reviewed_at, 0), created_at) >= ? "
                     "  AND status NOT IN ('archived', 'dismissed') "
                     "ORDER BY COALESCE(NULLIF(feedback_at, 0), NULLIF(reviewed_at, 0), created_at) ASC",
@@ -692,9 +732,10 @@ class TeamKbAuditStore:
                 ),
             )
             conn.execute("DELETE FROM team_kb_audit_items WHERE report_id = ?", (report_id,))
+            boosted_gaps = []
             for entry in cleaned_items:
                 init_status = "dismissed" if entry["category"] == "irrelevant" else "open"
-                conn.execute(
+                inserted = conn.execute(
                     """
                     INSERT INTO team_kb_audit_items (
                         report_id, norm_question, question, hit_count, failure_types, category,
@@ -710,6 +751,11 @@ class TeamKbAuditStore:
                         entry["card_updated"], init_status, ts, ts,
                     ),
                 )
+                if entry["category"] == "retrieved" and entry["card_updated"]:
+                    boosted_gaps.append({"item_type": "audit", "item_id": inserted.lastrowid,
+                                         "question": entry["question"], "group": entry["suggested_group"],
+                                         "created_at": ts, "reopened_at": 0, "original_answer": entry["sample_answer"],
+                                         "error": entry["failure_types"]})
             conn.execute(
                 "INSERT INTO team_kb_audit_control(key, value) VALUES ('run_requested_at', '0') "
                 "ON CONFLICT(key) DO UPDATE SET value='0'"
@@ -719,7 +765,7 @@ class TeamKbAuditStore:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(window_end),),
             )
-        return {"report_id": report_id, "clusters": len(cleaned_items), "summary": counts}
+        return {"report_id": report_id, "clusters": len(cleaned_items), "summary": counts, "boosted_gaps": boosted_gaps}
 
     def count_open(self) -> int:
         with closing(self._connect()) as conn:
@@ -746,7 +792,7 @@ class TeamKbAuditStore:
             run_requested = bool(req_row and int(req_row["value"] or 0) > 0)
             notify_chats = self.get_notify_chats()
             if rep is None:
-                return {"report": None, "items": [], "total": 0, "open_count": 0, "run_requested": run_requested, "notify_chats": notify_chats}
+                return {"report": None, "items": [], "total": 0, "open_count": 0, "covered_count": 0, "run_requested": run_requested, "notify_chats": notify_chats}
 
             report = {
                 "report_id": rep["report_id"],
@@ -760,6 +806,8 @@ class TeamKbAuditStore:
             }
             clauses = ["1=1"]
             params: list[Any] = []
+            if status == "all":
+                clauses.append("status != 'dismissed'")
             if status in AUDIT_ITEM_STATUSES:
                 clauses.append("status = ?")
                 params.append(status)
@@ -769,6 +817,7 @@ class TeamKbAuditStore:
             where = " AND ".join(clauses)
             total = int(conn.execute(f"SELECT COUNT(*) FROM team_kb_audit_items WHERE {where}", params).fetchone()[0])
             open_count = int(conn.execute("SELECT COUNT(*) FROM team_kb_audit_items WHERE status = 'open'").fetchone()[0])
+            covered_count = conn.execute("SELECT COUNT(*) FROM team_kb_audit_items WHERE status = 'covered'").fetchone()[0]
             rows = conn.execute(
                 f"SELECT * FROM team_kb_audit_items WHERE {where} "
                 "ORDER BY created_at DESC, hit_count DESC, item_id ASC LIMIT ? OFFSET ?",
@@ -780,6 +829,7 @@ class TeamKbAuditStore:
             "items": items,
             "total": total,
             "open_count": open_count,
+            "covered_count": covered_count,
             "run_requested": run_requested,
             "notify_chats": notify_chats,
         }
@@ -826,6 +876,8 @@ class TeamKbAuditStore:
             elif action == "dismiss":
                 new_status = "dismissed"
             elif action == "reopen":
+                if item["status"] == "covered":
+                    return self.reopen_covered_item("audit", item_id, operator=operator, now=ts)
                 new_status = "open"
             else:
                 raise AuditError("unknown action")
@@ -954,6 +1006,32 @@ class TeamKbAuditStore:
             updated = conn.execute("SELECT * FROM team_kb_audit_items WHERE item_id = ?", (int(item_id),)).fetchone()
         return self._row_to_item(updated)
 
+    def _finish_feedback_review(self, conn: sqlite3.Connection, review_id: str, action: str,
+                                ts: int, target_path: str = '') -> int:
+        links = conn.execute('SELECT * FROM team_kb_feedback_review_links WHERE review_id=?', (review_id,)).fetchall()
+        for link in links:
+            mid = link['item_id']
+            if action == 'reject':
+                if link['previous_status']:
+                    conn.execute("UPDATE qa_records SET status=?, reviewed_at=? WHERE message_id=? AND status='correcting'",
+                                 (link['previous_status'], ts, mid))
+                continue
+            doc = link['doc_path'] or target_path
+            # A failed question may have no QA row yet. Preserve existing down votes and original answers.
+            changed = conn.execute(
+                "INSERT INTO qa_records(message_id, question, answer, domain, status, created_at, reviewed_at, answer_model) "
+                "VALUES (?, ?, ?, ?, 'archived', ?, ?, 'intranet-upload') ON CONFLICT(message_id) DO UPDATE SET "
+                "status='archived', reviewed_at=excluded.reviewed_at WHERE qa_records.domain=excluded.domain "
+                "AND qa_records.status NOT IN ('archived','dismissed')",
+                (mid, link['question'], f'已通过补充文档解决：{doc}', DOMAIN_TEAM_KB, ts, ts))
+            if changed.rowcount:
+                self._upsert_resolved(conn, source_key=f'feedback:{mid}', source_type='feedback',
+                                      question=link['question'], group_name=link['group_name'] or doc.partition('/')[0],
+                                      submitter=link['submitter'], submit_mode='upload_doc', doc_path=doc,
+                                      answer_summary='', resolved_at=ts)
+        conn.execute('DELETE FROM team_kb_feedback_review_links WHERE review_id=?', (review_id,))
+        return len(links)
+
     def on_review_applied(self, review_id: str, *, action: str, ok: bool, now: Optional[int] = None) -> int:
         """Close or reopen linked audit items once an uploaded supplement is approved or rejected."""
         clean_id = str(review_id or "").strip()
@@ -996,14 +1074,14 @@ class TeamKbAuditStore:
                         answer_summary="",
                         resolved_at=ts,
                     )
-                return cur.rowcount
+                return cur.rowcount + self._finish_feedback_review(conn, clean_id, action, ts, rev_doc)
             if action == "reject":
                 cur = conn.execute(
                     "UPDATE team_kb_audit_items SET status = 'open', review_id = '', submitted_by = '', "
                     "submitted_mode = '', submitted_doc = '', updated_at = ? WHERE review_id = ? AND status = 'reviewing'",
                     (ts, clean_id),
                 )
-                return cur.rowcount
+                return cur.rowcount + self._finish_feedback_review(conn, clean_id, action, ts)
         return 0
 
     def recent_feedback_and_failures(
@@ -1134,6 +1212,91 @@ class TeamKbAuditStore:
             return str(arr[0].get("group") or "").strip()
         return ""
 
+    def list_open_gaps(self, limit: int = 200) -> list[dict[str, Any]]:
+        cap = max(0, min(int(limit), 1000))
+        with closing(self._connect()) as conn:
+            gaps = [dict(row) for row in conn.execute(
+                "SELECT 'audit' AS item_type, item_id, question, suggested_group AS 'group', created_at, "
+                "reopened_at, sample_answer AS original_answer, failure_types AS error, report_id, category, card_updated "
+                "FROM team_kb_audit_items WHERE status='open' ORDER BY created_at DESC, item_id DESC LIMIT ?", (cap,)
+            )]
+            feedback = self._query_workbench_feedback(days=0, status='open', group='all', now=int(time.time()),
+                                                      offset=0, limit=cap, connection=conn, for_recheck=True)
+            for row in feedback['items']:
+                gaps.append({'item_type': 'feedback', 'item_id': row['id'], 'created_at': row['event_at'],
+                             'reopened_at': row.get('reopened_at', 0),
+                             **{key: row[key] for key in ('question', 'group', 'original_answer', 'error')}})
+        return sorted(gaps, key=lambda g: -g['created_at'])[:cap]
+
+    def mark_items_covered(self, entries: list[dict[str, Any]], *, now: Optional[int] = None) -> int:
+        """Revalidate the live workbench state under a single writer lock, including manual returns."""
+        ts = int(time.time() if now is None else now)
+        marked = 0
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            raise AuditError('invalid coverage batch')
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            ids = {str(e.get('item_id')) for e in entries if e.get('item_type') == 'feedback'}
+            feedback = {}
+            if ids:
+                data = self._query_workbench_feedback(days=0, status='open', group='all', now=ts, offset=0,
+                                                      limit=len(ids), connection=conn, for_recheck=True, ids=ids)
+                feedback = {r['id']: r for r in data['items']}
+            for entry in entries:
+                kind, mid = entry.get('item_type'), str(entry.get('item_id') or '')
+                reason = str(entry.get('reason') or entry.get('coverage_reason') or '')
+                if reason not in COVERAGE_LABELS or not mid:
+                    continue
+                if kind == 'audit':
+                    row = conn.execute("SELECT reopened_at FROM team_kb_audit_items WHERE item_id=? AND status='open'",
+                                       (mid,)).fetchone()
+                    if row is None:
+                        continue
+                    reopened = row[0]
+                elif kind == 'feedback' and mid in feedback:
+                    reopened = feedback[mid].get('reopened_at', 0)
+                else:
+                    continue
+                if reopened and (reason != 'doc_update' or int(entry.get('doc_updated_at') or 0) <= reopened):
+                    continue
+                values = (reason, str(entry.get('coverage_doc') or entry.get('doc') or '')[:500],
+                          str(entry.get('coverage_answer') or entry.get('answer') or '')[:3000],
+                          max(0, int(entry.get('coverage_elapsed_ms') or entry.get('elapsed_ms') or 0)), ts, ts, mid)
+                if kind == 'feedback':
+                    conn.execute("INSERT OR IGNORE INTO team_kb_feedback_coverage(item_id,status) VALUES (?, 'open')", (mid,))
+                    feedback.pop(mid)
+                    table = 'team_kb_feedback_coverage'
+                else:
+                    table = 'team_kb_audit_items'
+                marked += conn.execute(
+                    f"UPDATE {table} SET status='covered', coverage_reason=?, coverage_doc=?, coverage_answer=?, "
+                    "coverage_elapsed_ms=?, covered_at=?, updated_at=? WHERE item_id=? AND status='open'", values
+                ).rowcount
+        return marked
+
+    def reopen_covered_item(self, item_type: str, item_id: str | int, *, operator: str = '',
+                            now: Optional[int] = None) -> dict[str, Any]:
+        ts = int(time.time() if now is None else now)
+        table = {'audit': 'team_kb_audit_items', 'feedback': 'team_kb_feedback_coverage'}.get(item_type)
+        if not table:
+            raise AuditError('invalid item type')
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if item_type == 'feedback':
+                data = self._query_workbench_feedback(days=0, status='covered', group='all', now=ts, offset=0,
+                                                      limit=1, connection=conn, ids={str(item_id)})
+                if not data['items']:
+                    raise AuditError('条目已处理或未覆盖')
+            changed = conn.execute(
+                f"UPDATE {table} SET status='open', coverage_reason='', coverage_doc='', coverage_answer='', "
+                "coverage_elapsed_ms=0, covered_at=0, reopened_at=?, reopened_by=?, updated_at=? "
+                "WHERE item_id=? AND status='covered'", (ts, operator.strip()[:100], ts, item_id)
+            )
+            if not changed.rowcount:
+                raise AuditError('条目已处理或未覆盖')
+            row = conn.execute(f'SELECT * FROM {table} WHERE item_id=?', (item_id,)).fetchone()
+            return self._row_to_item(row) if item_type == 'audit' else dict(row)
+
     def workbench_feedback_page(
         self,
         *,
@@ -1158,18 +1321,20 @@ class TeamKbAuditStore:
     def _workbench_feedback_filters(days: int, status: str, group: Optional[str]) -> tuple[int, str, str]:
         window_days = max(0, min(int(days or 0), 30))
         st_filter = str(status or "open").strip()
-        if st_filter not in ("open", "all", "archived"):
+        if st_filter not in ("open", "all", "covered", "archived"):
             st_filter = "open"
         return window_days, st_filter, str(group or "").strip() or "all"
 
     def _query_workbench_feedback(
         self, *, days: int, status: str, group: str, now: int, offset: int, limit: int,
+        connection: Optional[sqlite3.Connection] = None, for_recheck: bool = False,
+        ids: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         cutoff = max(0, now - days * 86400) if days else 0
 
         meta_rows: list[tuple[int, str, str, str, str]] = []  # (event_at, src_table, id, status, group)
         seen_ids: set[str] = set()
-        with closing(self._connect()) as conn:
+        with (nullcontext(connection) if connection is not None else closing(self._connect())) as conn:
             has_questions = self._has_table(conn, "team_kb_questions")
             has_qa_records = self._has_table(conn, "qa_records")
             has_archive = self._has_table(conn, "qa_archive")
@@ -1228,13 +1393,20 @@ class TeamKbAuditStore:
                     st_val = "archived" if qid in archived_qids else "failed"
                     meta_rows.append((int(r["event_at"] or 0), "q", qid, st_val, grp))
 
-            open_total = sum(1 for _, _, _, st_val, _ in meta_rows if st_val != "archived")
-            if status == "open":
-                st_rows = [m for m in meta_rows if m[3] != "archived"]
-            elif status == "archived":
-                st_rows = [m for m in meta_rows if m[3] == "archived"]
+            covered = {r[0] for r in conn.execute("SELECT item_id FROM team_kb_feedback_coverage WHERE status='covered'")}
+            pending = {r[0] for r in conn.execute("SELECT item_id FROM team_kb_feedback_review_links")}
+            meta_rows = [(at, src, mid, 'archived' if mid in archived_qids else
+                          'correcting' if mid in pending else 'covered' if mid in covered else st, grp)
+                         for at, src, mid, st, grp in meta_rows if ids is None or mid in ids]
+            open_rows = [m for m in meta_rows if m[3] not in ('archived', 'covered')]
+            open_total = len(open_rows)
+            covered_total = sum(m[3] == 'covered' for m in meta_rows)
+            if status == 'open':
+                st_rows = [m for m in open_rows if m[2] not in pending] if for_recheck else open_rows
+            elif status == 'all':
+                st_rows = meta_rows
             else:
-                st_rows = list(meta_rows)
+                st_rows = [m for m in meta_rows if m[3] == status]
 
             group_counts: dict[str, int] = {}
             for _, _, _, _, grp in st_rows:
@@ -1316,12 +1488,24 @@ class TeamKbAuditStore:
                         "event_at": int(row["answered_at"] or row["asked_at"] or 0),
                     }
 
-        items = [by_key[(m[1], m[2])] for m in selected if (m[1], m[2]) in by_key]
+            states = {r['item_id']: r for r in load_rows(
+                'SELECT * FROM team_kb_feedback_coverage WHERE item_id', qa_ids + q_ids)}
+            items = []
+            for _, src, mid, effective, _ in selected:
+                item = by_key.get((src, mid))
+                if item is None:
+                    continue
+                item['status'] = effective
+                if mid in states:
+                    fields = COVERAGE_FIELDS if effective == 'covered' else ('reopened_at', 'reopened_by')
+                    item.update({key: states[mid][key] for key in fields})
+                items.append(item)
         return {
             "items": items,
             "total": total,
             "total_status": total_status,
             "open_count": open_total,
+            "covered_count": covered_total,
             "group_counts": group_counts,
         }
 
@@ -1337,7 +1521,7 @@ class TeamKbAuditStore:
         stamp = time.strftime("%Y%m%d", time.localtime(now))
         headers = [
             "ID", "类型", "状态", "归属组", "反馈人", "时间", "问题",
-            "当时机器人原回答(原结论)", "引用来源", "失败原因", "回答模型",
+            "当时机器人原回答(原结论)", "引用来源", "失败原因", "回答模型", "覆盖原因",
         ]
         rows = []
         for item in data["items"]:
@@ -1347,7 +1531,7 @@ class TeamKbAuditStore:
                 item["id"], item["kind"], item["status"], item["group"] or "未分组", item["feedback_user"],
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event_at)) if event_at else "",
                 item["question"], item["original_answer"], ", ".join(str(s) for s in sources if s),
-                item["error"], item["answer_model"],
+                item["error"], item["answer_model"], COVERAGE_LABELS.get(item.get("coverage_reason"), ""),
             ])
 
         if fmt == "md":
@@ -1356,7 +1540,7 @@ class TeamKbAuditStore:
                 return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
 
             day_label = f"近 {days} 天" if days else "全部时间"
-            status_label = {"open": "待处理", "all": "全部状态", "archived": "已归档"}[status]
+            status_label = {"open": "待处理", "all": "全部状态", "archived": "已归档", "covered": "已覆盖"}[status]
             group_label = "全部分组" if group == "all" else md_cell(group)
             lines = [
                 "# 知识库点踩与异常", "",
@@ -1382,7 +1566,8 @@ class TeamKbAuditStore:
             content = "\ufeff" + buf.getvalue()
             media_type = "text/csv; charset=utf-8"
 
-        return {"ok": True, "content": content, "media_type": media_type, "filename": f"feedback-anomalies-{stamp}.{fmt}"}
+        return {"ok": True, "content": content, "media_type": media_type, "covered_count": data["covered_count"],
+                "filename": f"feedback-anomalies-{stamp}.{fmt}"}
 
     def workbench_audit_page(
         self,
@@ -1405,7 +1590,8 @@ class TeamKbAuditStore:
             if rep is None:
                 return {
                     "report": None,
-                    "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "resolved": 0, "dismissed": 0},
+                    "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "covered": 0, "resolved": 0, "dismissed": 0},
+                    "open_count": 0, "covered_count": 0, "valid_total": 0,
                     "items": [],
                     "total": 0,
                     "total_status": 0,
@@ -1423,7 +1609,7 @@ class TeamKbAuditStore:
                 "cluster_count": int(rep["cluster_count"]),
                 "summary": json.loads(rep["summary_json"] or "{}"),
             }
-            base_where = "(report_id = ? OR status IN ('open', 'reviewing'))"
+            base_where = "(report_id = ? OR status IN ('open', 'reviewing', 'covered', 'resolved'))"
             base_params: list[Any] = [rep["report_id"]]
 
             st_rows = conn.execute(
@@ -1434,10 +1620,11 @@ class TeamKbAuditStore:
             summary_counts = {
                 "open": st_map.get("open", 0),
                 "reviewing": st_map.get("reviewing", 0),
+                "covered": st_map.get("covered", 0),
                 "resolved": st_map.get("resolved", 0),
                 "dismissed": st_map.get("dismissed", 0),
             }
-            summary_counts["active"] = summary_counts["open"] + summary_counts["reviewing"] + summary_counts["resolved"]
+            summary_counts["active"] = sum(summary_counts[k] for k in ('open', 'reviewing', 'covered', 'resolved'))
 
             if st_filter == "all":
                 status_where = f"{base_where} AND status != 'dismissed'"
@@ -1473,6 +1660,8 @@ class TeamKbAuditStore:
         return {
             "report": report,
             "summary_counts": summary_counts,
+            "open_count": summary_counts["open"], "covered_count": summary_counts["covered"],
+            "valid_total": summary_counts["active"],
             "items": items,
             "total": total,
             "total_status": total_status,
@@ -1494,10 +1683,16 @@ class TeamKbAuditStore:
             has_q = self._has_table(conn, "team_kb_questions")
             has_arc = self._has_table(conn, "qa_archive")
             if has_qa:
+                excl_archived = (
+                    " AND NOT EXISTS (SELECT 1 FROM qa_archive a WHERE a.source_message_id=qa_records.message_id AND a.status='active')"
+                    if has_arc else ""
+                )
                 fb_open += int(conn.execute(
                     "SELECT COUNT(*) FROM qa_records "
                     "WHERE domain = ? AND status NOT IN ('archived', 'dismissed') "
-                    "  AND (feedback = 'down' OR status IN ('correcting', 'imported'))",
+                    "  AND (feedback = 'down' OR status IN ('correcting', 'imported'))"
+                    " AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=qa_records.message_id AND c.status='covered')"
+                    f"{excl_archived}",
                     (DOMAIN_TEAM_KB,),
                 ).fetchone()[0])
             if has_q:
@@ -1513,6 +1708,7 @@ class TeamKbAuditStore:
                     "SELECT COUNT(*) FROM team_kb_questions "
                     "WHERE source = 'team_kb' AND status = 'failed' "
                     "  AND COALESCE(error, '') != 'cached_timeout'"
+                    " AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=question_id AND c.status='covered')"
                     f"{excl_qa}{excl_arc}"
                 ).fetchone()[0])
         return {"feedback_open": fb_open, "audit_open": audit_open, "resolved_total": resolved_total}
@@ -1823,8 +2019,24 @@ class TeamKbAuditStore:
                     domain=DOMAIN_TEAM_KB,
                     now=ts,
                 )
-            if not clean_rev:
-                with closing(self._connect()) as conn, conn:
+            with closing(self._connect()) as conn, conn:
+                if clean_rev:
+                    conn.execute(
+                        'INSERT INTO team_kb_feedback_review_links(item_id,review_id,question,group_name,submitter,doc_path,previous_status) '
+                        'VALUES (?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET review_id=excluded.review_id, '
+                        'group_name=excluded.group_name, submitter=excluded.submitter, doc_path=excluded.doc_path',
+                        (mid, clean_rev, orig_q, inferred_group, clean_op, clean_doc, rec['status'] if rec else ''))
+                    conn.execute("DELETE FROM team_kb_feedback_coverage WHERE item_id=? AND status='covered'", (mid,))
+                    # The upload may have been reviewed before the confirmation request arrived.
+                    if self._has_table(conn, 'team_kb_reviews'):
+                        applied = conn.execute('SELECT status,target_path FROM team_kb_reviews WHERE review_id=? AND apply_ok=1 AND applied_at>0',
+                                               (clean_rev,)).fetchone()
+                        if applied:
+                            action = 'approve' if applied['status'] == 'approved' else 'reject'
+                            self._finish_feedback_review(conn, clean_rev, action, ts, applied['target_path'])
+                            return {'id': mid, 'status': 'archived' if action == 'approve' else 'open', 'review_id': clean_rev}
+                else:
+                    conn.execute('DELETE FROM team_kb_feedback_review_links WHERE item_id=?', (mid,))
                     self._upsert_resolved(
                         conn,
                         source_key=f"feedback:{mid}",
@@ -1862,8 +2074,16 @@ class TeamKbAuditStore:
         status: Optional[str] = None,
         fmt: str = "csv",
         group: Optional[str] = None,
-    ) -> tuple[str, str, str]:
-        data = self.latest_report(status=status if status in AUDIT_ITEM_STATUSES else None, limit=500, offset=0)
+        include_counts: bool = False,
+    ) -> tuple[str, str, str] | dict[str, Any]:
+        data = self.latest_report(status=status if status in AUDIT_ITEM_STATUSES else 'all', limit=500, offset=0)
+
+        def output(content, media_type, filename):
+            if include_counts:
+                return {'ok': True, 'content': content, 'media_type': media_type, 'filename': filename,
+                        'covered_count': data['covered_count'], 'open_count': data['open_count']}
+            return content, media_type, filename
+
         report = data.get("report")
         report_id = (report or {}).get("report_id") or "empty"
         items = data.get("items") or []
@@ -1879,8 +2099,8 @@ class TeamKbAuditStore:
                 s = report.get("summary") or {}
                 lines.append(f"模型：`{report.get('model') or '-'}` ｜ 缺失 {s.get('gap', 0)} · 补卡 {s.get('retrieved', 0)} · 残缺 {s.get('ambiguous', 0)}")
                 lines.append("")
-            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | 上次原回答(原结论) | AI 诊断 | 候选回答 | 提交人 |")
-            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | 上次原回答(原结论) | AI 诊断 | 候选回答 | 提交人 | 覆盖原因 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
             for it in items:
                 row_cells = [
                     str(it["item_id"]), it["status"], it["category"], str(it["hit_count"]),
@@ -1889,16 +2109,16 @@ class TeamKbAuditStore:
                     (it.get("sample_answer") or "-").replace("|", "/").replace("\n", " "),
                     it["diagnosis"].replace("|", "/").replace("\n", " "),
                     (it.get("draft_answer") or "-").replace("|", "/").replace("\n", " "),
-                    it["submitted_by"] or "-",
+                    it["submitted_by"] or "-", COVERAGE_LABELS.get(it["coverage_reason"], "-"),
                 ]
                 lines.append("| " + " | ".join(row_cells) + " |")
-            return "\n".join(lines) + "\n", "text/markdown; charset=utf-8", f"nightly-audit-{report_id}.md"
+            return output("\n".join(lines) + "\n", "text/markdown; charset=utf-8", f"nightly-audit-{report_id}.md")
 
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow([
             "ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "建议分组", "建议负责人",
-            "问题", "原回答(原结论)", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID",
+            "问题", "原回答(原结论)", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID", "覆盖原因",
         ])
         for it in items:
             writer.writerow([
@@ -1906,8 +2126,9 @@ class TeamKbAuditStore:
                 it["failure_types"], it["suggested_group"], it["suggested_owner"],
                 it["question"], it.get("sample_answer") or "", it["diagnosis"], ", ".join(it["matched_paths"]),
                 it["draft_answer"], it["submitted_by"], it["submitted_mode"], it["review_id"],
+                COVERAGE_LABELS.get(it["coverage_reason"], ""),
             ])
-        return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"nightly-audit-{report_id}.csv"
+        return output("\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"nightly-audit-{report_id}.csv")
 
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
@@ -1915,6 +2136,7 @@ class TeamKbAuditStore:
         return {
             "item_id": int(row["item_id"]),
             "report_id": row["report_id"],
+            **{key: row[key] for key in COVERAGE_FIELDS},
             "norm_question": row["norm_question"],
             "question": row["question"],
             "hit_count": int(row["hit_count"]),

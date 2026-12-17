@@ -1083,8 +1083,7 @@ def _add_gateway_worker_routes(
         if team_kb_audit is None:
             raise HTTPException(status_code=404, detail="team kb audit unavailable")
         fmt = "md" if format == "md" else "csv"
-        content, media_type, filename = team_kb_audit.export_report(status=status, fmt=fmt, group=group)
-        return {"ok": True, "content": content, "media_type": media_type, "filename": filename}
+        return team_kb_audit.export_report(status=status, fmt=fmt, group=group, include_counts=True)
 
     @app.get("/internal/team-kb/workbench", include_in_schema=False)
     async def get_internal_workbench(
@@ -1120,6 +1119,38 @@ def _add_gateway_worker_routes(
             },
         }
 
+    def require_gap_store(authorization: str | None, worker_id: str | None) -> TeamKbAuditStore:
+        require_team_kb_questions(authorization, worker_id)
+        if team_kb_audit is None:
+            raise HTTPException(status_code=503, detail="team kb audit unavailable")
+        return team_kb_audit
+
+    @app.get("/internal/team-kb/workbench/open-gaps", include_in_schema=False)
+    def open_gaps(limit: int = 200, authorization: Optional[str] = Header(default=None),
+                  x_feishu_worker_id: Optional[str] = Header(default=None)) -> dict[str, Any]:
+        store = require_gap_store(authorization, x_feishu_worker_id)
+        return {"ok": True, "items": store.list_open_gaps(limit)}
+
+    @app.post("/internal/team-kb/workbench/coverage/mark", include_in_schema=False)
+    def mark_coverage(payload: dict[str, Any], authorization: Optional[str] = Header(default=None),
+                      x_feishu_worker_id: Optional[str] = Header(default=None)) -> dict[str, Any]:
+        store = require_gap_store(authorization, x_feishu_worker_id)
+        try:
+            return {"ok": True, "marked": store.mark_items_covered(payload.get("entries", []))}
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail="invalid coverage batch") from exc
+
+    @app.post("/internal/team-kb/workbench/coverage/reopen", include_in_schema=False)
+    def reopen_coverage(payload: dict[str, Any], authorization: Optional[str] = Header(default=None),
+                        x_feishu_worker_id: Optional[str] = Header(default=None)) -> dict[str, Any]:
+        store = require_gap_store(authorization, x_feishu_worker_id)
+        try:
+            item = store.reopen_covered_item(str(payload.get("item_type") or ""), str(payload.get("item_id") or ""),
+                                             operator=str(payload.get("operator") or ""))
+        except AuditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "item": item}
+
     @app.get("/internal/team-kb/workbench/summary", include_in_schema=False)
     async def get_internal_workbench_summary(
         authorization: Optional[str] = Header(default=None),
@@ -1143,7 +1174,7 @@ def _add_gateway_worker_routes(
     ) -> dict[str, Any]:
         require_team_kb_questions(authorization, x_feishu_worker_id)
         if team_kb_audit is None:
-            return {"ok": True, "items": [], "total": 0, "total_status": 0, "open_count": 0, "group_counts": {}, "page": 1, "page_size": 15}
+            return {"ok": True, "items": [], "total": 0, "total_status": 0, "open_count": 0, "covered_count": 0, "group_counts": {}, "page": 1, "page_size": 15}
         data = team_kb_audit.workbench_feedback_page(days=days, status=status, group=group, page=page, page_size=page_size)
         return {"ok": True, **data}
 
@@ -1172,7 +1203,7 @@ def _add_gateway_worker_routes(
     ) -> dict[str, Any]:
         require_team_kb_questions(authorization, x_feishu_worker_id)
         if team_kb_audit is None:
-            return {"ok": True, "report": None, "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "resolved": 0, "dismissed": 0}, "items": [], "total": 0, "total_status": 0, "group_counts": {}, "page": 1, "page_size": 15}
+            return {"ok": True, "report": None, "open_count": 0, "covered_count": 0, "valid_total": 0, "summary_counts": {"active": 0, "open": 0, "reviewing": 0, "covered": 0, "resolved": 0, "dismissed": 0}, "items": [], "total": 0, "total_status": 0, "group_counts": {}, "page": 1, "page_size": 15}
         data = team_kb_audit.workbench_audit_page(status=status, group=group, page=page, page_size=page_size)
         return {"ok": True, **data}
 
