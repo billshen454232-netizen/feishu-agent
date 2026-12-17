@@ -152,6 +152,30 @@ def test_store_masks_secrets_in_persisted_payload(tmp_path):
     assert "hunter2" not in payload and "tok123" not in payload
 
 
+def test_artifact_bounds_oversized_arguments_without_losing_step_headers_or_failure(tmp_path):
+    from src.operation_message import format_execution_result
+
+    store = ExecutionReportStore(tmp_path / "reports.sqlite3")
+    store.initialize()
+    steps = [MuliuStepResult(i, str(i) + "标题" * 58, "p" * 500 + f"/{i}.sh", ["x" * 1024] * 32,
+                             i != 11, "y" * 5100 + f"END-{i}") for i in range(1, 12)]
+    result = MuliuExecutionResult("多步", steps, failed_step_number=10, failure_reason="z" * 4000)
+    store.record_artifact("om", "failed", "template", format_execution_result(result, for_artifact=True))
+    text = store.list_artifacts(["om"])[0]["summary_text"]
+    assert len(text) <= 16_000 and text.endswith("END-11")
+    assert all(step.path in text and step.description in text for step in steps)
+    assert "已省略" in text and "x" * 129 not in text
+
+
+def test_oversized_unstructured_artifact_keeps_redacted_tail(tmp_path):
+    store = ExecutionReportStore(tmp_path / "reports.sqlite3")
+    store.initialize()
+    store.record_artifact("om", "failed", "template", "标题\n" + "x" * 20000 + "\ntoken=fake-secret\nERROR")
+    text = store.list_artifacts(["om"])[0]["summary_text"]
+    assert len(text) <= 16_000 and text.startswith("标题") and text.endswith("ERROR")
+    assert "已省略中间部分" in text and "fake-secret" not in text
+
+
 def test_initialize_migrates_old_pattern_table_without_outcome(tmp_path):
     import sqlite3
 

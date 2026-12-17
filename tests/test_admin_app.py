@@ -171,6 +171,26 @@ def test_recent_executions_view_joins_request_and_reading(tmp_path):
     assert client.get("/api/executions/missing").status_code == 404
 
 
+def test_execution_detail_returns_all_steps_and_failure_tail_beyond_4000(tmp_path):
+    from src.muliu_executor import MuliuExecutionResult, MuliuStepResult
+    from src.operation_message import format_execution_result
+
+    store = _store(tmp_path)
+    steps = [MuliuStepResult(i, name, name + ".sh", [], True, "clear output\n" * 500)
+             for i, name in enumerate(("clear", "prepare", "check"), 1)]
+    steps.append(MuliuStepResult(4, "合服", "exc_server_merge.sh", [], False,
+                                 "progress\n" * 800 + "password=synthetic-secret\nERROR: merge conflict"))
+    result = MuliuExecutionResult("合服", steps, failed_step_number=4, failure_reason="exit_code=1")
+    summary = format_execution_result(result, for_artifact=True)
+    store.record_artifact("om_merge", "failed", "candidate_template", summary)
+    detail = _client(store).get("/api/executions/om_merge").json()["summary_text"]
+    assert detail == summary and detail.index("ERROR: merge conflict") > 4000
+    assert "synthetic-secret" not in detail and "已脱敏" in detail
+    for i, step in enumerate(steps, 1):
+        status = "✅" if step.succeeded else "❌"
+        assert f"{i}/4 {status} {step.description}\n脚本：{step.path}" in detail
+
+
 def test_outcome_verdict_endpoint(tmp_path):
     store = _store(tmp_path)
     pattern = _add(store, "ERROR a", "om_1")

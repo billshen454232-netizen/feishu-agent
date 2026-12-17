@@ -9,6 +9,8 @@ from .muliu_plan import MuliuPlan
 
 
 MAX_LOG_CHARS = 3500
+_NO_LOG = "（无额外输出日志）"
+_ANSI_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-_]")
 SCRIPT_ROOT = "/home/serverGeneralScript"
 BASIC_INFO_SCRIPT_PATH = "{}/basic_info.sh".format(SCRIPT_ROOT)
 SERVER_LOG_QUERY_SCRIPT_PATH = "{}/server_log_query.py".format(SCRIPT_ROOT)
@@ -269,12 +271,14 @@ def build_execution_warning_card(result: MuliuExecutionResult, *, detail: str) -
     Used only for verified templates on read-only results; the persisted job
     state stays ``failed`` for audit.
     """
-    return build_operation_status_card(
+    card = build_operation_status_card(
         "测试服查询完成 · 服务器状态存疑",
         result.summary,
         detail,
         template="orange",
     )
+    _append_failure_excerpt(card, result)
+    return card
 
 
 def build_execution_status_card(
@@ -284,15 +288,6 @@ def build_execution_status_card(
     resume: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build a terminal card with a bounded, auditable result summary."""
-    if resume is not None and not result.succeeded and not result.result_unknown:
-        card = build_operation_status_card(
-            "测试服操作执行失败",
-            result.summary,
-            detail or result.failure_reason,
-            template="red",
-        )
-        card["elements"].extend(_resume_elements(resume))  # type: ignore[union-attr]
-        return card
     if result.succeeded:
         return build_operation_status_card(
             "测试服操作已完成",
@@ -307,12 +302,33 @@ def build_execution_status_card(
             detail or "{}\n请勿重复确认或重试同一操作。".format(result.result_unknown_reason),
             template="yellow",
         )
-    return build_operation_status_card(
+    card = build_operation_status_card(
         "测试服操作执行失败",
         result.summary,
         detail or result.failure_reason,
         template="red",
     )
+    _append_failure_excerpt(card, result)
+    if resume is not None:
+        card["elements"].extend(_resume_elements(resume))  # type: ignore[union-attr]
+    return card
+
+
+def _append_failure_excerpt(card: dict[str, object], result: MuliuExecutionResult) -> None:
+    # Verification can share a step number with a successful start command.
+    step = next((item for item in result.step_results if not item.succeeded), None)
+    if step is None:
+        return
+    log = _format_step_log(step)
+    if log == _NO_LOG:
+        return
+    excerpt = "\n".join(line.strip() for line in log.splitlines() if line.strip())
+    excerpt = "\n".join(excerpt.splitlines()[-18:])[-1000:].strip()
+    if excerpt:
+        card["elements"].extend([  # type: ignore[union-attr]
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "plain_text", "content": "失败日志片段（末尾）\n" + excerpt}},
+        ])
 
 
 def _resume_elements(resume: dict[str, object]) -> list[dict[str, object]]:
@@ -393,7 +409,9 @@ def build_job_failure_card(error: str) -> dict[str, object]:
     )
 
 
-def format_execution_result(result: MuliuExecutionResult, *, show_muliu_hint: bool = True) -> str:
+def format_execution_result(
+    result: MuliuExecutionResult, *, show_muliu_hint: bool = True, for_artifact: bool = False,
+) -> str:
     if result.succeeded:
         lines = ["✅ 执行完成：{}".format(result.summary), ""]
     elif result.result_unknown:
@@ -417,15 +435,21 @@ def format_execution_result(result: MuliuExecutionResult, *, show_muliu_hint: bo
     if result.result_unknown:
         total_steps = max(total_steps, 1)
 
-    for result_index, step in enumerate(result.step_results, start=1):
+    logs = [_format_step_log(step) for step in result.step_results]
+    if for_artifact:
+        # Titles never compete with logs. Bound free-form metadata separately.
+        lines = [_compact_field(line, 640) for line in lines]
+        _budget_artifact_logs(result.step_results, logs)
+
+    for result_index, (step, log) in enumerate(zip(result.step_results, logs), start=1):
         status = "✅" if step.succeeded else "❌"
-        display_step_number = result_index if result.step_results else step.step_number
+        args = " ".join(step.args) if step.args else "（无）"
         lines.extend([
-            "{}/{} {} {}".format(display_step_number, total_steps, status, step.description),
+            "{}/{} {} {}".format(result_index, total_steps, status, step.description),
             "脚本：{}".format(_display_script_path(step.path)),
-            "参数：{}".format(" ".join(step.args) if step.args else "（无）"),
+            "参数：{}".format(_compact_field(args, 128) if for_artifact else args),
             _result_label(step),
-            _format_step_log(step),
+            log,
             "",
         ])
 
@@ -433,6 +457,25 @@ def format_execution_result(result: MuliuExecutionResult, *, show_muliu_hint: bo
         lines.append("Muliu 尚未开始执行任何步骤。")
 
     return mask_sensitive_operation_data("\n".join(lines).rstrip())
+
+
+def _compact_field(text: str, limit: int) -> str:
+    text = mask_sensitive_operation_data(text)
+    marker = "…（已省略）"
+    return text if len(text) <= limit else text[:limit - len(marker)] + marker
+
+
+def _budget_artifact_logs(steps: list[MuliuStepResult], logs: list[str]) -> None:
+    # The worker protocol allows one failed result, always last. Reserve its
+    # entire bounded tail, then share the remainder, keeping short outputs whole.
+    remaining = 4000 - sum(len(log) for step, log in zip(steps, logs) if not step.succeeded)
+    successes = [index for index, step in enumerate(steps) if step.succeeded]
+    marker = "…（成功日志已省略）"
+    for count, index in enumerate(sorted(successes, key=lambda i: len(logs[i]))):
+        share = remaining // (len(successes) - count)
+        if len(logs[index]) > share:
+            logs[index] = logs[index][:max(0, share - len(marker))] + marker
+        remaining -= len(logs[index])
 
 
 def format_rejection(reason: str) -> str:
@@ -483,11 +526,22 @@ def _result_label(step: MuliuStepResult) -> str:
 
 
 def _format_step_log(step: MuliuStepResult) -> str:
-    return clean_muliu_execution_log(step.log)
+    return clean_muliu_execution_log(step.log, failed=not step.succeeded)
 
 
-def clean_muliu_execution_log(log: str) -> str:
-    """Universally clean Muliu task wrapper noise for any script."""
+def clean_muliu_execution_log(log: str, *, failed: bool = False) -> str:
+    """Remove wrapper noise, redacting before a tail cut can split a secret from its key."""
+    cleaned = _visible_execution_log(_ANSI_ESCAPE.sub("", log))
+    if not failed:
+        return _truncate_log(cleaned)
+    cleaned = mask_sensitive_operation_data(cleaned)
+    if len(cleaned) <= MAX_LOG_CHARS:
+        return cleaned
+    marker = "…（日志已截断，省略前文，保留末尾）\n"
+    return marker + cleaned[-(MAX_LOG_CHARS - len(marker)):]
+
+
+def _visible_execution_log(log: str) -> str:
     lines = log.splitlines()
 
     start_idx = 0
@@ -517,9 +571,9 @@ def clean_muliu_execution_log(log: str) -> str:
         for raw_line in lines:
             line = raw_line.strip()
             if "AI_OP_END status=failed" in line:
-                return _truncate_log(line)
-        return "（无额外输出日志）"
-    return _truncate_log("\n".join(visible_lines))
+                return line
+        return _NO_LOG
+    return "\n".join(visible_lines)
 
 
 def _format_batch_server_query_result(log: str) -> str:

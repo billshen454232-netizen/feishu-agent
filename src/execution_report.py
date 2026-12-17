@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 from .muliu_executor import MuliuExecutionResult, MuliuStepResult
 from .muliu_plan import MuliuStep
-from .operation_message import clean_muliu_execution_log, mask_sensitive_operation_data
+from .operation_message import MAX_LOG_CHARS, clean_muliu_execution_log, mask_sensitive_operation_data
 
 PATTERN_CANDIDATE = "candidate"
 PATTERN_VERIFIED = "verified"
@@ -73,7 +73,9 @@ ERROR_KEYWORDS = (
 )
 _MAX_SCOPES = 20
 _MAX_SAMPLES = 5
-_MAX_ARTIFACT_CHARS = 4000
+# 4,000 log characters plus titles, script paths and bounded arguments for
+# the default ten steps and a possible start verification.
+_MAX_ARTIFACT_CHARS = 16_000
 
 _TIMESTAMP_PATTERN = re.compile(
     r"\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"
@@ -685,6 +687,12 @@ class ExecutionReportStore:
         error_fingerprint: str = "",
         now: int | None = None,
     ) -> None:
+        summary_text = mask_sensitive_operation_data(summary_text)
+        if len(summary_text) > _MAX_ARTIFACT_CHARS:
+            # Safety net for unstructured callers. Never sacrifice the error tail.
+            marker = "\n…（执行明细过长，已省略中间部分）\n"
+            head = _MAX_ARTIFACT_CHARS - len(marker) - MAX_LOG_CHARS
+            summary_text = summary_text[:head] + marker + summary_text[-MAX_LOG_CHARS:]
         with self._connect() as conn:
             conn.execute(
                 """
@@ -699,7 +707,7 @@ class ExecutionReportStore:
                     terminal_status,
                     report_source,
                     error_fingerprint,
-                    mask_sensitive_operation_data(summary_text)[:_MAX_ARTIFACT_CHARS],
+                    summary_text,
                     self._now(now),
                 ),
             )

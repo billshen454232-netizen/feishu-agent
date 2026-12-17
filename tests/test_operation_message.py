@@ -278,6 +278,64 @@ def test_execution_result_marks_returned_dispatcher_failure_as_failed_step():
     assert "失败详情：" in message
 
 
+def test_failed_log_masks_before_tail_cut_and_success_still_keeps_head():
+    result = MuliuExecutionResult(
+        "合服",
+        [
+            MuliuStepResult(1, "清服", "clear", [], True, "清服开头" + "x" * 5100 + "清服末尾"),
+            MuliuStepResult(2, "合服", "merge", [], False,
+                            "AI_OP_START\n合服开头" + "y" * 5100 + "\npassword=" + "private" * 600
+                            + "\n" + "进度" * 1800 + "\nERROR: duplicate key\nAI_OP_END status=failed\nEND"),
+        ],
+        failed_step_number=2, failure_reason="exit_code=1",
+    )
+    message = format_execution_result(result)
+    assert "清服开头" in message and "清服末尾" not in message
+    failure = message.split("失败详情：\n")[1]
+    assert len(failure) <= 3500 and "省略前文" in failure
+    assert "合服开头" not in failure and "private" not in failure
+    assert failure.endswith("ERROR: duplicate key")
+
+
+def test_failure_excerpt_is_plain_clean_redacted_and_bounded_with_resume():
+    log = ("AI_OP_START\n" + "\n".join(f"line-{i}" for i in range(30))
+           + "\n\x1b[31mpass\x1b[0mword=test-secret\n10.1.2.3\n\n\x1b[0m\n"
+           + "ERROR: <at>all</at>\nAI_OP_END status=failed\nEND")
+    result = MuliuExecutionResult(
+        "核验", [MuliuStepResult(1, "启动", "start", [], True, "启动成功"),
+                 MuliuStepResult(1, "核验", "verify", [], False, log)],
+        failed_step_number=1, failure_reason="核验失败",
+    )
+    resume = {"steps": ["后续"], "from_step": 2, "request_message_id": "om", "confirmation_token": "c"}
+    card = build_execution_status_card(result, resume=resume)
+    block = card["elements"][4]["text"]
+    assert block["tag"] == "plain_text" and card["elements"][-1]["tag"] == "action"
+    heading, *lines = block["content"].splitlines()
+    assert heading == "失败日志片段（末尾）" and len(lines) == 18
+    assert lines[0] == "line-15" and lines[-1] == "ERROR: <at>all</at>"
+    assert "password=[已脱敏]" in lines and "[内部主机]" in lines
+    assert all(value not in str(card) for value in ("test-secret", "10.1.2.3", "启动成功", "AI_OP_", "\\x1b"))
+
+    long_result = MuliuExecutionResult(
+        "合服", [MuliuStepResult(1, "合服", "merge", [], False, "x" * 2000 + "ERROR")], failed_step_number=1,
+    )
+    excerpt = build_execution_status_card(long_result)["elements"][-1]["text"]["content"].split("\n", 1)[1]
+    assert len(excerpt) <= 1000 and excerpt.endswith("ERROR")
+
+
+def test_failure_excerpt_omitted_for_empty_noise_success_or_unknown():
+    for log in ("", "\n  \x1b[31m\x1b[0m\n", "START\nAI_OP_START\n***\nEND"):
+        step = MuliuStepResult(1, "清服", "clear", [], False, log)
+        card = build_execution_status_card(MuliuExecutionResult("清服", [step], failed_step_number=1))
+        assert "失败日志片段" not in str(card) and "无额外输出日志" not in str(card)
+    good = MuliuStepResult(1, "清服", "clear", [], True, "成功输出")
+    for result in (MuliuExecutionResult("清服", [good]),
+                   MuliuExecutionResult("清服", [good], result_unknown_reason="待核验"),
+                   MuliuExecutionResult("合服", [good], failed_step_number=2)):
+        card = build_execution_status_card(result)
+        assert "失败日志片段" not in str(card) and "成功输出" not in str(card)
+
+
 def test_successful_batch_query_hides_muliu_wrapper_metadata():
     raw_muliu_log = """MULIU_RUN_VERSION: 3d62564e-90cc-47e9-8ac1-8aededab74b7
 WORKSPACE_PATH: ../muliu_ws/workspace

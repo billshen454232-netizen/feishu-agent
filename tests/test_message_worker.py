@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -657,7 +658,52 @@ async def test_failure_miss_collects_candidate_and_same_error_on_other_server_re
     third = _card_job(store, "om_third", "合服 4001 到 2018")
     await processor.present_execution_result(third, _merge_failure("4001"), "om_third")
     assert "已审核典型故障（命中 2 次）" in _card_detail(feishu.card_updates[3][1])
+    assert "Connection refused" in feishu.card_updates[3][1]["elements"][-1]["text"]["content"]
     assert len(ai.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_logs", [False, True])
+async def test_long_merge_failure_keeps_current_tail_on_ai_and_candidate_cards_and_in_artifacts(tmp_path, include_logs):
+    ai = InterpretationAIClient("检查目标库的重复记录。")
+    feishu = FakeCardFeishuClient()
+    store, reports, processor = _report_processor(tmp_path, ai, feishu)
+    root = "/home/serverGeneralScript/"
+    for message_id in ("om_first", "om_reused"):
+        job = replace(_card_job(store, message_id, "清服后合服"), include_execution_logs=include_logs)
+        tail = f"本次追踪 {message_id}\nERROR: duplicate key on merge"
+        result = MuliuExecutionResult(
+            "清服后合服",
+            [
+                MuliuStepResult(1, "清服", root + "clear", [], True, "清理" * 3000),
+                MuliuStepResult(2, "准备", root + "prepare", [], True, "准备完成"),
+                MuliuStepResult(3, "检查", root + "check", [], True, "检查完成"),
+                MuliuStepResult(4, "合服", root + "exc_server_merge.sh", [], False,
+                                "进度\n" * 2000 + "token=hidden-value\n" + tail + "\nAI_OP_END status=failed"),
+            ],
+            failed_step_number=4, failure_reason="exit_code=1",
+        )
+        before = len(feishu.card_updates)
+        await processor.present_execution_result(job, result, message_id)
+        await processor.wait_for_interpretations()
+        updates = feishu.card_updates[before:]
+        assert len(updates) == (2 if message_id == "om_first" else 1)
+        for _, card in updates:
+            assert "失败日志片段（末尾）" in str(card)
+            assert tail in card["elements"][-1]["text"]["content"]
+            assert "hidden-value" not in str(card) and "清理" not in str(card)
+        artifact = reports.list_artifacts([message_id])[0]
+        assert artifact["report_source"] == ("ai_new" if message_id == "om_first" else "candidate_template")
+        text = artifact["summary_text"]
+        for title in ("1/4 ✅ 清服\n脚本：clear", "2/4 ✅ 准备\n脚本：prepare", "3/4 ✅ 检查\n脚本：check",
+                      "4/4 ❌ 合服\n脚本：exc_server_merge.sh"):
+            assert title in text
+        assert "成功日志已省略" in text and "省略前文" in text and "hidden-value" not in text
+        assert text.endswith(tail) and text.count("进度") > 1000 and text.count("清理") < 300
+        assert "准备完成" in text and "检查完成" in text
+    assert len(ai.calls) == 1 and "ERROR: duplicate key on merge" in ai.calls[0][1]
+    assert len(feishu.replies) == (2 if include_logs else 0)
+    assert all("ERROR: duplicate key on merge" in reply for _, reply in feishu.replies)
 
 
 @pytest.mark.asyncio
@@ -728,6 +774,8 @@ async def test_failure_ai_timeout_keeps_trusted_card_and_marks_task(tmp_path):
     final = feishu.card_updates[-1][1]
     assert final["header"]["template"] == "red"
     assert "AI 分析未完成" in _card_detail(final)
+    assert "失败日志片段（末尾）" in str(final) and "Connection refused" in str(final)
+    assert "10.1.2.3" not in str(final)
     assert store.get("om_t").status == "awaiting_confirmation"
 
 
@@ -1038,6 +1086,7 @@ async def test_verified_warning_template_shows_query_done_with_warning_but_keeps
     card = feishu.card_updates[-1][1]
 
     assert card["header"]["template"] == "orange"
+    assert "失败日志片段（末尾）" in str(card)
     assert card["header"]["title"]["content"] == "测试服查询完成 · 服务器状态存疑"
     assert "【执行完成 · 服务器状态存疑】" in _card_detail(card)
     assert "机器判定：脚本执行失败，exit_code=1" in _card_detail(card)

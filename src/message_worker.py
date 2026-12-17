@@ -967,7 +967,7 @@ class MessageJobProcessor:
         fallback_reply = mask_sensitive_operation_data(format_execution_result(result, show_muliu_hint=not is_gmt))
         if plan is not None and any(step.path in {GMT_TAB_PATH, GVG_QUERY_PATH, GVG_TOPOLOGY_PATH} for step in plan.steps):
             # Use verified per-server outcomes even when the requester chose a summary-only card.
-            details = [clean_muliu_execution_log(step.log) for step in result.step_results]
+            details = [clean_muliu_execution_log(step.log, failed=not step.succeeded) for step in result.step_results]
             reason = result.result_unknown_reason or result.failure_reason
             if reason:
                 details.append(reason)
@@ -978,7 +978,10 @@ class MessageJobProcessor:
             )
             if self._report_store is not None:
                 try:
-                    self._report_store.record_artifact(pending_job.message_id, _terminal_status(result), "template", fallback_reply)
+                    self._report_store.record_artifact(
+                        pending_job.message_id, _terminal_status(result), "template",
+                        format_execution_result(result, show_muliu_hint=not is_gmt, for_artifact=True),
+                    )
                 except Exception:  # noqa: BLE001 - bookkeeping must never hide a delivered result
                     logger.exception("execution report bookkeeping failed message_id=%s", pending_job.message_id)
             return
@@ -987,8 +990,10 @@ class MessageJobProcessor:
         except Exception:  # noqa: BLE001 - template lookup must never hide a trusted result
             logger.exception("execution report lookup failed message_id=%s", pending_job.message_id)
             presentation = _Presentation(detail=result_card_detail(fallback_reply, result), source="template")
+        warning_prefix = ""
         if presentation.warning:
-            fallback_reply = "⚠️ 按已审核模板判定：查询完成，服务器状态存疑（机器终态仍为失败）\n\n{}".format(fallback_reply)
+            warning_prefix = "⚠️ 按已审核模板判定：查询完成，服务器状态存疑（机器终态仍为失败）\n\n"
+            fallback_reply = warning_prefix + fallback_reply
             status_card = build_execution_warning_card(result, detail=presentation.detail)
         else:
             status_card = build_execution_status_card(
@@ -1009,7 +1014,7 @@ class MessageJobProcessor:
                 pending_job.message_id,
                 _terminal_status(result),
                 presentation.source,
-                fallback_reply,
+                warning_prefix + format_execution_result(result, for_artifact=True),
                 error_fingerprint=presentation.fingerprint,
             )
             if presentation.background_kind and self._report_store.enqueue_interpretation(
@@ -2135,7 +2140,7 @@ def _group_result_summary(reply: str, *, max_chars: int = 1200) -> str:
 
 
 def result_card_detail(reply: str, result: MuliuExecutionResult) -> str:
-    """Prefer an AI conclusion but never put raw execution logs in a status card."""
+    """Keep the conclusion separate from the card builder's redacted failure excerpt."""
     summary = _group_result_summary(reply)
     if "执行明细：" in reply:
         return summary
@@ -2215,8 +2220,8 @@ def _build_failure_diagnosis_prompt(
     step = failed_step(result)
     failure_evidence = "（无失败环节的脚本输出）"
     if step is not None:
-        log = mask_sensitive_operation_data(clean_muliu_execution_log(step.log))
-        failure_evidence = f"脚本：{step.path.rsplit('/', 1)[-1]}\n{log[:max_chars]}"
+        log = clean_muliu_execution_log(step.log, failed=True)
+        failure_evidence = f"脚本：{step.path.rsplit('/', 1)[-1]}\n{log[-max_chars:]}"
     return (
         "你是飞书测试服运维 AI 助手。请诊断下面的失败环节，诊断将作为同类错误的候选模板。"
         "\n\n【可信终态】failed（整体流程未完成）"
