@@ -222,6 +222,101 @@ def test_relevance_and_queue_mark(verification, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node is needed for the inline workbench script')
+def test_historical_audit_ownership_backfills_only_unambiguous_pending_items(tmp_path):
+    from src.execution_report import ExecutionReportStore
+    from src.message_jobs import MessageJobStore
+
+    db = tmp_path / 'legacy-audit.sqlite3'
+    audit, questions, qa, jobs, reports = (TeamKbAuditStore(db), TeamKbQuestionStore(db), QaStore(db),
+                                          MessageJobStore(db), ExecutionReportStore(db))
+    for store in (audit, questions, qa, jobs, reports):
+        store.initialize()
+    reports.set_wiki_group_hints({'oc_a': 'A组', 'oc_b': 'B组'})
+    jobs.create_if_new('job', 'evt', 'oc_a', 'ou_job', '问题：仅消息记录？', chat_type='group', now=110)
+    jobs.set_user_name('job', '王五')
+    for mid, question, at, group, name in (
+        ('a', '相同来源？', 110, 'A组', '张三'), ('outside', '相同来源', 220, 'B组', '窗外'),
+        ('conflict_a', '来源冲突', 105, 'A组', '张三'), ('conflict_b', '来源冲突', 110, 'B组', '李四'),
+        ('closed', '已解决', 110, 'A组', '张三'), ('no_window', '没有报告窗口', 500, 'A组', '张三'),
+        ('covered', '已覆盖', 110, 'A组', '张三'),
+    ):
+        questions.ask(mid, '', question, now=at, group_hint=group, user_name=name)
+    qa.record('qa_a', '相同 来源', '原回答', sources={}, model='', elapsed_ms=0, domain=DOMAIN_TEAM_KB,
+              now=112, asker_name='李四', chat_id='oc_a')
+    qa.set_feedback('qa_a', 'down', now=115)
+
+    def item(question, **extra):
+        return dict(question=question, norm_question=question, suggested_group='旧猜测组', suggested_owner='旧猜测人', **extra)
+
+    audit.save_report({'report_id': 'no-window', 'items': [item('没有报告窗口')]}, now=90)
+    audit.save_report({'report_id': 'legacy', 'window_start': 100, 'window_end': 120, 'items': [
+        item('相同来源'), item('来源冲突'), item('找不到来源'), item('已解决'), item('已覆盖'),
+        item('仅消息记录'), item('相同来源', source_ids=['verified']),
+    ]}, now=120)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE team_kb_audit_items SET status='resolved' WHERE question='已解决'")
+        conn.execute("UPDATE team_kb_audit_items SET status='covered' WHERE question='已覆盖'")
+        conn.execute("UPDATE team_kb_audit_items SET status='reviewing' WHERE question='仅消息记录'")
+
+    # Startup migrates the legacy items and keeps already attributed rows pinned to their events.
+    audit.initialize()
+    data = audit.workbench_audit_page(status='all')
+    items = {it['question']: it for it in data['items'] if it['source_ids'] != ['verified']}
+    assert data['group_counts'] == {'A组': 4, '旧猜测组': 4}
+    assert [items['相同来源'][key] for key in ('suggested_group', 'suggested_owner', 'source_ids')] == [
+        'A组', '李四、张三', ['qa_a', 'a']]
+    assert items['仅消息记录']['suggested_owner'] == '王五'
+    assert items['已覆盖']['source_ids'] == ['covered']
+    assert items['没有报告窗口']['source_ids'] == ['no_window']
+    for question in ('来源冲突', '找不到来源', '已解决'):
+        assert items[question]['source_ids'] == []
+        assert items[question]['suggested_group'] == '旧猜测组'
+        assert items[question]['suggested_owner'] == '旧猜测人'
+    pinned = next(it for it in data['items'] if it['source_ids'] == ['verified'])
+    assert pinned['suggested_group'] == '旧猜测组'
+    assert audit.backfill_audit_ownership() == 0
+    assert audit.workbench_audit_page(status='all') == data
+    gap = next(gap for gap in audit.list_open_gaps() if gap.get('source_ids') == ['qa_a', 'a'])
+    assert gap['suggested_owner'] == '李四、张三' and gap['group'] == 'A组'
+    for fmt in ('csv', 'md'):
+        text, _, _ = audit.export_report(fmt=fmt, group='A组')
+        assert all(value in text for value in ('归属组', '提问人', '李四、张三', '相同来源'))
+        assert '旧猜测组' not in text
+
+
+def test_workbench_ownership_badges_render_and_dedupe_voter():
+    html = Path(server.__file__).with_name('workbench.html').read_text(encoding='utf-8')
+    script = html.split('<script>', 1)[1].split('</script>', 1)[0]
+    harness = r'''
+    const assert = require('node:assert/strict');
+    const node = () => ({children: [], querySelector: () => ({}), appendChild(el) { this.children.push(el); }});
+    const nodes = {};
+    global.document = {createElement: node, createDocumentFragment: node,
+        getElementById: id => nodes[id] ??= node()};
+    const prefix = SCRIPT.split("Array.prototype.forEach.call(document.querySelectorAll('.main-tab')").slice(0,-1).join("Array.prototype.forEach.call(document.querySelectorAll('.main-tab')");
+    eval(prefix + `renderGroupPills = renderPager = syncFeedbackExportLinks = attachLazyActions = () => {};
+        global.renderFeedback = renderFeedbackPage; global.renderAudit = renderAuditPage; })();`);
+    renderFeedback({items: [
+        {asker: '张三', group: 'A组', feedback_user: '李四'},
+        {asker: '王五', feedback_user: '王五'},
+    ]});
+    const [down, same] = nodes['fb-list'].children[0].children.map(el => el.innerHTML);
+    assert.match(down, /归属组：A组/);
+    assert.match(down, /提问人：张三/);
+    assert.match(down, /点踩人：李四/);
+    assert.match(same, /归属组：未分组/);
+    assert.match(same, /提问人：王五/);
+    assert.doesNotMatch(same, /点踩人：/);
+    renderAudit({items: [{suggested_owner: '张三、李四'}]});
+    const audit = nodes['audit-list'].children[0].children[0].innerHTML;
+    assert.match(audit, /归属组：未分组/);
+    assert.match(audit, /提问人：张三、李四/);
+    assert.doesNotMatch(audit, /建议对接/);
+    '''
+    subprocess.run(['node', '-'], input='const SCRIPT = ' + json.dumps(script) + ';\n' + harness,
+                   encoding='utf-8', timeout=10, check=True)
+
+
 def test_workbench_coverage_click():
     html = Path(server.__file__).with_name('workbench.html').read_text(encoding='utf-8')
     script = html.split('<script>', 1)[1].split('</script>', 1)[0]

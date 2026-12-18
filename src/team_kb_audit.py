@@ -12,8 +12,12 @@ import sqlite3
 import time
 from typing import Any, Optional
 
+from tools.team_kb.audit_ownership import summarize_askers
+from tools.team_kb.normalize import mask_text
+
 from .operation_message import _lark_md_safe, mask_sensitive_operation_data
 from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
+from .team_kb_questions import strip_prefix
 
 AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous", "irrelevant"})
 AUDIT_ITEM_STATUSES = frozenset({"open", "reviewing", "covered", "resolved", "dismissed"})
@@ -23,6 +27,24 @@ COVERAGE_FIELDS = ("coverage_reason", "coverage_doc", "coverage_answer", "covera
 _CONFIRM_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+(?:/[^\s<>\"']*)?$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 CHAT_SPLIT_RE = re.compile(r"[\s,，;；]+")
+_NON_WORD = re.compile(r"[^\w\u4e00-\u9fff]+")
+UNGROUPED = "未分组"
+
+
+def _audit_norm(question: str) -> str:
+    return _NON_WORD.sub('', mask_text(question.strip())[:500].lower())
+
+
+def _export_md_cell(cell: str) -> str:
+    text = re.sub(r"([\\`*\[\]|~])", r"\\\1", escape(cell, quote=False))
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+
+
+def _export_csv_cell(cell: Any) -> Any:
+    # Spreadsheet apps can interpret display names and other user-provided text as formulas.
+    if isinstance(cell, str) and (cell.startswith(("\t", "\r", "\n")) or cell.lstrip().startswith(("=", "+", "-", "@"))):
+        return "'" + cell
+    return cell
 
 
 def parse_chat_ids(raw: Any) -> list[str]:
@@ -76,9 +98,9 @@ def build_nightly_report_card(
         hits = int(it.get("hit_count") or 1)
         question = str(it.get("question") or "").replace("\n", " ")[:70]
         extra = ""
-        if cat == "gap" and (it.get("suggested_group") or it.get("suggested_owner")):
-            owner = f" · {it['suggested_owner']}" if it.get("suggested_owner") else ""
-            extra = f"（建议：{it.get('suggested_group') or '待定'}{owner}）"
+        if cat == "gap":
+            owner = f" · 提问人：{it['suggested_owner']}" if it.get("suggested_owner") else ""
+            extra = f"（归属组：{it.get('suggested_group') or UNGROUPED}{owner}）"
         elif it.get("matched_paths"):
             extra = f"（命中：{it['matched_paths'][0]}）"
         lines.append(f"- **[{label}]** {question}（触发 {hits} 次）{extra}")
@@ -127,6 +149,89 @@ def build_nightly_report_card(
 
 class AuditError(ValueError):
     """Invalid nightly audit payload or item action."""
+
+
+class _SourceOwnership:
+    """Resolve the originating chat and asker using message IDs, never the cited documents."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.group_hints: dict[str, str] = {}
+        self.names: dict[str, str] = {}
+        if "execution_report_settings" in self.tables:
+            row = conn.execute("SELECT value FROM execution_report_settings WHERE key='wiki_group_hints'").fetchone()
+            try:
+                hints = json.loads(row[0]) if row else {}
+            except (ValueError, TypeError):
+                hints = {}
+            if isinstance(hints, dict):
+                self.group_hints = {chat: group.strip() for chat, group in hints.items() if isinstance(group, str)}
+
+    def related(self, primary: str, id_expr: str) -> tuple[str, str]:
+        """SQL joins and ownership columns for a QA record (r), question (q) or job (j)."""
+        joins = []
+        columns = []
+        for alias, table, key, fields in (
+            ("r", "qa_records", "message_id", ("group_hint", "chat_id", "asker_id", "asker_name", "feedback_user", "feedback_name")),
+            ("q", "team_kb_questions", "question_id", ("group_hint", "chat_id", "chat_type", "user_id", "user_name", "error")),
+            ("j", "message_jobs", "message_id", ("chat_id", "chat_type", "user_id", "user_name")),
+        ):
+            available = table in self.tables
+            if available and alias != primary:
+                joins.append(f"LEFT JOIN {table} {alias} ON {alias}.{key}={id_expr}")
+            columns.extend(f"{alias + '.' + field if available else 'NULL'} AS {alias}_{field}" for field in fields)
+        return " ".join(joins), ", ".join(columns)
+
+    @staticmethod
+    def _first(row: sqlite3.Row, *keys: str) -> str:
+        return next((str(row[key]).strip() for key in keys if row[key] and str(row[key]).strip()), "")
+
+    def group(self, row: sqlite3.Row) -> str:
+        hint = self._first(row, "r_group_hint", "q_group_hint")
+        if hint:
+            return hint
+        chat_type = self._first(row, "q_chat_type", "j_chat_type")
+        if chat_type and chat_type != "group":
+            return ""
+        return self.group_hints.get(self.chat_id(row), "")
+
+    def chat_id(self, row: sqlite3.Row) -> str:
+        return self._first(row, "r_chat_id", "q_chat_id", "j_chat_id")
+
+    def _historical_name(self, user_id: str) -> str:
+        if not user_id:
+            return ""
+        if user_id not in self.names:
+            name = ""
+            for table, uid, field, timestamp in (
+                ("message_jobs", "user_id", "user_name", "updated_at"),
+                ("qa_records", "feedback_user", "feedback_name", "feedback_at"),
+            ):
+                if table not in self.tables:
+                    continue
+                row = self.conn.execute(
+                    f"SELECT TRIM({field}) FROM {table} WHERE {uid}=? AND TRIM({field})!='' "
+                    f"ORDER BY {timestamp} DESC LIMIT 1", (user_id,),
+                ).fetchone()
+                if row:
+                    name = row[0]
+                    break
+            self.names[user_id] = name
+        return self.names[user_id]
+
+    def asker(self, row: sqlite3.Row) -> tuple[str, str]:
+        user_id = self._first(row, "r_asker_id", "q_user_id", "j_user_id")
+        name = self._first(row, "r_asker_name", "q_user_name", "j_user_name")
+        name = name or self._historical_name(user_id)
+        voter = self._first(row, "r_feedback_user")
+        if not name and (not user_id or not voter or voter == user_id):
+            name = self._first(row, "r_feedback_name")
+        return name or user_id, user_id
+
+    def event_fields(self, row: sqlite3.Row) -> dict[str, str]:
+        name, user_id = self.asker(row)
+        return {"group": self.group(row), "asker": name, "asker_id": user_id, "chat_id": self.chat_id(row)}
 
 
 class TeamKbAuditStore:
@@ -216,6 +321,7 @@ class TeamKbAuditStore:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(team_kb_audit_items)")}
             for col, col_def in (
                 ("sample_answer", "TEXT NOT NULL DEFAULT ''"),
+                ("source_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("review_id", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_by", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_mode", "TEXT NOT NULL DEFAULT ''"),
@@ -231,6 +337,7 @@ class TeamKbAuditStore:
                 if col not in cols:
                     conn.execute(f"ALTER TABLE team_kb_audit_items ADD COLUMN {col} {col_def}")
             conn.commit()
+        self.backfill_audit_ownership()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.database_path)
@@ -242,6 +349,81 @@ class TeamKbAuditStore:
         return conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
         ).fetchone() is not None
+
+    def backfill_audit_ownership(self) -> int:
+        """Fill pending legacy items only when every matching source agrees on the group."""
+        with closing(self._connect()) as conn, conn:
+            pending = conn.execute(
+                "SELECT i.item_id, i.norm_question, i.question, r.window_start, r.window_end "
+                "FROM team_kb_audit_items i LEFT JOIN team_kb_audit_reports r USING (report_id) "
+                "WHERE i.source_ids_json='[]' AND i.status IN ('open','reviewing','covered')"
+            ).fetchall()
+            if not pending:
+                return 0
+            ownership = _SourceOwnership(conn)
+            by_window: dict[tuple[int, int], dict[str, list[int]]] = {}
+            for item in pending:
+                start, end = int(item['window_start'] or 0), int(item['window_end'] or 0)
+                window = (start, end) if start and end >= start else (0, 0)
+                full_norm = _audit_norm(item['question'])
+                norm = item['norm_question']
+                # Older reports capped the stored norm at 300 characters. Match the full text when available.
+                if not norm or norm == full_norm[:300]:
+                    norm = full_norm
+                if norm:
+                    by_window.setdefault(window, {}).setdefault(norm, []).append(item['item_id'])
+            updates = []
+            for (start, end), items in by_window.items():
+                matches = self._historical_sources(ownership, start, end, set(items))
+                for norm, rows in matches.items():
+                    groups = {ownership.group(row) for row in rows}
+                    if len(groups) != 1:
+                        continue
+                    events = [{**ownership.event_fields(row), 'timestamp': row['event_at']} for row in rows]
+                    owner = summarize_askers(events)
+                    source_ids = json.dumps([row['source_id'] for row in rows])
+                    group = groups.pop()
+                    updates.extend((group, owner, source_ids, item_id) for item_id in items[norm])
+            return conn.executemany(
+                "UPDATE team_kb_audit_items SET suggested_group=?, suggested_owner=?, source_ids_json=? "
+                "WHERE item_id=? AND source_ids_json='[]' AND status IN ('open','reviewing','covered')", updates,
+            ).rowcount
+
+    @staticmethod
+    def _historical_sources(ownership: _SourceOwnership, start: int, end: int,
+                            norms: set[str]) -> dict[str, list[sqlite3.Row]]:
+        by_norm: dict[str, dict[str, sqlite3.Row]] = {}
+        for alias, table, key, text, event_at, where, params in (
+            ('r', 'qa_records', 'message_id', 'question',
+             'COALESCE(NULLIF(r.feedback_at,0), NULLIF(r.reviewed_at,0), r.created_at)', 'r.domain=?', (DOMAIN_TEAM_KB,)),
+            ('q', 'team_kb_questions', 'question_id', 'text',
+             'COALESCE(NULLIF(q.answered_at,0), q.asked_at)', "q.source='team_kb'", ()),
+            ('j', 'message_jobs', 'message_id', 'text', 'j.created_at', '1=1', ()),
+        ):
+            if table not in ownership.tables:
+                continue
+            source_id = f'{alias}.{key}'
+            joins, columns = ownership.related(alias, source_id)
+            if alias == 'j':  # A job's text can differ from the question that actually reached the KB.
+                if 'qa_records' in ownership.tables:
+                    where += ' AND r.message_id IS NULL'
+                if 'team_kb_questions' in ownership.tables:
+                    where += ' AND q.question_id IS NULL'
+            if end:
+                where += f' AND {event_at} BETWEEN ? AND ?'
+                params += (start, end)
+            rows = ownership.conn.execute(
+                f'SELECT {source_id} AS source_id, {alias}.{text} AS text, {event_at} AS event_at, {columns} '
+                f'FROM {table} {alias} {joins} WHERE {where}', params,
+            )
+            for row in rows:
+                question = row['text'].strip()
+                if alias == 'j':
+                    question = strip_prefix(question) or question
+                norm = _audit_norm(question)
+                if norm in norms:
+                    by_norm.setdefault(norm, {}).setdefault(row['source_id'], row)
+        return {norm: list(rows.values()) for norm, rows in by_norm.items()}
 
     def request_run(self, *, now: Optional[int] = None) -> int:
         ts = int(time.time()) if now is None else int(now)
@@ -610,25 +792,25 @@ class TeamKbAuditStore:
             run_requested = int(ctrl.get("run_requested_at") or 0) > 0
 
             items: list[dict[str, Any]] = []
+            ownership = _SourceOwnership(conn)
             exclude_closed = ''
             if self._has_table(conn, 'qa_records'):
-                exclude_closed += (" AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id=question_id "
-                                   "AND r.status IN ('archived','dismissed')) ")
+                exclude_closed += " AND r.status IS NOT 'archived' AND r.status IS NOT 'dismissed' "
             if self._has_table(conn, 'qa_archive'):
-                exclude_closed += (" AND NOT EXISTS (SELECT 1 FROM qa_archive a WHERE a.source_message_id=question_id "
+                exclude_closed += (" AND NOT EXISTS (SELECT 1 FROM qa_archive a WHERE a.source_message_id=q.question_id "
                                    "AND a.status='active') ")
             if self._has_table(conn, "team_kb_questions"):
+                joins, columns = ownership.related('q', 'q.question_id')
                 rows = conn.execute(
-                    "SELECT question_id, text, asked_at, answered_at, answer, error, model "
-                    "FROM team_kb_questions "
-                    "WHERE source = 'team_kb' AND status = 'failed' "
-                    "  AND COALESCE(error, '') != 'cached_timeout' "
-                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=question_id AND c.status='covered') "
-                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=question_id) "
+                    f"SELECT q.question_id, q.text, q.asked_at, q.answered_at, q.answer, q.error, {columns} "
+                    f"FROM team_kb_questions q {joins} "
+                    "WHERE q.source = 'team_kb' AND q.status = 'failed' "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=q.question_id AND c.status='covered') "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=q.question_id) "
                     f"{exclude_closed}"
-                    "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ? "
-                    "ORDER BY COALESCE(NULLIF(answered_at, 0), asked_at) ASC",
-                    (start_ts,),
+                    "  AND COALESCE(NULLIF(q.answered_at, 0), q.asked_at) BETWEEN ? AND ? "
+                    "ORDER BY COALESCE(NULLIF(q.answered_at, 0), q.asked_at) ASC",
+                    (start_ts, end_ts),
                 ).fetchall()
                 for row in rows:
                     items.append({
@@ -638,29 +820,31 @@ class TeamKbAuditStore:
                         "answer": str(row["answer"] or ""),
                         "error": str(row["error"] or ""),
                         "timestamp": int(row["answered_at"] or row["asked_at"] or 0),
+                        **ownership.event_fields(row),
                     })
 
             if self._has_table(conn, "qa_records"):
+                joins, columns = ownership.related('r', 'r.message_id')
+                event_at = 'COALESCE(NULLIF(r.feedback_at, 0), NULLIF(r.reviewed_at, 0), r.created_at)'
                 rows = conn.execute(
-                    "SELECT message_id, question, answer, sources_json, feedback_at, reviewed_at, created_at, answer_model "
-                    "FROM qa_records "
-                    "WHERE domain = ? AND feedback = 'down' "
-                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=message_id AND c.status='covered') "
-                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=message_id) "
-                    "  AND COALESCE(NULLIF(feedback_at, 0), NULLIF(reviewed_at, 0), created_at) >= ? "
-                    "  AND status NOT IN ('archived', 'dismissed') "
-                    "ORDER BY COALESCE(NULLIF(feedback_at, 0), NULLIF(reviewed_at, 0), created_at) ASC",
-                    (DOMAIN_TEAM_KB, start_ts),
+                    f"SELECT r.message_id, r.question, r.answer, {event_at} AS event_at, {columns} "
+                    f"FROM qa_records r {joins} "
+                    "WHERE r.domain = ? AND r.feedback = 'down' "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_coverage c WHERE c.item_id=r.message_id AND c.status='covered') "
+                    "  AND NOT EXISTS (SELECT 1 FROM team_kb_feedback_review_links l WHERE l.item_id=r.message_id) "
+                    f"  AND {event_at} BETWEEN ? AND ? "
+                    "  AND r.status NOT IN ('archived', 'dismissed') ORDER BY event_at ASC",
+                    (DOMAIN_TEAM_KB, start_ts, end_ts),
                 ).fetchall()
                 for row in rows:
-                    ts = int(row["feedback_at"] or row["reviewed_at"] or row["created_at"] or 0)
                     items.append({
                         "kind": "down",
                         "id": str(row["message_id"]),
                         "question": str(row["question"] or ""),
                         "answer": str(row["answer"] or ""),
                         "error": "feedback:down",
-                        "timestamp": ts,
+                        "timestamp": int(row["event_at"] or 0),
+                        **ownership.event_fields(row),
                     })
 
         return {
@@ -697,6 +881,8 @@ class TeamKbAuditStore:
             hit_count = max(1, int(entry.get("hit_count") or 1))
             card_updated = 1 if entry.get("card_updated") else 0
             matched_paths = [str(p)[:300] for p in (entry.get("matched_paths") or []) if str(p).strip()][:5]
+            raw_ids = entry.get("source_ids")
+            source_ids = list(dict.fromkeys(mid for mid in raw_ids if isinstance(mid, str) and mid.strip())) if isinstance(raw_ids, list) else []
             counts[category] += 1
             counts["cards_updated"] += card_updated
             counts["total_hits"] += hit_count
@@ -708,8 +894,9 @@ class TeamKbAuditStore:
                 "category": category,
                 "diagnosis": str(entry.get("diagnosis") or "").strip()[:1000],
                 "matched_paths": matched_paths,
-                "suggested_group": str(entry.get("suggested_group") or "").strip()[:60],
-                "suggested_owner": str(entry.get("suggested_owner") or "").strip()[:60],
+                "suggested_group": str(entry.get("suggested_group") or "").strip(),
+                "suggested_owner": str(entry.get("suggested_owner") or "").strip(),
+                "source_ids": source_ids,
                 "sample_answer": str(entry.get("sample_answer") or "").strip()[:3000],
                 "draft_answer": str(entry.get("draft_answer") or "").strip()[:3000],
                 "card_updated": card_updated,
@@ -740,15 +927,15 @@ class TeamKbAuditStore:
                     INSERT INTO team_kb_audit_items (
                         report_id, norm_question, question, hit_count, failure_types, category,
                         diagnosis, matched_paths_json, suggested_group, suggested_owner, sample_answer, draft_answer,
-                        card_updated, status, archive_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        card_updated, status, archive_id, created_at, updated_at, source_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         report_id, entry["norm_question"], entry["question"], entry["hit_count"],
                         entry["failure_types"], entry["category"], entry["diagnosis"],
                         json.dumps(entry["matched_paths"], ensure_ascii=False),
                         entry["suggested_group"], entry["suggested_owner"], entry["sample_answer"], entry["draft_answer"],
-                        entry["card_updated"], init_status, ts, ts,
+                        entry["card_updated"], init_status, ts, ts, json.dumps(entry["source_ids"]),
                     ),
                 )
                 if entry["category"] == "retrieved" and entry["card_updated"]:
@@ -1100,17 +1287,13 @@ class TeamKbAuditStore:
         items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         with closing(self._connect()) as conn:
-            has_questions = self._has_table(conn, "team_kb_questions")
-            has_archive = self._has_table(conn, "qa_archive")
-            if self._has_table(conn, "qa_records"):
-                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
-                q_cols = (
-                    "COALESCE(q.group_hint, '') AS group_hint, COALESCE(q.asked_at, 0) AS asked_at, COALESCE(q.error, '') AS q_error"
-                    if has_questions
-                    else "'' AS group_hint, 0 AS asked_at, '' AS q_error"
-                )
+            ownership = _SourceOwnership(conn)
+            has_questions = 'team_kb_questions' in ownership.tables
+            has_archive = 'qa_archive' in ownership.tables
+            if 'qa_records' in ownership.tables:
+                joins, columns = ownership.related('r', 'r.message_id')
                 rows = conn.execute(
-                    f"SELECT r.*, {q_cols} FROM qa_records r {q_join} "
+                    f"SELECT r.*, {columns} FROM qa_records r {joins} "
                     "WHERE r.domain = ? "
                     "  AND r.status != 'dismissed' "
                     "  AND (r.feedback = 'down' OR r.status IN ('correcting', 'imported')) "
@@ -1128,9 +1311,8 @@ class TeamKbAuditStore:
                     team_sources = parsed_sources.get("team_kb") if isinstance(parsed_sources, dict) else []
                     if not isinstance(team_sources, list):
                         team_sources = []
-                    group = str(row["group_hint"] or "").strip()
-                    if not group and team_sources and isinstance(team_sources[0], dict):
-                        group = str(team_sources[0].get("group") or "").strip()
+                    group = ownership.group(row) or UNGROUPED
+                    asker, _ = ownership.asker(row)
                     event_at = int(row["feedback_at"] or row["created_at"] or 0)
                     items.append({
                         "id": mid,
@@ -1139,6 +1321,7 @@ class TeamKbAuditStore:
                         "original_answer": str(row["answer"] or ""),
                         "sources": team_sources,
                         "group": group,
+                        "asker": asker,
                         "feedback": str(row["feedback"] or ""),
                         "feedback_user": str(row["feedback_name"] or row["feedback_user"] or ""),
                         "status": str(row["status"] or "pending"),
@@ -1148,18 +1331,15 @@ class TeamKbAuditStore:
                     })
 
             if has_questions:
-                has_qa_records = self._has_table(conn, "qa_records")
-                dismiss_clause = (
-                    "  AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND r.status = 'dismissed') "
-                    if has_qa_records else ""
-                )
+                dismiss_clause = " AND r.status IS NOT 'dismissed' " if 'qa_records' in ownership.tables else ""
+                joins, columns = ownership.related('q', 'q.question_id')
                 rows = conn.execute(
-                    "SELECT * FROM team_kb_questions "
-                    "WHERE source = 'team_kb' AND status = 'failed' "
-                    "  AND COALESCE(error, '') != 'cached_timeout' "
+                    f"SELECT q.*, {columns} FROM team_kb_questions q {joins} "
+                    "WHERE q.source = 'team_kb' AND q.status = 'failed' "
+                    "  AND COALESCE(q.error, '') != 'cached_timeout' "
                     f"{dismiss_clause}"
-                    "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ? "
-                    "ORDER BY COALESCE(NULLIF(answered_at, 0), asked_at) DESC LIMIT ?",
+                    "  AND COALESCE(NULLIF(q.answered_at, 0), q.asked_at) >= ? "
+                    "ORDER BY COALESCE(NULLIF(q.answered_at, 0), q.asked_at) DESC LIMIT ?",
                     (cutoff, cap),
                 ).fetchall()
                 for row in rows:
@@ -1179,9 +1359,8 @@ class TeamKbAuditStore:
                         sources = []
                     if not isinstance(sources, list):
                         sources = []
-                    group = str(row["group_hint"] or "").strip() if "group_hint" in row.keys() else ""
-                    if not group and sources and isinstance(sources[0], dict):
-                        group = str(sources[0].get("group") or "").strip()
+                    group = ownership.group(row) or UNGROUPED
+                    asker, _ = ownership.asker(row)
                     event_at = int(row["answered_at"] or row["asked_at"] or 0)
                     items.append({
                         "id": qid,
@@ -1190,6 +1369,7 @@ class TeamKbAuditStore:
                         "original_answer": str(row["answer"] or ""),
                         "sources": sources,
                         "group": group,
+                        "asker": asker,
                         "feedback": "",
                         "feedback_user": "",
                         "status": "archived" if archived_row else "failed",
@@ -1201,31 +1381,23 @@ class TeamKbAuditStore:
         items.sort(key=lambda it: -int(it.get("event_at") or 0))
         return items[:cap]
 
-    @staticmethod
-    def _extract_group_from_sources(raw_sources: Any, *, wrapped: bool) -> str:
-        try:
-            parsed = json.loads(raw_sources or ("{}" if wrapped else "[]"))
-        except (ValueError, TypeError):
-            return ""
-        arr = parsed.get("team_kb") if (wrapped and isinstance(parsed, dict)) else parsed
-        if isinstance(arr, list) and arr and isinstance(arr[0], dict):
-            return str(arr[0].get("group") or "").strip()
-        return ""
-
     def list_open_gaps(self, limit: int = 200) -> list[dict[str, Any]]:
         cap = max(0, min(int(limit), 1000))
         with closing(self._connect()) as conn:
             gaps = [dict(row) for row in conn.execute(
                 "SELECT 'audit' AS item_type, item_id, question, suggested_group AS 'group', created_at, "
-                "reopened_at, sample_answer AS original_answer, failure_types AS error, report_id, category, card_updated "
+                "reopened_at, sample_answer AS original_answer, failure_types AS error, report_id, category, card_updated, "
+                "suggested_group, suggested_owner, source_ids_json "
                 "FROM team_kb_audit_items WHERE status='open' ORDER BY created_at DESC, item_id DESC LIMIT ?", (cap,)
             )]
+            for gap in gaps:
+                gap['source_ids'] = json.loads(gap.pop('source_ids_json'))
             feedback = self._query_workbench_feedback(days=0, status='open', group='all', now=int(time.time()),
                                                       offset=0, limit=cap, connection=conn, for_recheck=True)
             for row in feedback['items']:
                 gaps.append({'item_type': 'feedback', 'item_id': row['id'], 'created_at': row['event_at'],
                              'reopened_at': row.get('reopened_at', 0),
-                             **{key: row[key] for key in ('question', 'group', 'original_answer', 'error')}})
+                             **{key: row[key] for key in ('question', 'group', 'asker', 'original_answer', 'error')}})
         return sorted(gaps, key=lambda g: -g['created_at'])[:cap]
 
     def mark_items_covered(self, entries: list[dict[str, Any]], *, now: Optional[int] = None) -> int:
@@ -1335,9 +1507,10 @@ class TeamKbAuditStore:
         meta_rows: list[tuple[int, str, str, str, str]] = []  # (event_at, src_table, id, status, group)
         seen_ids: set[str] = set()
         with (nullcontext(connection) if connection is not None else closing(self._connect())) as conn:
-            has_questions = self._has_table(conn, "team_kb_questions")
-            has_qa_records = self._has_table(conn, "qa_records")
-            has_archive = self._has_table(conn, "qa_archive")
+            ownership = _SourceOwnership(conn)
+            has_questions = 'team_kb_questions' in ownership.tables
+            has_qa_records = 'qa_records' in ownership.tables
+            has_archive = 'qa_archive' in ownership.tables
             archived_qids: set[str] = set()
             if has_archive:
                 archived_qids = {
@@ -1353,12 +1526,10 @@ class TeamKbAuditStore:
                     ).fetchall()
                 }
             if has_qa_records:
-                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
-                g_col = "COALESCE(q.group_hint, '') AS group_hint" if has_questions else "'' AS group_hint"
+                joins, columns = ownership.related('r', 'r.message_id')
                 rows = conn.execute(
                     f"SELECT r.message_id, r.status, COALESCE(NULLIF(r.feedback_at, 0), r.created_at) AS event_at, "
-                    f"{g_col}, r.sources_json "
-                    f"FROM qa_records r {q_join} "
+                    f"{columns} FROM qa_records r {joins} "
                     "WHERE r.domain = ? "
                     "  AND r.status != 'dismissed' "
                     "  AND (r.feedback = 'down' OR r.status IN ('correcting', 'imported')) "
@@ -1368,20 +1539,18 @@ class TeamKbAuditStore:
                 for r in rows:
                     mid = str(r["message_id"])
                     seen_ids.add(mid)
-                    grp = str(r["group_hint"] or "").strip() or self._extract_group_from_sources(r["sources_json"], wrapped=True) or "未分组"
+                    grp = ownership.group(r) or UNGROUPED
                     meta_rows.append((int(r["event_at"] or 0), "qa", mid, str(r["status"] or "pending"), grp))
             if has_questions:
-                dismiss_clause = (
-                    "  AND NOT EXISTS (SELECT 1 FROM qa_records r WHERE r.message_id = team_kb_questions.question_id AND r.status = 'dismissed') "
-                    if has_qa_records else ""
-                )
+                dismiss_clause = " AND r.status IS NOT 'dismissed' " if has_qa_records else ""
+                joins, columns = ownership.related('q', 'q.question_id')
                 rows = conn.execute(
-                    "SELECT question_id, COALESCE(NULLIF(answered_at, 0), asked_at) AS event_at, group_hint, sources_json "
-                    "FROM team_kb_questions "
-                    "WHERE source = 'team_kb' AND status = 'failed' "
-                    "  AND COALESCE(error, '') != 'cached_timeout' "
+                    f"SELECT q.question_id, COALESCE(NULLIF(q.answered_at, 0), q.asked_at) AS event_at, {columns} "
+                    f"FROM team_kb_questions q {joins} "
+                    "WHERE q.source = 'team_kb' AND q.status = 'failed' "
+                    "  AND COALESCE(q.error, '') != 'cached_timeout' "
                     f"{dismiss_clause}"
-                    "  AND COALESCE(NULLIF(answered_at, 0), asked_at) >= ?",
+                    "  AND COALESCE(NULLIF(q.answered_at, 0), q.asked_at) >= ?",
                     (cutoff,),
                 ).fetchall()
                 for r in rows:
@@ -1389,7 +1558,7 @@ class TeamKbAuditStore:
                     if qid in seen_ids:
                         continue
                     seen_ids.add(qid)
-                    grp = str(r["group_hint"] or "").strip() or self._extract_group_from_sources(r["sources_json"], wrapped=False) or "未分组"
+                    grp = ownership.group(r) or UNGROUPED
                     st_val = "archived" if qid in archived_qids else "failed"
                     meta_rows.append((int(r["event_at"] or 0), "q", qid, st_val, grp))
 
@@ -1430,12 +1599,8 @@ class TeamKbAuditStore:
             by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
             if qa_ids:
-                q_join = "LEFT JOIN team_kb_questions q ON q.question_id = r.message_id" if has_questions else ""
-                q_cols = (
-                    "COALESCE(q.group_hint, '') AS group_hint, COALESCE(q.error, '') AS q_error"
-                    if has_questions else "'' AS group_hint, '' AS q_error"
-                )
-                for row in load_rows(f"SELECT r.*, {q_cols} FROM qa_records r {q_join} WHERE r.message_id", qa_ids):
+                joins, columns = ownership.related('r', 'r.message_id')
+                for row in load_rows(f"SELECT r.*, {columns} FROM qa_records r {joins} WHERE r.message_id", qa_ids):
                     mid = str(row["message_id"])
                     try:
                         parsed_sources = json.loads(row["sources_json"] or "{}")
@@ -1444,16 +1609,14 @@ class TeamKbAuditStore:
                     team_sources = parsed_sources.get("team_kb") if isinstance(parsed_sources, dict) else []
                     if not isinstance(team_sources, list):
                         team_sources = []
-                    grp = str(row["group_hint"] or "").strip()
-                    if not grp and team_sources and isinstance(team_sources[0], dict):
-                        grp = str(team_sources[0].get("group") or "").strip()
+                    asker, _ = ownership.asker(row)
                     by_key[("qa", mid)] = {
                         "id": mid,
                         "kind": "down" if str(row["feedback"] or "") == "down" else "correcting",
                         "question": str(row["question"] or ""),
                         "original_answer": str(row["answer"] or ""),
                         "sources": team_sources,
-                        "group": grp,
+                        "asker": asker,
                         "feedback": str(row["feedback"] or ""),
                         "feedback_user": str(row["feedback_name"] or row["feedback_user"] or ""),
                         "status": str(row["status"] or "pending"),
@@ -1462,7 +1625,8 @@ class TeamKbAuditStore:
                         "event_at": int(row["feedback_at"] or row["created_at"] or 0),
                     }
             if q_ids:
-                for row in load_rows("SELECT * FROM team_kb_questions WHERE question_id", q_ids):
+                joins, columns = ownership.related('q', 'q.question_id')
+                for row in load_rows(f"SELECT q.*, {columns} FROM team_kb_questions q {joins} WHERE q.question_id", q_ids):
                     qid = str(row["question_id"])
                     try:
                         sources = json.loads(row["sources_json"] or "[]")
@@ -1470,16 +1634,14 @@ class TeamKbAuditStore:
                         sources = []
                     if not isinstance(sources, list):
                         sources = []
-                    grp = str(row["group_hint"] or "").strip() if "group_hint" in row.keys() else ""
-                    if not grp and sources and isinstance(sources[0], dict):
-                        grp = str(sources[0].get("group") or "").strip()
+                    asker, _ = ownership.asker(row)
                     by_key[("q", qid)] = {
                         "id": qid,
                         "kind": "failed",
                         "question": str(row["text"] or ""),
                         "original_answer": str(row["answer"] or ""),
                         "sources": sources,
-                        "group": grp,
+                        "asker": asker,
                         "feedback": "",
                         "feedback_user": "",
                         "status": "archived" if qid in archived_qids else "failed",
@@ -1491,11 +1653,11 @@ class TeamKbAuditStore:
             states = {r['item_id']: r for r in load_rows(
                 'SELECT * FROM team_kb_feedback_coverage WHERE item_id', qa_ids + q_ids)}
             items = []
-            for _, src, mid, effective, _ in selected:
+            for _, src, mid, effective, source_group in selected:
                 item = by_key.get((src, mid))
                 if item is None:
                     continue
-                item['status'] = effective
+                item.update(status=effective, group=source_group)
                 if mid in states:
                     fields = COVERAGE_FIELDS if effective == 'covered' else ('reopened_at', 'reopened_by')
                     item.update({key: states[mid][key] for key in fields})
@@ -1520,7 +1682,7 @@ class TeamKbAuditStore:
         )
         stamp = time.strftime("%Y%m%d", time.localtime(now))
         headers = [
-            "ID", "类型", "状态", "归属组", "反馈人", "时间", "问题",
+            "ID", "类型", "状态", "归属组", "提问人", "反馈人", "时间", "问题",
             "当时机器人原回答(原结论)", "引用来源", "失败原因", "回答模型", "覆盖原因",
         ]
         rows = []
@@ -1528,27 +1690,23 @@ class TeamKbAuditStore:
             sources = (s.get("path") or s.get("title") for s in item["sources"] if isinstance(s, dict))
             event_at = item["event_at"]
             rows.append([
-                item["id"], item["kind"], item["status"], item["group"] or "未分组", item["feedback_user"],
+                item["id"], item["kind"], item["status"], item["group"], item["asker"], item["feedback_user"],
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event_at)) if event_at else "",
                 item["question"], item["original_answer"], ", ".join(str(s) for s in sources if s),
                 item["error"], item["answer_model"], COVERAGE_LABELS.get(item.get("coverage_reason"), ""),
             ])
 
         if fmt == "md":
-            def md_cell(cell: str) -> str:
-                text = re.sub(r"([\\`*\[\]|~])", r"\\\1", escape(cell, quote=False))
-                return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
-
             day_label = f"近 {days} 天" if days else "全部时间"
             status_label = {"open": "待处理", "all": "全部状态", "archived": "已归档", "covered": "已覆盖"}[status]
-            group_label = "全部分组" if group == "all" else md_cell(group)
+            group_label = "全部分组" if group == "all" else _export_md_cell(group)
             lines = [
                 "# 知识库点踩与异常", "",
                 f"筛选范围：{day_label} · {status_label} · {group_label} · 导出 {len(rows)} / {data['total']} 条", "",
                 "| " + " | ".join(headers) + " |",
                 "| " + " | ".join(["---"] * len(headers)) + " |",
             ]
-            lines.extend("| " + " | ".join(md_cell(cell) or "-" for cell in row) + " |" for row in rows)
+            lines.extend("| " + " | ".join(_export_md_cell(cell) or "-" for cell in row) + " |" for row in rows)
             content = "\n".join(lines) + "\n"
             media_type = "text/markdown; charset=utf-8"
         else:
@@ -1556,13 +1714,7 @@ class TeamKbAuditStore:
             buf = io.StringIO(newline="")
             writer = csv.writer(buf)
             writer.writerow(headers)
-            def csv_cell(cell: str) -> str:
-                # Prevent spreadsheet apps from evaluating user-provided text as formulas.
-                if cell.startswith(("\t", "\r", "\n")) or cell.lstrip().startswith(("=", "+", "-", "@")):
-                    return "'" + cell
-                return cell
-
-            writer.writerows([csv_cell(cell) for cell in row] for row in rows)
+            writer.writerows([_export_csv_cell(cell) for cell in row] for row in rows)
             content = "\ufeff" + buf.getvalue()
             media_type = "text/csv; charset=utf-8"
 
@@ -1941,24 +2093,24 @@ class TeamKbAuditStore:
         clean_op = str(operator or "").strip()[:100] or "intranet-member"
         clean_doc = str(doc_path or "").strip()[:400]
         rec = qa_store.get_record(mid)
-        q_row = None
         with closing(self._connect()) as conn:
-            if self._has_table(conn, "team_kb_questions"):
-                q_row = conn.execute("SELECT * FROM team_kb_questions WHERE question_id = ?", (mid,)).fetchone()
-        if rec is None and q_row is None:
-            raise AuditError("feedback item not found")
-
-        orig_q = str(rec["question"] if rec else q_row["text"])
+            ownership = _SourceOwnership(conn)
+            alias, table, key = ('r', 'qa_records', 'message_id') if rec is not None else (
+                'q', 'team_kb_questions', 'question_id')
+            if table not in ownership.tables:
+                raise AuditError("feedback item not found")
+            joins, columns = ownership.related(alias, f'{alias}.{key}')
+            row = conn.execute(f'SELECT {alias}.*, {columns} FROM {table} {alias} {joins} WHERE {alias}.{key}=?',
+                               (mid,)).fetchone()
+            if row is None:
+                raise AuditError("feedback item not found")
+            source = ownership.event_fields(row)
+        q_row = row if rec is None else None
+        orig_q = str(row['question'] if rec is not None else row['text'])
         q_text = (str(canonical_question or "").strip() or orig_q)[:300]
-        inferred_group = ""
-        if clean_doc and "/" in clean_doc:
-            inferred_group = clean_doc.split("/", 1)[0].strip()
-        if not inferred_group and q_row is not None and "group_hint" in q_row.keys():
-            inferred_group = str(q_row["group_hint"] or "").strip()
-        if not inferred_group and rec is not None:
-            srcs = (rec.get("sources") or {}).get("team_kb") if isinstance(rec.get("sources"), dict) else []
-            if isinstance(srcs, list) and srcs and isinstance(srcs[0], dict):
-                inferred_group = str(srcs[0].get("group") or "").strip()
+        inferred_group = source['group']
+        source_metadata = dict(asker_id=source['asker_id'], asker_name=source['asker'],
+                               chat_id=source['chat_id'], group_hint=inferred_group)
 
         if mode == "text_archive":
             clean_ans = str(answer or "").strip()[:3000]
@@ -2018,6 +2170,7 @@ class TeamKbAuditStore:
                     status="archived",
                     domain=DOMAIN_TEAM_KB,
                     now=ts,
+                    **source_metadata,
                 )
             with closing(self._connect()) as conn, conn:
                 if clean_rev:
@@ -2064,6 +2217,7 @@ class TeamKbAuditStore:
                     status="dismissed",
                     domain=DOMAIN_TEAM_KB,
                     now=ts,
+                    **source_metadata,
                 )
             return {"id": mid, "status": "dismissed", "submitted_by": clean_op}
         raise AuditError("unknown confirm mode")
@@ -2099,12 +2253,12 @@ class TeamKbAuditStore:
                 s = report.get("summary") or {}
                 lines.append(f"模型：`{report.get('model') or '-'}` ｜ 缺失 {s.get('gap', 0)} · 补卡 {s.get('retrieved', 0)} · 残缺 {s.get('ambiguous', 0)}")
                 lines.append("")
-            lines.append("| # | 状态 | 分类 | 触发 | 建议分组 | 负责人 | 问题 | 上次原回答(原结论) | AI 诊断 | 候选回答 | 提交人 | 覆盖原因 |")
+            lines.append("| # | 状态 | 分类 | 触发 | 归属组 | 提问人 | 问题 | 上次原回答(原结论) | AI 诊断 | 候选回答 | 提交人 | 覆盖原因 |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
             for it in items:
                 row_cells = [
                     str(it["item_id"]), it["status"], it["category"], str(it["hit_count"]),
-                    it["suggested_group"] or "-", it["suggested_owner"] or "-",
+                    _export_md_cell(it["suggested_group"] or UNGROUPED), _export_md_cell(it["suggested_owner"]) or "-",
                     it["question"].replace("|", "/").replace("\n", " "),
                     (it.get("sample_answer") or "-").replace("|", "/").replace("\n", " "),
                     it["diagnosis"].replace("|", "/").replace("\n", " "),
@@ -2117,13 +2271,13 @@ class TeamKbAuditStore:
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow([
-            "ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "建议分组", "建议负责人",
+            "ID", "报告批次", "状态", "分类", "触发次数", "故障类型", "归属组", "提问人",
             "问题", "原回答(原结论)", "AI诊断", "命中文档", "候选回答", "提交人", "提交方式", "关联审核ID", "覆盖原因",
         ])
         for it in items:
             writer.writerow([
                 it["item_id"], it["report_id"], it["status"], it["category"], it["hit_count"],
-                it["failure_types"], it["suggested_group"], it["suggested_owner"],
+                it["failure_types"], _export_csv_cell(it["suggested_group"] or UNGROUPED), _export_csv_cell(it["suggested_owner"]),
                 it["question"], it.get("sample_answer") or "", it["diagnosis"], ", ".join(it["matched_paths"]),
                 it["draft_answer"], it["submitted_by"], it["submitted_mode"], it["review_id"],
                 COVERAGE_LABELS.get(it["coverage_reason"], ""),
@@ -2144,6 +2298,7 @@ class TeamKbAuditStore:
             "category": row["category"],
             "diagnosis": row["diagnosis"],
             "matched_paths": json.loads(row["matched_paths_json"] or "[]"),
+            "source_ids": json.loads(row["source_ids_json"]),
             "suggested_group": row["suggested_group"],
             "suggested_owner": row["suggested_owner"],
             "sample_answer": str(row["sample_answer"] or "") if "sample_answer" in keys else "",

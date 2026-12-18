@@ -674,7 +674,8 @@
               '<span class="badge ' + esc(it.kind) + '">' + esc(kindLabel) + '</span>' +
               '<span class="badge ' + esc(it.status) + '">' + esc(statusLabel) + '</span>' +
               '<span class="badge">归属组：' + esc((it.group || '').trim() || '未分组') + '</span>' +
-              (it.feedback_user ? '<span class="badge">反馈人：' + esc(it.feedback_user) + '</span>' : '') +
+              (it.asker ? '<span class="badge">提问人：' + esc(it.asker) + '</span>' : '') +
+              (it.feedback_user && it.feedback_user !== it.asker ? '<span class="badge">点踩人：' + esc(it.feedback_user) + '</span>' : '') +
               '<span class="badge">' + esc(fmtTime(it.event_at)) + '</span>' +
             '</div></div>' +
             '<div class="item-q">' + esc(it.question) + '</div>' +
@@ -747,7 +748,7 @@
               '<span class="badge ' + esc(st) + '">' + esc(st === 'covered' ? '已覆盖' : st === 'open' ? '待处理' : (st === 'reviewing' ? '审核中' : (st === 'dismissed' ? '已忽略' : '已确认'))) + '</span>' +
               '<span class="badge ' + esc(it.category || 'gap') + '">' + esc(it.category === 'retrieved' ? (it.card_updated ? '已召回 · 已补卡' : '已召回') : (it.category === 'irrelevant' ? '无关/问错群' : '知识缺口')) + '</span>' +
               '<span class="badge">归属组：' + esc(grp) + '</span>' +
-              (it.suggested_owner ? '<span class="badge">建议对接：' + esc(it.suggested_owner) + '</span>' : '') +
+              (it.suggested_owner ? '<span class="badge">提问人：' + esc(it.suggested_owner) + '</span>' : '') +
               '<span class="badge">触发 ' + esc(it.hit_count || 1) + ' 次 · ' + esc(it.failure_types || '') + '</span>' +
             '</div></div>' +
             '<div class="item-q">' + esc(it.question) + '</div>' +

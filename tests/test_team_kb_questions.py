@@ -94,11 +94,13 @@ def test_question_scope_migration_keeps_existing_claim_packets(tmp_path):
     store.initialize()
     store.initialize()
     assert store.claim(now=11) == [{"id": "om_old", "text": "old", "asked_at": 10, "references": []}]
-    assert store.get("om_old")["scope"] == ""
-    assert store.ask("om_new", "oc_group", "new", now=12, scope="scope-one", thread_id="omt_topic", user_id="ou_a")
+    assert store.get("om_old")["scope"] == store.get("om_old")["user_name"] == ""
+    assert store.ask("om_new", "oc_group", "new", now=12, scope="scope-one", thread_id="omt_topic",
+                     user_id="ou_a", user_name="张三")
     assert not store.ask("om_new", "oc_group", "duplicate", now=13, scope="scope-two")
     assert store.claim(now=14) == [{"id": "om_new", "text": "new", "asked_at": 12, "references": [], "scope": "scope-one"}]
     assert store.get("om_new")["thread_id"] == "omt_topic"
+    assert store.get("om_new")["user_name"] == "张三"
 
 
 def _scope_event(message_id, *, chat_id="oc_group", sender="ou_a", **metadata):
@@ -367,10 +369,21 @@ async def test_reviewed_answers_are_reused_or_sent_along_and_new_answers_go_to_r
                                  category="知识库", keywords="浮桥, 谁测, 测试人", scripts="", catalog_digest="",
                                  operator="me", domain="team_kb")
 
-    store.create_if_new("om_1", "evt_1", "oc_1", "ou_1", "浮桥之前是谁测的？", now=1000)
+    from src.execution_report import ExecutionReportStore
+
+    reports = ExecutionReportStore(tmp_path / "db.sqlite3")
+    reports.initialize()
+    reports.set_wiki_group_hints({"oc_1": "来源组"})
+    processor._report_store = reports
+    store.create_if_new("om_1", "evt_1", "oc_1", "ou_1", "浮桥之前是谁测的？", chat_type="group", now=1000)
+    store.set_user_name("om_1", "原提问人")
+    processor._member_names["ou_1"] = "缓存姓名"
     await processor.process_one("om_1")
     assert feishu.replies == [("om_1", "📒 组内知识库（已审核答案，问答 #{}）\n\n唐黎艳测的".format(kb_id))]
-    assert questions.claim() == [] and qa_store.get_record("om_1")["status"] == "reused"
+    reused = qa_store.get_record("om_1")
+    assert questions.claim() == [] and reused["status"] == "reused"
+    assert tuple(reused[key] for key in ("asker_id", "asker_name", "chat_id", "group_hint")) == (
+        "ou_1", "原提问人", "oc_1", "来源组")
 
     store.create_if_new("om_2", "evt_2", "oc_1", "ou_1", "浮桥是谁测的", now=1000)
     await processor.process_one("om_2")
@@ -407,7 +420,14 @@ async def test_team_kb_answers_go_out_as_feedback_cards_and_votes_reach_the_reco
     processor, store, _, qa_store = _qa_processor(tmp_path, questions)
     feishu = CardFeishu()
     processor._feishu_client = feishu
-    store.create_if_new("om_1", "evt_1", "oc_1", "ou_1", "浮桥之前是谁测的", now=1000)
+    from src.execution_report import ExecutionReportStore
+
+    reports = ExecutionReportStore(tmp_path / "db.sqlite3")
+    reports.initialize()
+    reports.set_wiki_group_hints({"oc_1": "来源组"})
+    processor._report_store = reports
+    store.create_if_new("om_1", "evt_1", "oc_1", "ou_1", "浮桥之前是谁测的", chat_type="group", now=1000)
+    processor._member_names["ou_1"] = "张三"
     await processor.process_one("om_1")
     questions.claim()
     answer = parse_answer(ANSWER)
@@ -417,6 +437,9 @@ async def test_team_kb_answers_go_out_as_feedback_cards_and_votes_reach_the_reco
     assert card["elements"][0]["text"]["content"] == "浮桥建造需要同盟（浮桥 用例集 · 金阳）。\n\n来源：浮桥 用例集（赛季组 · 金阳）"
     assert card["elements"][2]["actions"][1]["value"] == {"action": "qa_feedback", "request_message_id": "om_1", "vote": "down"}
     assert processor.record_qa_feedback("om_1", "down", "ou_9") and qa_store.get_record("om_1")["feedback"] == "down"
+    record = qa_store.get_record("om_1")
+    assert tuple(record[key] for key in ("asker_id", "asker_name", "chat_id", "group_hint", "feedback_user")) == (
+        "ou_1", "张三", "oc_1", "来源组", "ou_9")
     assert not processor.record_qa_feedback("om_unknown", "down", "ou_9")
 
     await processor.deliver_team_kb_answer(questions.get("om_1"), UNAVAILABLE_REPLY, kind="team_kb_unavailable")
@@ -444,3 +467,41 @@ async def test_team_kb_question_passes_group_hint_through_claim(tmp_path):
     claimed = {item["id"]: item for item in questions.claim(now=1002)}
     assert claimed["om_b1"]["group_hint"] == "战斗组"
     assert "group_hint" not in claimed["om_g1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_name", [False, True])
+async def test_failed_question_keeps_requester_and_group(tmp_path, monkeypatch, late_name):
+    import asyncio
+    from src.execution_report import ExecutionReportStore
+
+    questions = _store(tmp_path)
+    processor, jobs, _, qa = _qa_processor(tmp_path, questions)
+    reports = ExecutionReportStore(tmp_path / "db.sqlite3")
+    reports.initialize()
+    reports.set_wiki_group_hints({"oc_group": "来源组"})
+    processor._report_store = reports
+    jobs.create_if_new("om_failed", "evt", "oc_group", "ou_asker", "问题 浮桥怎么建", chat_type="group")
+    if not late_name:
+        qa.record("old", "历史问题", "回答", sources={}, model="", elapsed_ms=0)
+        qa.set_feedback("old", "up", user_id="ou_asker", user_name="张三")
+    else:
+        release_lookup = asyncio.Event()
+
+        async def members(chat_id):
+            assert chat_id == "oc_group"
+            await release_lookup.wait()
+            return {"ou_asker": "张三"}
+
+        monkeypatch.setattr(processor._feishu_client, "list_chat_member_names", members, raising=False)
+    await asyncio.wait_for(processor.process_one("om_failed"), timeout=2)
+    if late_name:
+        assert questions.get("om_failed")["user_name"] == ""
+        release_lookup.set()
+        await processor.wait_for_background()
+    questions.claim()
+    answer = parse_answer({**ANSWER, "ok": False, "partial": True, "error": "timeout"})
+    failed = questions.finish("om_failed", answer)
+    assert failed["status"] == "failed"
+    assert tuple(failed[key] for key in ("user_id", "user_name", "chat_id", "group_hint")) == (
+        "ou_asker", "张三", "oc_group", "来源组")

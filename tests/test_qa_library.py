@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import pytest
 
@@ -62,6 +63,32 @@ def _store(tmp_path):
     store = QaStore(tmp_path / "db.sqlite3")
     store.initialize()
     return store
+
+
+def test_record_ownership_columns_migrate_and_preserve_existing_callers(tmp_path):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as conn:
+        conn.executescript("""
+            CREATE TABLE qa_records (
+                message_id TEXT PRIMARY KEY, question TEXT NOT NULL, answer TEXT NOT NULL,
+                sources_json TEXT NOT NULL DEFAULT '{}', answer_model TEXT NOT NULL DEFAULT '',
+                answer_ms INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+                reviewed_at INTEGER
+            );
+            INSERT INTO qa_records (message_id, question, answer, status, created_at)
+            VALUES ('old', '旧问题', '旧回答', 'pending', 100);
+        """)
+    store = QaStore(database)
+    store.initialize()
+    store.initialize()
+    metadata = ("asker_id", "asker_name", "chat_id", "group_hint")
+    assert tuple(store.get_record("old")[field] for field in metadata) == ("", "", "", "")
+    store.record("new", "新问题", "新回答", sources={}, model="", elapsed_ms=0, domain="team_kb",
+                 asker_id="ou_asker", asker_name="张三", chat_id="oc_group", group_hint="来源组")
+    store.set_feedback("new", "down", user_id="ou_voter", user_name="李四")
+    row = store.get_record("new")
+    assert tuple(row[field] for field in metadata) == ("ou_asker", "张三", "oc_group", "来源组")
+    assert row["feedback_name"] == "李四"
 
 
 def test_record_revision_archive_and_fix_lifecycle(tmp_path):

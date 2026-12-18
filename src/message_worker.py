@@ -1368,6 +1368,10 @@ class MessageJobProcessor:
             self._append_conversation_log(job, "team_kb_unavailable", reply, generation=generation)
             return
         question = question.strip()
+        asker_name = await self._team_kb_asker_name(job.user_id, getattr(job, "user_name", ""))
+        group_hint = ""
+        if job.chat_type == "group" and self._report_store is not None:
+            group_hint = self._report_store.wiki_group_hints().get(job.chat_id, "")
         exact, similar = self._qa_service.team_kb_lookup(question)
         if exact is not None:  # the reviewer's archived answer for exactly this question: no AI, no Worker round trip
             reply = "📒 组内知识库（已审核答案，问答 #{}）\n\n{}".format(exact["archive_id"], exact["answer"])
@@ -1377,7 +1381,9 @@ class MessageJobProcessor:
             if self._config.runtime.role != "gateway":
                 self._remember_exchange(job, reply)
             self._record_team_kb_qa(job.message_id, question, exact["answer"], sources={"archives": [exact["archive_id"]]},
-                                    model="", elapsed_ms=0, status=QA_REUSED)
+                                    model="", elapsed_ms=0, status=QA_REUSED, asker_id=job.user_id,
+                                    asker_name=asker_name or self._member_names.get(job.user_id, ""),
+                                    chat_id=job.chat_id, group_hint=group_hint)
             self._append_conversation_log(job, "team_kb", reply, generation=generation)
             return
         references = [{"id": item["archive_id"], "question": item["canonical_question"], "answer": item["answer"],
@@ -1385,17 +1391,13 @@ class MessageJobProcessor:
         request_scope: dict[str, Any] = {}
         if self._config.runtime.role == "gateway":
             request_scope = {
-                "chat_type": job.chat_type,
-                "user_id": job.user_id,
                 "thread_id": job.thread_id,
                 "root_id": job.root_id,
                 "scope": job.scope,
             }
-            if job.chat_type == "group" and self._report_store is not None:
-                hint = self._report_store.wiki_group_hints().get(job.chat_id, "")
-                if hint:
-                    request_scope["group_hint"] = hint
-        self._team_kb_questions.ask(message_id, job.chat_id, question, references=references, **request_scope)
+        self._team_kb_questions.ask(message_id, job.chat_id, question, references=references,
+                                    chat_type=job.chat_type, user_id=job.user_id, user_name=asker_name,
+                                    group_hint=group_hint, **request_scope)
         # The Gateway queue's part is done; a restart must not ask again (the answer is delivered by message id).
         self._store.mark_done(message_id)
         logger.warning("team kb question queued message_id=%s chars=%s references=%s",
@@ -1416,7 +1418,12 @@ class MessageJobProcessor:
                                      fallback=reply)
         else:
             await self._feishu_client.reply_text(message_id, reply)
+        job = self._store.get(message_id)
         if answer is not None and answer.get("ok"):
+            asker_id = question.get("user_id") or getattr(job, "user_id", "")
+            asker_name = await self._team_kb_asker_name(
+                asker_id, question.get("user_name") or getattr(job, "user_name", ""),
+            )
             asked, answered = int(question.get("asked_at") or 0), int(question.get("answered_at") or 0)
             qa_status = QA_REUSED if answer.get("model") == "qa-archive" else QA_PENDING
             self._record_team_kb_qa(
@@ -1425,8 +1432,10 @@ class MessageJobProcessor:
                 model=answer.get("model", ""), elapsed_ms=max(0, answered - asked) * 1000 if asked else 0,
                 status=qa_status,
                 round_timings=answer.get("round_timings") or (),
+                asker_id=asker_id, asker_name=asker_name,
+                chat_id=question.get("chat_id") or getattr(job, "chat_id", ""),
+                group_hint=question.get("group_hint") or "",
             )
-        job = self._store.get(message_id)
         if job is None:
             return
         # The Team KB service owns Gateway history. Don't mix it into legacy chat history.
@@ -1465,14 +1474,16 @@ class MessageJobProcessor:
 
     def _record_team_kb_qa(self, message_id: str, question: str, answer: str, *, sources: dict[str, Any], model: str,
                            elapsed_ms: int, status: str = QA_PENDING,
-                           round_timings: tuple[dict[str, Any], ...] | list[dict[str, Any]] = ()) -> None:
+                           round_timings: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+                           asker_id: str = "", asker_name: str = "", chat_id: str = "", group_hint: str = "") -> None:
         """Put a team-kb answer on the review page (问答) so a wrong one can be corrected and archived."""
         store = self._qa_service.store
         if store is None:
             return
         try:
             store.record(message_id, question, answer, sources=sources, model=model, elapsed_ms=elapsed_ms,
-                         status=status, domain=DOMAIN_TEAM_KB, round_timings=round_timings)
+                         status=status, domain=DOMAIN_TEAM_KB, round_timings=round_timings,
+                         asker_id=asker_id, asker_name=asker_name, chat_id=chat_id, group_hint=group_hint)
         except Exception:  # noqa: BLE001 - review bookkeeping must never affect the reply
             logger.warning("team kb qa record not stored message_id=%s", message_id, exc_info=True)
 
@@ -1714,6 +1725,21 @@ class MessageJobProcessor:
                 self._member_lookup_at.popitem(last=False)
             return self._member_names.get(open_id, "")
 
+    async def _team_kb_asker_name(self, user_id: str, known_name: str = "") -> str:
+        name = (known_name or "").strip() or self._member_names.get(user_id, "")
+        store = self._qa_service.store
+        if name or not user_id or store is None:
+            return name
+        try:
+            # Group member API calls run in the background. A busy history lookup must not hold up the queue either.
+            name = await asyncio.wait_for(asyncio.to_thread(store.lookup_user_name, user_id), timeout=0.1)
+        except TimeoutError:
+            name = ""
+        except Exception:  # noqa: BLE001 - best-effort display data
+            logger.warning("team kb asker name lookup failed", exc_info=True)
+            name = ""
+        return self._member_names.get(user_id, "") or name
+
     async def _remember_requester_name(self, job: Any) -> None:
         """Record who asked, for the review page. Never blocks or fails the request."""
         if not job.user_id or job.chat_type != "group" or not callable(getattr(self._store, "set_user_name", None)):
@@ -1723,6 +1749,10 @@ class MessageJobProcessor:
             return
         try:
             self._store.set_user_name(job.message_id, name)
+            if self._team_kb_questions is not None:
+                self._team_kb_questions.fill_user_name(job.message_id, name)
+            if self._qa_service.store is not None:
+                self._qa_service.store.fill_asker_name(job.message_id, name)
         except Exception:  # noqa: BLE001
             logger.warning("requester name not stored message_id=%s", job.message_id, exc_info=True)
 

@@ -146,7 +146,7 @@ class TeamKbQuestionStore:
                 conn.execute("ALTER TABLE team_kb_questions ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'")
             if "source" not in columns:
                 conn.execute("ALTER TABLE team_kb_questions ADD COLUMN source TEXT NOT NULL DEFAULT 'team_kb'")
-            for column in ("chat_type", "user_id", "thread_id", "root_id", "scope", "group_hint"):
+            for column in ("chat_type", "user_id", "thread_id", "root_id", "scope", "group_hint", "user_name"):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE team_kb_questions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_questions_source_status ON team_kb_questions (source, status, asked_at)")
@@ -155,7 +155,7 @@ class TeamKbQuestionStore:
     def ask(self, question_id: str, chat_id: str, text: str, now: Optional[int] = None, *,
             references: Optional[list[dict[str, Any]]] = None, source: str = "team_kb",
             chat_type: str = "", user_id: str = "", thread_id: str = "", root_id: str = "",
-            scope: str | None = None, group_hint: str = "") -> bool:
+            scope: str | None = None, group_hint: str = "", user_name: str = "") -> bool:
         """Queue a question (keyed by the Feishu message id, so a re-processed message is not asked twice).
 
         ``references`` are reviewed answers (``{id, question, answer}``) the team-kb answer must prefer.
@@ -169,13 +169,19 @@ class TeamKbQuestionStore:
         with self._connect() as conn:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO team_kb_questions (question_id, chat_id, text, status, asked_at, "
-                "references_json, source, chat_type, user_id, thread_id, root_id, scope, group_hint) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "references_json, source, chat_type, user_id, thread_id, root_id, scope, group_hint, user_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (question_id, chat_id, text[:MAX_QUESTION_CHARS], QUESTION_PENDING, timestamp,
-                 json.dumps(refs, ensure_ascii=False), source, chat_type, user_id, thread_id, root_id, scope or "", hint),
+                 json.dumps(refs, ensure_ascii=False), source, chat_type, user_id, thread_id, root_id, scope or "", hint,
+                 str(user_name or "").strip()),
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def fill_user_name(self, question_id: str, user_name: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE team_kb_questions SET user_name = ? WHERE question_id = ? AND user_name = ''",
+                         (user_name, question_id))
 
     def claim(self, limit: int = 5, now: Optional[int] = None, *, source: str = "team_kb",
               max_age: Optional[int] = None) -> list[dict[str, Any]]:

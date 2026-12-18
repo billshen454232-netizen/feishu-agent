@@ -155,6 +155,9 @@ class QaStore:
                                        ("round_timings_json", "TEXT NOT NULL DEFAULT '[]'")):
                 if not self._has_columns(conn, "qa_records", (column,)):
                     conn.execute("ALTER TABLE qa_records ADD COLUMN {} {}".format(column, definition))
+            for column in ("asker_id", "asker_name", "chat_id", "group_hint"):
+                if not self._has_columns(conn, "qa_records", (column,)):
+                    conn.execute(f"ALTER TABLE qa_records ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     # records ----------------------------------------------------------------
@@ -172,13 +175,18 @@ class QaStore:
         domain: str = DOMAIN_SCRIPT,
         round_timings: Iterable[dict[str, Any]] = (),
         now: int | None = None,
+        asker_id: str = "",
+        asker_name: str = "",
+        chat_id: str = "",
+        group_hint: str = "",
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO qa_records
-                    (message_id, question, answer, sources_json, answer_model, answer_ms, status, created_at, domain, round_timings_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (message_id, question, answer, sources_json, answer_model, answer_ms, status, created_at, domain,
+                     round_timings_json, asker_id, asker_name, chat_id, group_hint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message_id,
@@ -191,9 +199,15 @@ class QaStore:
                     _now(now),
                     domain if domain in DOMAINS else DOMAIN_SCRIPT,
                     json.dumps(list(round_timings), ensure_ascii=False),
+                    asker_id, asker_name, chat_id, group_hint,
                 ),
             )
             conn.commit()
+
+    def fill_asker_name(self, message_id: str, asker_name: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE qa_records SET asker_name = ? WHERE message_id = ? AND domain = ? AND asker_name = ''",
+                         (asker_name, message_id, DOMAIN_TEAM_KB))
 
     def get_record(self, message_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:

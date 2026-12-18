@@ -51,6 +51,7 @@ class MessageJob:
     thread_id: str = ""
     root_id: str = ""
     scope: str = ""
+    user_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,7 @@ class MessageJobStore:
                 SELECT message_id, event_id, chat_id, chat_type, user_id, text,
                        status, attempts, created_at, updated_at, last_error,
                        plan_json, confirmation_message_id, confirmation_token, confirmation_method,
-                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope
+                       include_execution_logs, route_region, worker_id, worker_leased_at, thread_id, root_id, scope, user_name
                 FROM message_jobs
                 WHERE message_id = ?
                 """,
@@ -820,4 +821,5 @@ class MessageJobStore:
             thread_id=row["thread_id"],
             root_id=row["root_id"],
             scope=row["scope"],
+            user_name=str(row["user_name"] or "") if "user_name" in row.keys() else "",
         )

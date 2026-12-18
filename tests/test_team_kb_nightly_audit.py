@@ -150,7 +150,7 @@ def test_gateway_audit_queue_report_and_admin_workflow(monkeypatch, tmp_path):
         qstore.claim(now=now - 19)
         qstore.finish("om_fail_real", {"ok": False, "text": "", "sources": [], "model": "", "error": "timeout"}, now=now - 10)
 
-        # Cached repeat failure is excluded from raw queue (tracked via hit_count on JKS).
+        # Cached failures retain their own source identity for nightly counts.
         qstore.ask("om_fail_cached", "oc_1", "超长表尾行规则", now=now - 8)
         qstore.claim(now=now - 7)
         qstore.finish("om_fail_cached", {"ok": False, "text": "cached", "sources": [], "model": "qa-failure-cache", "error": "cached_timeout"}, now=now - 6)
@@ -159,7 +159,7 @@ def test_gateway_audit_queue_report_and_admin_workflow(monkeypatch, tmp_path):
         qa_store.set_feedback("om_down", "down", user_id="ou_1", now=now - 4)
 
         qdata = client.get("/internal/team-kb/nightly-queue", headers=headers).json()
-        assert {it["id"] for it in qdata["items"]} == {"om_fail_real", "om_down"}
+        assert {it["id"] for it in qdata["items"]} == {"om_fail_real", "om_fail_cached", "om_down"}
 
         posted = client.post("/internal/team-kb/nightly-report", headers=headers, json={
             "report_id": "audit-test-1",
@@ -237,7 +237,7 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
         pi_nightly_audit={"enabled": True, "hour": 20, "minute": 0, "lookback_hours": 24, "max_clusters": 20, "models": []},
     )
 
-    # Record daytime cached timeout so we verify clustering folds hit_count & nightly audit clears it.
+    # Cache lifetime is unchanged; report counts come from Gateway events.
     kb.qa_vectors.record_fast("网页端充值黄金怎么赠送", {"ok": False, "text": "", "sources": [], "model": "", "error": "timeout"}, "70:100", now=1000)
     kb.qa_vectors.lookup("网页端充值黄金怎么赠送", kb_version="70:100", feature_times={}, now=1100)  # hit_count=1 -> total=2
 
@@ -256,6 +256,8 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
                 "draft_answer": "在网页充值中心，额外赠送 1.7%–2% 黄金。",
                 "card_keywords": ["网页充值返利", "web加赠"],
                 "card_questions": ["网页端充值黄金怎么赠送"],
+                "suggested_group": "AI猜测组",
+                "suggested_owner": "AI猜测人",
             }, ensure_ascii=False), "deepseek-v4.1-flash"
         return json.dumps({
             "category": "gap",
@@ -290,8 +292,14 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
                 "window_end": 2000,
                 "run_requested": False,
                 "items": [
-                    {"kind": "failed", "id": "om_1", "question": "网页端充值黄金怎么赠送", "answer": "", "error": "timeout"},
-                    {"kind": "down", "id": "om_2", "question": "网页端充值黄金怎么赠送", "answer": "答错了", "error": "feedback:down"},
+                    {"kind": "failed", "id": "om_1", "question": "网页端充值黄金怎么赠送", "error": "timeout",
+                     "group": "A组", "asker": "张三", "asker_id": "ou_a", "timestamp": 200},
+                    {"kind": "down", "id": "om_2", "question": "网页端充值黄金怎么赠送", "answer": "答错了",
+                     "group": "A组", "asker": "李四", "asker_id": "ou_b", "timestamp": 250},
+                    {"kind": "failed", "id": "om_cached", "question": "网页端充值黄金怎么赠送？", "error": "cached_timeout",
+                     "group": "A组", "asker": "张三", "asker_id": "ou_a", "timestamp": 300},
+                    {"kind": "failed", "id": "om_other_group", "question": "网页端充值黄金怎么赠送", "error": "timeout",
+                     "group": "B组", "asker": "王五", "timestamp": 400},
                     {"kind": "failed", "id": "om_3", "question": "新未知机制怎么触发", "answer": "", "error": "timeout"},
                 ],
             }
@@ -311,12 +319,16 @@ def test_nightly_prescan_clustering_card_boost_and_schedule(monkeypatch, tmp_pat
     saved = nightly_audit.run_once(kb, fake_gw, now=ts_2001)
     assert saved is not None and len(posted_reports) == 1
     assert [m['item_id'] for m in marks] == [42, *map(str, range(20))]
-    items_by_q = {it["question"]: it for it in posted_reports[0]["items"]}
-    assert items_by_q["网页端充值黄金怎么赠送"]["hit_count"] == 3  # 2 cached failures + 1 down
-    assert items_by_q["网页端充值黄金怎么赠送"]["category"] == "retrieved"
-    assert items_by_q["网页端充值黄金怎么赠送"]["sample_answer"] == "答错了"
-    assert items_by_q["网页端充值黄金怎么赠送"]["card_updated"] is True
-    assert items_by_q["新未知机制怎么触发"]["category"] == "gap"
+    items = {it["suggested_group"]: it for it in posted_reports[0]["items"]}
+    assert items["A组"]["hit_count"] == 3
+    assert items["A组"]["category"] == "retrieved"
+    assert items["A组"]["sample_answer"] == "答错了"
+    assert items["A组"]["card_updated"] is True
+    assert items["A组"]["suggested_owner"] == "张三、李四"
+    assert items["A组"]["source_ids"] == ["om_1", "om_2", "om_cached"]
+    assert items["B组"]["suggested_owner"] == "王五" and items["B组"]["hit_count"] == 1
+    assert items["B组"]["source_ids"] == ["om_other_group"]
+    assert items[""]["category"] == "gap"
 
     # Card was created/enriched cleanly for prose doc with boosted keywords & questions.
     card_text = (kb_root / "cards" / "SDK组" / "网页支付迭代.md").read_text(encoding="utf-8")
@@ -516,14 +528,12 @@ def test_audit_export_group_cards_and_review_lifecycle(monkeypatch, tmp_path):
         assert fb['doc_path'] == '赛季组/金阳/中兴活动.md' and fb['submit_mode'] == 'upload_doc'
 
 
-def test_intranet_audit_confirm_endpoints_and_group_normalization(monkeypatch, tmp_path):
+def test_intranet_audit_confirm_endpoints(monkeypatch, tmp_path):
     import base64
     import http.cookiejar
     import threading
     import urllib.error
     import urllib.request
-
-    assert nightly_audit._normalize_suggested_group("国服", ["系统组", "赛季组", "战斗组", "SDK组"]) == "赛季组"
 
     config_path = tmp_path / "gateway-config.json"
     db_path = tmp_path / "jobs.sqlite3"
@@ -679,7 +689,8 @@ def test_export_workbench_feedback_matches_list_filters_and_order(monkeypatch, t
         if sources is None:
             sources = [{"group": grp, "title": "文档"}] if grp else []
         qa.record(mid, text, answer, sources={"team_kb": sources}, model="model-qa",
-                  elapsed_ms=1, domain=DOMAIN_TEAM_KB, now=at - 1, status=status)
+                  elapsed_ms=1, domain=DOMAIN_TEAM_KB, now=at - 1, status=status,
+                  group_hint=grp, asker_name="原提问人乙")
         assert qa.set_feedback(mid, "down", user_id="ou_export", user_name="反馈人甲", now=at)
 
     def fail(mid, at, *, error):
@@ -714,7 +725,7 @@ def test_export_workbench_feedback_matches_list_filters_and_order(monkeypatch, t
     assert rows[0]["类型"] == "failed" and rows[0]["失败原因"] == "timeout"
     assert rows[0]["回答模型"] == "model-failed" and rows[0]["当时机器人原回答(原结论)"] == ""
     assert rows[1] == {
-        "ID": "target-z", "类型": "down", "状态": "pending", "归属组": group, "反馈人": "反馈人甲",
+        "ID": "target-z", "类型": "down", "状态": "pending", "归属组": group, "提问人": "原提问人乙", "反馈人": "反馈人甲",
         "时间": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 100)),
         "问题": question, "当时机器人原回答(原结论)": original,
         "引用来源": '系统组/手册, "A".md, 备用来源', "失败原因": "", "回答模型": "model-qa", "覆盖原因": "",
@@ -1131,6 +1142,60 @@ def test_admin_review_toggle_syncs_to_jks_and_allows_direct_upload(monkeypatch, 
         assert admin.put("/api/team-kb/reviews/settings", headers=adm_hdr, json={"require_review": True}).status_code == 200
         sync.sync_once()
         assert kb.require_review is True
+
+
+def test_feedback_and_nightly_queue_derive_group_and_asker_from_origin(tmp_path):
+    from src.message_jobs import MessageJobStore
+
+    db = tmp_path / "origin.sqlite3"
+    qa, questions, audit, reports, jobs = (
+        QaStore(db), TeamKbQuestionStore(db), TeamKbAuditStore(db), ExecutionReportStore(db), MessageJobStore(db))
+    for store in (qa, questions, audit, reports, jobs):
+        store.initialize()
+    reports.set_wiki_group_hints({"oc_mapped": "映射组", "oc_private": "错误映射"})
+    sources = [{"group": "文档组", "title": "引用资料"}]
+    jobs.create_if_new("mapped", "evt_mapped", "oc_mapped", "ou_job", "群聊问题", chat_type="group", now=100)
+    jobs.set_user_name("mapped", "当前消息姓名")
+    jobs.create_if_new("private", "evt_private", "oc_private", "ou_known", "私聊问题", chat_type="p2p", now=100)
+    jobs.create_if_new("historical", "evt_history", "oc_else", "ou_known", "历史问题", chat_type="group", now=90)
+    jobs.set_user_name("historical", "历史姓名")
+
+    for mid, identity in (
+        ("mapped", {}), ("private", {}), ("hint", dict(group_hint="QA 来源组", asker_name="QA 提问人")),
+        ("no_map", dict(chat_id="oc_unknown")), ("unknown_name", dict(asker_id="ou_unknown")),
+    ):
+        qa.record(mid, "问答问题", "回答", sources={"team_kb": sources}, model="", elapsed_ms=0,
+                  domain=DOMAIN_TEAM_KB, now=101, **identity)
+        qa.set_feedback(mid, "down", user_id="ou_voter", user_name="点踩操作人", now=102)
+    questions.ask("hint", "oc_mapped", "有快照的问题", group_hint="问题表来源组", user_name="问题表姓名", now=100)
+    questions.ask("failed", "oc_unknown", "失败问题", user_id="ou_known", now=100)
+    questions.ask("failed_hint", "oc_mapped", "另一失败", group_hint="问题表来源组", user_name="问题表姓名", now=100)
+    questions.claim(now=101)
+    for mid in ("failed", "failed_hint"):
+        questions.finish(mid, {"ok": False, "text": "", "sources": sources, "model": "", "error": "timeout"}, now=103)
+
+    expected = {
+        "mapped": ("映射组", "当前消息姓名"), "private": ("未分组", "历史姓名"),
+        "hint": ("QA 来源组", "QA 提问人"), "no_map": ("未分组", "点踩操作人"),
+        "unknown_name": ("未分组", "ou_unknown"), "failed": ("未分组", "历史姓名"),
+        "failed_hint": ("问题表来源组", "问题表姓名"),
+    }
+    page = audit.workbench_feedback_page()
+    assert page["group_counts"] == {"映射组": 1, "未分组": 4, "QA 来源组": 1, "问题表来源组": 1}
+    for items in (page["items"], audit.recent_feedback_and_failures()):
+        assert {row["id"]: (row["group"], row["asker"]) for row in items} == expected
+        assert next(row for row in items if row["id"] == "private")["feedback_user"] == "点踩操作人"
+    assert audit.workbench_feedback_page(group="文档组")["total"] == 0
+    for fmt in ("csv", "md"):
+        content = audit.export_workbench_feedback(fmt=fmt, group="映射组")["content"]
+        assert all(value in content for value in ("归属组", "提问人", "当前消息姓名", "点踩操作人"))
+        assert "历史姓名" not in content
+    events = {row["id"]: row for row in audit.collect_nightly_queue(since_ts=100, now=105)["items"]}
+    assert {mid: (row["group"] or "未分组", row["asker"]) for mid, row in events.items()} == expected
+    assert (events["mapped"]["chat_id"], events["mapped"]["asker_id"]) == ("oc_mapped", "ou_job")
+    reports.set_wiki_group_hints({"oc_mapped": "新映射组"})
+    assert audit.workbench_feedback_page(group="新映射组")["total"] == 1
+    assert audit.workbench_feedback_page(group="问题表来源组")["total"] == 1
 
 
 def test_qa_feedback_recovers_user_name_from_db_after_restart(tmp_path):

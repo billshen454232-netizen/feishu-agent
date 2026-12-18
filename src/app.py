@@ -132,6 +132,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     team_kb_questions = TeamKbQuestionStore(config.job_queue.database_path)
     team_kb_questions.initialize()
     team_kb_audit = TeamKbAuditStore(config.job_queue.database_path)
+    # Ownership backfill reads the job, QA, question and group-mapping tables initialized above.
     team_kb_audit.initialize()
     team_kb_model_broker = _TeamKbModelBroker() if config.runtime.role == "gateway" else None
     hint_path = Path(config.job_queue.database_path).with_name('catalog_recall_hints.db')

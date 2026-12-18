@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from audit_ownership import summarize_askers
 import build_site
 import cards
 import gap_coverage
@@ -36,9 +37,7 @@ AUDIT_SYSTEM_PROMPT = """你是游戏测试组知识库的夜间质量巡检员�
   "matched_paths": ["仅填写能直接回答该问题的候选文档 path；没有就填 []"],
   "draft_answer": "仅当 category=retrieved 时填写，严格依据片段写出简洁可直接回复的中文答案（<=280字）；否则填 \"\"",
   "card_keywords": ["仅当 category=retrieved 时补充 2-6 个用户口语同义词/模块关键词，提升卡片检索权重；否则填 []"],
-  "card_questions": ["仅当 category=retrieved 时补充 1-2 个典型用户问法；否则填 []"],
-  "suggested_group": "仅当 category=gap 时猜测最可能负责的组别，未知填 \"\"",
-  "suggested_owner": "仅当 category=gap 时猜测或留空 \"\""
+  "card_questions": ["仅当 category=retrieved 时补充 1-2 个典型用户问法；否则填 []"]
 }
 规则：
 1. 只有在候选片段里确实能找到可核实答案时，才把 category 设为 "retrieved" 并填 matched_paths。
@@ -61,78 +60,39 @@ def select_audit_models(ai: Optional[cards.CardAI]) -> list[dict]:
     return sorted(list(ai.models), key=lambda m: int(m.get("priority", 0)))
 
 
-def cluster_questions(
-    raw_items: list[dict[str, Any]],
-    qa_vectors: Optional[qa_vector_store.QaVectorStore] = None,
-    failure_hits: Optional[dict[str, int]] = None,
-    qa_index: Optional[qa.QAIndex] = None,
-) -> list[dict[str, Any]]:
-    """Merge repeated failed/thumbs-down questions and fold daytime cached timeout hit counts."""
-    failure_hits = dict(failure_hits or {})
-    clusters: list[dict[str, Any]] = []
-    vectors_ready = qa_vectors is not None and qa_vectors.embedding is not None
-
-    texts = []
-    valid_items = []
+def cluster_questions(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge repeated triggers by actual source group and normalized question."""
+    clusters = {}
     for item in raw_items:
-        q = normalize.mask_text(str(item.get("question") or "").strip())[:500]
-        if not q:
+        question = normalize.mask_text(str(item.get("question") or "").strip())[:500]
+        norm_question = qa_vector_store.normalize_question(question)
+        if not norm_question:
             continue
-        valid_items.append((item, q))
-        texts.append(q)
+        group = str(item.get("group") or "").strip()
+        cluster = clusters.setdefault((group, norm_question), {
+            "norm_question": norm_question,
+            "question": question,
+            "suggested_group": group,
+            "sample_answer": "",
+            "events": [],
+        })
+        if not cluster["sample_answer"] and item.get("answer"):
+            cluster["sample_answer"] = str(item["answer"])[:1500]
+        cluster["events"].append(item)
 
-    vecs: list[Optional[tuple[float, ...]]] = (
-        qa_vectors._embed_many(texts) if vectors_ready and texts else [None] * len(texts)
-    )
-
-    for (item, q), vec in zip(valid_items, vecs):
-        norm_q = qa_vector_store.normalize_question(q)
-        if not norm_q:
-            continue
-        kind = str(item.get("kind") or "failed")
-        matched = None
-        for c in clusters:
-            if c["norm_question"] == norm_q:
-                matched = c
-                break
-            if vec is not None and c["vector"] is not None:
-                score = qa_vector_store._cosine(vec, c["vector"])
-                if score >= qa_vector_store.SEMANTIC_THRESHOLD:
-                    if qa_vector_store._entities_compatible(q, c["question"], "", qa_index=qa_index):
-                        matched = c
-                        break
-        if matched is None:
-            matched = {
-                "norm_question": norm_q,
-                "question": q,
-                "vector": vec,
-                "raw_failed": 0,
-                "raw_down": 0,
-                "sample_answer": str(item.get("answer") or "")[:1500],
-                "norms": {norm_q},
-            }
-            clusters.append(matched)
-        elif not matched["sample_answer"] and item.get("answer"):
-            matched["sample_answer"] = str(item.get("answer") or "")[:1500]
-        matched["norms"].add(norm_q)
-        if kind == "down":
-            matched["raw_down"] += 1
-        else:
-            matched["raw_failed"] += 1
-
-    for c in clusters:
-        cached_total = sum(failure_hits.get(nq, 0) for nq in c["norms"])
-        failed_hits = max(c["raw_failed"], cached_total) if c["raw_failed"] else cached_total
-        c["hit_count"] = max(1, failed_hits + c["raw_down"])
+    for cluster in clusters.values():
+        events = cluster.pop("events")
+        down = sum(event.get("kind") == "down" for event in events)
+        failed = len(events) - down
         tags = []
-        if c["raw_failed"] or cached_total:
-            tags.append(f"超时/失败 {failed_hits}")
-        if c["raw_down"]:
-            tags.append(f"点踩 {c['raw_down']}")
-        c["failure_types"] = " / ".join(tags) or "异常"
-
-    clusters.sort(key=lambda c: (-c["hit_count"], c["question"]))
-    return clusters
+        if failed:
+            tags.append(f"超时/失败 {failed}")
+        if down:
+            tags.append(f"点踩 {down}")
+        cluster.update(hit_count=len(events), failure_types=" / ".join(tags),
+                       suggested_owner=summarize_askers(events),
+                       source_ids=list(dict.fromkeys(str(event["id"]) for event in events if event.get("id"))))
+    return sorted(clusters.values(), key=lambda c: (-c["hit_count"], c["question"], c["suggested_group"]))
 
 
 def full_text_prescan(
@@ -252,14 +212,6 @@ def _parse_audit_json(raw_text: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _normalize_suggested_group(group: str, active_groups: Optional[list[str]] = None) -> str:
-    value = str(group or "").strip()[:60]
-    active = [str(g).strip() for g in (active_groups or []) if str(g).strip()]
-    if value == "国服" and active and "国服" not in active and "赛季组" in active:
-        return "赛季组"
-    return value
-
-
 def _is_wrong_group_ops_command(question: str) -> bool:
     text = str(question or "").strip()
     if not text:
@@ -271,7 +223,6 @@ def triage_cluster(
     cluster: dict[str, Any],
     evidence: list[dict[str, Any]],
     audit_ai: Optional[cards.CardAI],
-    active_groups: Optional[list[str]] = None,
 ) -> tuple[dict[str, Any], str]:
     """Classify one cluster and draft answer/card keywords using cheap/free model."""
     if _is_wrong_group_ops_command(cluster.get("question", "")):
@@ -282,8 +233,6 @@ def triage_cluster(
             "draft_answer": "",
             "card_keywords": [],
             "card_questions": [],
-            "suggested_group": "",
-            "suggested_owner": "",
         }, ""
     valid_paths = {doc["path"] for doc in evidence}
     if not evidence:
@@ -294,8 +243,6 @@ def triage_cluster(
             "draft_answer": "",
             "card_keywords": [],
             "card_questions": [],
-            "suggested_group": "",
-            "suggested_owner": "",
         }, ""
 
     if audit_ai is None:
@@ -306,8 +253,7 @@ def triage_cluster(
             "draft_answer": "",
             "card_keywords": [],
             "card_questions": [],
-            "suggested_group": _normalize_suggested_group(evidence[0].get("group", ""), active_groups),
-            "suggested_owner": evidence[0].get("owner", ""),
+
         }, ""
 
     ev_lines = []
@@ -315,12 +261,10 @@ def triage_cluster(
         ev_lines.append(f"[path: {doc['path']}] 标题: {doc['title']}（{doc['group']} · {doc['owner'] or '—'}）")
         for s in doc["snippets"]:
             ev_lines.append(f"  L{s['line']}: {s['text']}")
-    groups_hint = f"可选组别：{', '.join(active_groups)}\n" if active_groups else ""
     user_prompt = (
         f"问题：{cluster['question']}\n"
         f"历史异常类型：{cluster['failure_types']}\n"
         f"上次返回：{cluster.get('sample_answer') or '（无）'}\n"
-        f"{groups_hint}\n"
         f"全库扫描候选原文：\n" + "\n".join(ev_lines)
     )
     raw, used_model = audit_ai.complete(AUDIT_SYSTEM_PROMPT, user_prompt, max_tokens=700)
@@ -336,7 +280,6 @@ def triage_cluster(
         draft_answer = ""
     keywords = [str(k).strip()[:40] for k in (parsed.get("card_keywords") or []) if str(k).strip()][:8]
     questions = [str(q).strip()[:120] for q in (parsed.get("card_questions") or []) if str(q).strip()][:3]
-    raw_group = parsed.get("suggested_group") or (evidence[0].get("group", "") if category == "gap" else "")
     return {
         "category": category,
         "diagnosis": normalize.mask_text(str(parsed.get("diagnosis") or "").strip())[:500] or "已完成夜间复核。",
@@ -344,8 +287,6 @@ def triage_cluster(
         "draft_answer": draft_answer,
         "card_keywords": keywords,
         "card_questions": questions,
-        "suggested_group": _normalize_suggested_group(str(raw_group or ""), active_groups),
-        "suggested_owner": str(parsed.get("suggested_owner") or "")[:60],
     }, used_model
 
 
@@ -523,15 +464,8 @@ def run_once(
 
     raw_items = list(queue_data.get("items") or [])
     qa_vectors = getattr(kb, "qa_vectors", None)
-    failure_hits = qa_vectors.failure_hit_counts() if qa_vectors is not None else {}
     max_clusters = int(cfg.get("max_clusters", 30))
-
-    clusters = cluster_questions(
-        raw_items,
-        qa_vectors=qa_vectors,
-        failure_hits=failure_hits,
-        qa_index=getattr(kb.index, "qa", None),
-    )[:max_clusters]
+    clusters = cluster_questions(raw_items)[:max_clusters]
 
     model_pool = select_audit_models(ai)
     audit_ai = cards.CardAI(model_pool, timeout=45.0) if model_pool else None
@@ -539,12 +473,10 @@ def run_once(
     if tools is None and ai is not None and getattr(ai, "pi_embedding", None):
         tools = kb.wiki_tools(wiki_tools.Embeddings.from_config(ai.pi_embedding))
 
-    active_groups = [str(g).strip() for g in (kb.groups() if hasattr(kb, "groups") else []) if str(g).strip()]
-
     def process_cluster(cluster: dict[str, Any]) -> tuple[dict[str, Any], str]:
         evidence = full_text_prescan(cluster["question"], kb, tools)
         try:
-            verdict, model_used = triage_cluster(cluster, evidence, audit_ai, active_groups=active_groups)
+            verdict, model_used = triage_cluster(cluster, evidence, audit_ai)
         except cards.CardError as exc:
             logger.warning("nightly audit cluster failed q=%s err=%s", cluster["question"][:60], exc)
             verdict = {
@@ -554,11 +486,9 @@ def run_once(
                 "draft_answer": "",
                 "card_keywords": [],
                 "card_questions": [cluster["question"]],
-                "suggested_group": _normalize_suggested_group(evidence[0].get("group", "") if evidence else "", active_groups),
-                "suggested_owner": "",
             }
             model_used = ""
-        return {**cluster, **verdict}, model_used
+        return {**verdict, **cluster}, model_used
 
     if len(clusters) > 1:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="team-kb-audit") as pool:
@@ -591,6 +521,7 @@ def run_once(
                 "matched_paths": item["matched_paths"],
                 "suggested_group": item["suggested_group"],
                 "suggested_owner": item["suggested_owner"],
+                "source_ids": item["source_ids"],
                 "sample_answer": normalize.mask_text(str(item.get("sample_answer") or ""))[:1500],
                 "draft_answer": item["draft_answer"],
                 "card_updated": card_updated,
