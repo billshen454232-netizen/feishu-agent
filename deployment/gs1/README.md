@@ -15,7 +15,9 @@
 
 机器人侧当前唯一执行合同仍是 [../../config/muliu_script_catalog.md](../../config/muliu_script_catalog.md)。该合同通过 Gateway 和 Worker 校验；Worker 向 Task 89 发送的 payload 只有 `path + args`。
 
-国服 Weekly、DEV、QA GVG 拓扑入口的候选源文件是 [gvg_topology.py](../../knowledge/scripts/gvg_topology.py)。部署到国服 GS-1 的 `/home/serverGeneralScript/gvg_topology.py` 后，先验证 Task 89 的只读查询以及启停预检对业务执行边界的拦截，再验收实际启停。该入口依赖同机的木流拓扑代码和 `qa_env_all_machine.txt`。升级上游脚本后重新验收预检与确认后的计划核对。
+**总清单含两地同号中心的合同，禁止直接下发。** 分别运行 `python tools/generate_runner_manifest.py --region cn --output cn.json` 和 `python tools/generate_runner_manifest.py --region overseas --output overseas.json`，加 `--check` 校验各自文件。按部署地固定 dispatcher 白名单，国服拒绝 `starttime 4` 和 `overseas_devgvg`，海外拒绝国服拓扑 scope。海外保留当地 `starttime` 与 `config.ini`，勿用国服脚本覆盖。验证海外任务入口、机器清单覆盖和 `hk_qa_gvg_zone` 模式。先查时、查拓扑并预检，核对停服级联清单（历史含 5202），起服仅恢复中心 4。
+
+国服 Weekly、DEV、QA 及海外 DEV GVG 拓扑入口的候选源文件是 [gvg_topology.py](../../knowledge/scripts/gvg_topology.py)。分别部署到对应 GS-1 的 `/home/serverGeneralScript/gvg_topology.py` 后，先验证 Task 89 的只读查询以及启停预检对业务执行边界的拦截，再验收实际启停。该入口依赖同机的木流拓扑代码和 `qa_env_all_machine.txt`。升级上游脚本后重新验收预检与确认后的计划核对。
 
 ## 2. runner manifest 的准确边界
 

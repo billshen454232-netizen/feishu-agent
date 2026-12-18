@@ -1,4 +1,4 @@
-"""Inspect and conditionally update Weekly game-server GVG configuration."""
+"""Inspect and conditionally update game-server GVG configuration within one scope."""
 from __future__ import annotations
 
 import hashlib
@@ -12,16 +12,21 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .server_environments import ServerEnvironments
+from .server_environments import GVG_SCOPES, ServerEnvironments
 from .utils.time_text import BEIJING
 
 GVG_QUERY_PATH = "/home/serverGeneralScript/_bot/gvg_connection"
 WEEKLY_GVG_SCOPE = "weeklygvg"
+OVERSEAS_GVG_SCOPE = "overseas_devgvg"
+CONNECTION_ENVIRONMENTS = {WEEKLY_GVG_SCOPE: "weekly", OVERSEAS_GVG_SCOPE: "dev"}
+GVG_CHANGE_PREVIEWS = {"preview-keep", "preview-restore", "preview-connect", "preview-disconnect"}
 GVG_CONFIG_PATH = "/data/app/etc/nslg_game.lua"
 GVG_CHANGE_ID_PATTERN = r"[0-9a-f]{16}"
 _SERVER_ID = re.compile(r"[0-9]{3,8}")
-_KEEP_REQUEST = re.compile(r"(?:国服\s*)?Weekly\s*GVG\s*(?:只|仅)保留\s*([0-9]{3,8})\s*(?:服)?(?:的)?(?:GVG\s*)?连接配置[。！!]?", re.I)
-_RESTORE_REQUEST = re.compile(r"恢复\s*(?:国服\s*)?(?:Weekly\s*)?GVG\s*变更单\s*(" + GVG_CHANGE_ID_PATTERN + r")[。！!]?", re.I)
+_CLUSTER = r"(?:(?:国服\s*)?Weekly\s*GVG|海外\s*(?:DEV\s*GVG(?:\s*4(?!\d))?|GVG\s*4)|overseas_devgvg)"
+_KEEP_REQUEST = re.compile(_CLUSTER + r"\s*(?:只|仅)保留\s*([0-9]{3,8})\s*(?:服)?(?:的)?(?:GVG\s*)?连接配置[。！!]?", re.I)
+_SWITCH_REQUEST = re.compile(_CLUSTER + r"\s*(连接|断开)\s*([0-9]{3,8})\s*服?[。！!]?", re.I)
+_RESTORE_REQUEST = re.compile(r"恢复\s*(?:" + _CLUSTER + r"|(?:国服\s*)?GVG)\s*变更单\s*(" + GVG_CHANGE_ID_PATTERN + r")[。！!]?", re.I)
 _FIELD = re.compile(r"\bNSLG_GVGZONENUM\b")
 _ASSIGNMENT = re.compile(r"[ \t]*NSLG_GVGZONENUM[ \t]*=[ \t]*([0-9]{1,8}|nil|false)[ \t]*;?[ \t]*")
 # The deployment file uses literal assignments. Do not interpret commented or quoted examples as settings.
@@ -41,38 +46,48 @@ class WeeklyGvgScope:
     cluster: int
     game_servers: tuple[str, ...]
 
-    @classmethod
-    def load(cls, path: str | Path) -> WeeklyGvgScope:
-        try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise GvgQueryError("国服 Weekly GVG 资产配置不可用。") from exc
-        return cls.from_data(raw)
+    name: str = WEEKLY_GVG_SCOPE
+
+    @property
+    def label(self) -> str:
+        return GVG_SCOPES[self.name][2]
+
+    @property
+    def route_region(self) -> str:
+        return GVG_SCOPES[self.name][0]
 
     @classmethod
-    def from_data(cls, raw: Any) -> WeeklyGvgScope:
-        try:
-            assets = ServerEnvironments.from_data(raw)
-            entry = raw["gvg_clusters"][WEEKLY_GVG_SCOPE]
-            cluster, nodes = entry["number"], entry["nodes"]
-            if (entry["region"] != "cn" or entry["game_environment"] != "weekly" or type(cluster) is not int
-                    or not 1 <= cluster <= 99_999_999 or not isinstance(nodes, list) or not nodes
-                    or any(not isinstance(node, str) or not re.fullmatch(r"[0-9]{3,8}", node) for node in nodes)):
-                raise ValueError("invalid Weekly GVG mapping")
-            weekly = assets.regions["cn"]["environments"]["weekly"]
-            servers = tuple(sorted(set(weekly) - set(nodes), key=int))
-            if not servers:
-                raise ValueError("Weekly game servers missing")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise GvgQueryError("国服 Weekly GVG 资产配置不可用。") from exc
-        return cls(cluster, servers)
+    def load(cls, path: str | Path, name: str = WEEKLY_GVG_SCOPE) -> WeeklyGvgScope:
+        return cls.from_assets(ServerEnvironments.load(path), name)
+
+    @classmethod
+    def from_data(cls, raw: Any, name: str = WEEKLY_GVG_SCOPE) -> WeeklyGvgScope:
+        return cls.from_assets(ServerEnvironments.from_data(raw), name)
+
+    @classmethod
+    def from_assets(cls, assets: ServerEnvironments, name: str) -> WeeklyGvgScope:
+        entry = assets.gvg_clusters.get(name)
+        if not entry or name not in CONNECTION_ENVIRONMENTS or entry.game_environment != CONNECTION_ENVIRONMENTS[name]:
+            raise GvgQueryError("GVG 资产或游戏服环境未正确登记。")
+        members = {server for key in entry.regions
+                   for server in assets.regions[key]["environments"][entry.game_environment]}
+        for other in assets.gvg_clusters.values():
+            if other.route_region == entry.route_region:
+                members.difference_update(other.nodes)
+                members.discard(other.primary_node)
+        if not members or assets.route_region_for_server_ids(tuple(members)) != entry.route_region:
+            raise GvgQueryError("GVG 普通游戏服范围不可用。")
+        return cls(entry.number, tuple(sorted(members, key=int)), name)
 
 
-def change_request(text: str) -> tuple[str, str] | None:
+def change_request(text: str) -> tuple[str, str, str] | None:
+    name = OVERSEAS_GVG_SCOPE if "海外" in text or OVERSEAS_GVG_SCOPE in text.lower() else WEEKLY_GVG_SCOPE
     if match := _KEEP_REQUEST.fullmatch(text.strip()):
-        return "preview-keep", match[1]
+        return "preview-keep", name, match[1]
+    if match := _SWITCH_REQUEST.fullmatch(text.strip()):
+        return ("preview-connect" if match[1] == "连接" else "preview-disconnect"), name, match[2]
     if match := _RESTORE_REQUEST.fullmatch(text.strip()):
-        return "preview-restore", match[1].lower()
+        return "preview-restore", name, match[1].lower()
     return None
 
 
@@ -112,9 +127,9 @@ def list_weekly_gvg(scope: WeeklyGvgScope, read_config: Callable[[str], str]) ->
     unknown = [server for server, value in values.items() if value == "未知"]
     members = [server for server, value in values.items() if value == str(scope.cluster)]
     if len(unknown) == len(values):
-        raise GvgQueryError("国服 Weekly 游戏服的 GVG 配置均无法核实。")
+        raise GvgQueryError(f"{scope.label} 游戏服的 GVG 配置均无法核实。")
     return "\n".join([
-        f"配置指向国服 Weekly GVG {scope.cluster} 的游戏服：{'、'.join(members) or '已核实的服中无记录'}",
+        f"配置指向{scope.label} GVG {scope.cluster} 的游戏服：{'、'.join(members) or '已核实的服中无记录'}",
         f"核对范围：{len(values)} 台登记的普通游戏服，已核实 {len(values) - len(unknown)} 台",
         *(f"{server} 服：{value}" for server, value in values.items()),
         f"查询时间：{datetime.now(BEIJING):%Y-%m-%d %H:%M:%S}（北京时间）",
@@ -151,11 +166,11 @@ def change_id(message_id: str) -> str:
     return hashlib.sha256(message_id.encode()).hexdigest()[:16]
 
 
-def parse_preview(log: str, message_id: str) -> tuple[str, int, list[str]]:
+def parse_preview(log: str, message_id: str, scope: str = WEEKLY_GVG_SCOPE) -> tuple[str, int, list[str]]:
     try:
         data = json.loads(log)
         identifier, cluster, targets = data["id"], data["cluster"], data["targets"]
-        if (identifier != change_id(message_id) or type(cluster) is not int or not 1 <= cluster <= 99_999_999
+        if (data.get("scope", WEEKLY_GVG_SCOPE) != scope or identifier != change_id(message_id) or type(cluster) is not int or not 1 <= cluster <= 99_999_999
                 or not isinstance(targets, list) or len(targets) > 20
                 or any(not isinstance(server, str) or not _SERVER_ID.fullmatch(server) for server in targets)
                 or len(set(targets)) != len(targets)):
@@ -212,6 +227,12 @@ class WeeklyGvgChange:
         self.identifier = change_id(message_id)
 
     def _files(self, mode: str, argument: str) -> dict[str, GvgConfigFile]:
+        if mode not in GVG_CHANGE_PREVIEWS or (mode != "preview-restore" and argument not in self.scope.game_servers):
+            raise GvgQueryError("操作或目标不在当前 GVG 普通游戏服范围。")
+        if mode in {"preview-connect", "preview-disconnect"}:
+            config = self.client.gvg_config_file(argument)
+            desired = str(self.scope.cluster) if mode == "preview-connect" else "nil"
+            return {} if configured_zone(config.content) == desired else {argument: config}
         if mode == "preview-keep":
             with ThreadPoolExecutor(max_workers=3) as pool:
                 files = dict(zip(self.scope.game_servers, pool.map(self.client.gvg_config_file, self.scope.game_servers)))
@@ -221,11 +242,12 @@ class WeeklyGvgChange:
                 raise GvgQueryError("以下服的 GVG 配置无法核实：" + "、".join(unknown))
             cluster = str(self.scope.cluster)
             if zones.get(argument) != cluster:
-                raise GvgQueryError(f"保留服必须是配置指向 GVG {cluster} 的 Weekly 普通游戏服。")
+                raise GvgQueryError(f"保留服必须是配置指向 GVG {cluster} 的 {self.scope.label} 普通游戏服。")
             return {server: files[server] for server, value in zones.items() if value == cluster and server != argument}
 
         original = self.store.get(argument)
-        if original["mode"] != "preview-keep" or original["cluster"] != self.scope.cluster:
+        if (original["mode"] not in {"preview-keep", "preview-disconnect"} or original["cluster"] != self.scope.cluster
+                or original.get("scope", WEEKLY_GVG_SCOPE) != self.scope.name):
             raise GvgQueryError("该变更单不属于当前 GVG 的连接关闭操作。")
         if any(item["state"] in {"unknown", "restore_unknown"} for item in original["items"].values()):
             raise GvgQueryError("原变更单有结果待核对的服，请先确认实际配置。")
@@ -234,7 +256,7 @@ class WeeklyGvgChange:
             if item["state"] != "written":
                 continue
             if server not in self.scope.game_servers:
-                raise GvgQueryError(f"{server} 服已不在当前 Weekly 普通游戏服范围。")
+                raise GvgQueryError(f"{server} 服已不在当前 {self.scope.label} 普通游戏服范围。")
             config = self.client.gvg_config_file(server)
             if (config.machine_id, config.sha256) != (item["machine_id"], item["after"]):
                 raise GvgQueryError(f"{server} 服的配置已变化，无法按原变更单恢复。")
@@ -250,24 +272,25 @@ class WeeklyGvgChange:
         if len(files) > 20:
             raise GvgQueryError("变更范围超过 20 台游戏服。")
         cluster = str(self.scope.cluster)
-        old, new = (cluster, "nil") if mode == "preview-keep" else ("nil", cluster)
+        old, new = (cluster, "nil") if mode in {"preview-keep", "preview-disconnect"} else ("nil", cluster)
         for config in files.values():
             config.with_zone(old, new)
             self._check_stopped(config.server_id, "preview")
         if files:
             self.store.put(self.identifier, {
-                "mode": mode, "argument": argument, "cluster": self.scope.cluster, "old": old, "new": new,
+                "scope": self.scope.name, "mode": mode, "argument": argument, "cluster": self.scope.cluster, "old": old, "new": new,
                 "items": {server: {"machine_id": config.machine_id, "before": config.sha256, "state": "pending"}
                           for server, config in files.items()},
             })
-        return json.dumps({"id": self.identifier, "cluster": self.scope.cluster, "targets": list(files)})
+        return json.dumps({"id": self.identifier, "scope": self.scope.name, "cluster": self.scope.cluster, "targets": list(files)})
 
     def apply(self, identifier: str, targets: list[str]) -> tuple[str, str, bool]:
         if identifier != self.identifier:
             raise GvgQueryError("变更单与当前确认请求不匹配。")
         snapshot = self.store.get(identifier)
         items = snapshot["items"]
-        if targets != list(items) or snapshot["cluster"] != self.scope.cluster:
+        if (targets != list(items) or snapshot["cluster"] != self.scope.cluster
+                or snapshot.get("scope", WEEKLY_GVG_SCOPE) != self.scope.name):
             raise GvgQueryError("确认名单和预检范围不一致，请重新发起。")
         files = self._files(snapshot["mode"], snapshot["argument"])
         if list(files) != targets:

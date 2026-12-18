@@ -10,7 +10,7 @@ from .muliu_script_catalog import BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_G
 from .environment_snapshot import EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .gvg_topology import GVG_TOPOLOGY_PATH
-from .server_environments import ServerEnvironments, ServerEnvironmentsError
+from .server_environments import GVG_SCOPES, ServerEnvironments, ServerEnvironmentsError
 
 
 RouteRegion = Literal["cn", "overseas"]
@@ -51,28 +51,39 @@ class MuliuPlanRouteResolver:
         self._call_contracts = call_contracts
         self.source = source
 
-    def weekly_scope(self) -> WeeklyGvgScope:
-        if self.source:
-            return WeeklyGvgScope.from_data(self.source.current().data())
-        return WeeklyGvgScope.load(self._server_environments_path)
+    def assets(self) -> ServerEnvironments:
+        return self.source.current().assets if self.source else ServerEnvironments.load(self._server_environments_path)
+
+    def weekly_scope(self, name: str = "weeklygvg") -> WeeklyGvgScope:
+        return WeeklyGvgScope.from_assets(self.assets(), name)
 
     def resolve(self, plan: MuliuPlan) -> MuliuRouteSnapshot:
         try:
             self._call_contracts.validate(plan)
             if any(step.path == GVG_TOPOLOGY_PATH for step in plan.steps):
-                return MuliuRouteSnapshot.from_region("cn")
+                name = plan.steps[0].args[1]
+                if name not in GVG_SCOPES:
+                    raise ValueError("未知 GVG 拓扑范围")
+                region = GVG_SCOPES[name][0]
+                if region == "overseas" and name not in self.assets().gvg_clusters:
+                    raise ValueError("海外 GVG 尚未登记")
+                if plan.route_scope not in (None, region):
+                    raise ValueError("GVG 拓扑与路由不一致")
+                return MuliuRouteSnapshot.from_region(region)
             backends = {self._call_contracts.backend_for(step) for step in plan.steps}
-            if backends == {BACKEND_GVG_QUERY}:
-                if len(plan.steps) != 1 or plan.route_scope != "cn" or not self._call_contracts.is_read_only(plan):
-                    raise ValueError("GVG 配置查询必须是国服的单步只读计划")
-                return MuliuRouteSnapshot.from_region("cn")
-            if backends == {BACKEND_GVG_CHANGE}:
-                scope = self.weekly_scope()
-                targets = self._call_contracts.extract_server_ids(plan)
-                if (len(plan.steps) != 1 or len(set(targets)) != len(targets)
-                        or not set(targets).issubset(scope.game_servers)):
-                    raise ValueError("GVG 配置变更仅允许一次操作国服 Weekly 普通游戏服")
-                return MuliuRouteSnapshot.from_region("cn")
+            if backends & {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:
+                if len(plan.steps) != 1:
+                    raise ValueError("GVG 配置操作必须单独发起")
+                mode, name, *_ = plan.steps[0].args
+                scope = self.weekly_scope(name)
+                if backends == {BACKEND_GVG_QUERY} and (
+                        plan.route_scope != scope.route_region or not self._call_contracts.is_read_only(plan)):
+                    raise ValueError("GVG 查询路由或只读合同不匹配")
+                if mode not in {"list", "preview-restore"}:
+                    targets = self._call_contracts.extract_server_ids(plan)
+                    if len(set(targets)) != len(targets) or not set(targets).issubset(scope.game_servers):
+                        raise ValueError(f"仅允许操作{scope.label} 普通游戏服")
+                return MuliuRouteSnapshot.from_region(scope.route_region)
             if BACKEND_GMT_TAB in backends and len(plan.steps) != 1:
                 raise ValueError("GMT 页签修改必须单独发起")
             if backends not in ({""}, {BACKEND_GMT_TAB}):
@@ -83,7 +94,7 @@ class MuliuPlanRouteResolver:
             if plan.route_scope is not None:
                 return MuliuRouteSnapshot.from_region(plan.route_scope)
 
-            environments = self.source.current().assets if self.source else ServerEnvironments.load(self._server_environments_path)
+            environments = self.assets()
             server_ids = self._call_contracts.extract_server_ids(plan)
             region = environments.route_region_for_server_ids(server_ids)
         except (ServerEnvironmentsError, ValueError) as exc:

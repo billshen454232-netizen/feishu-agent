@@ -342,6 +342,50 @@
       "risk": "write"
     },
     {
+      "name": "check-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": [
+        "4"
+      ],
+      "variables": {},
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
+      "name": "reset-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": [
+        "4",
+        "ctime",
+        "--backup",
+        "yes"
+      ],
+      "variables": {},
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
+      "name": "set-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": [
+        "4",
+        "{timestamp}",
+        "--backup",
+        "yes"
+      ],
+      "variables": {
+        "timestamp": "[0-9]{9,12}"
+      },
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
       "name": "check-start-time",
       "path": "/home/serverGeneralScript/starttime",
       "args": [
@@ -725,6 +769,55 @@
       "variables": {
         "operation": "stop|start",
         "scope": "weeklygvg|devgvg|qagvg",
+        "signature": "[a-f0-9]{64}"
+      },
+      "runner": [
+        "python3.7"
+      ],
+      "risk": "write"
+    },
+    {
+      "name": "list-overseas-gvg-connections",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": [
+        "list",
+        "{scope}"
+      ],
+      "variables": {
+        "scope": "overseas_devgvg"
+      },
+      "runner": [
+        "python3.7"
+      ],
+      "risk": "read"
+    },
+    {
+      "name": "preview-overseas-gvg-topology",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": [
+        "{preview_mode}",
+        "{scope}"
+      ],
+      "variables": {
+        "preview_mode": "preview-stop|preview-start|preview-start-after-stop",
+        "scope": "overseas_devgvg"
+      },
+      "runner": [
+        "python3.7"
+      ],
+      "risk": "read"
+    },
+    {
+      "name": "apply-overseas-gvg-topology",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": [
+        "{operation}",
+        "{scope}",
+        "{signature}"
+      ],
+      "variables": {
+        "operation": "stop|start",
+        "scope": "overseas_devgvg",
         "signature": "[a-f0-9]{64}"
       },
       "runner": [

@@ -20,6 +20,7 @@ def render_environment_mapping_section(environments: ServerEnvironments) -> str:
         "",
     ]
     lines.extend(f"- `{mapping.name}`：`{','.join(mapping.server_ids)}`" for mapping in mappings)
+    lines.extend(f"- {line}" for line in environments.gvg_context_lines())
     overseas_dev = next((mapping for mapping in mappings if mapping.key == "overseas_dev"), None)
     if overseas_dev is None:
         raise HotfixCatalogSyncError("环境注册表缺少海外所有DEV环境")

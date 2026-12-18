@@ -188,7 +188,7 @@ OPS_CONFIG_HTML = r"""<!doctype html>
           <button type="button" id="add-region" class="edit-only" hidden>添加区域</button>
         </div>
         <div id="environment-raw" hidden>
-          <p class="hint">这里包含完整环境配置，包括别名、分组和 GVG 拓扑。预览和保存会拒绝不支持的字段。</p>
+          <p class="hint">GVG 用 region 或同路由的 regions 数组登记。海外 DEV 中心 4 共用 hmt、global、kr、vn，可省略 primary_node 并设 nodes 为 []。请勿将中心号填入普通服。</p>
           <label><span>完整环境 JSON</span><textarea id="environment-json" class="mono" rows="16" spellcheck="false" readonly></textarea></label>
         </div>
       </section>

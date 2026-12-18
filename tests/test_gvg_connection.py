@@ -242,7 +242,11 @@ def test_gvg_change_stops_after_one_unknown_submission(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_gateway_gvg_preview_freezes_targets_in_confirmation(tmp_path):
+@pytest.mark.parametrize('name,region,request_text,kept,targets', [
+    ('weeklygvg', 'cn', '国服 Weekly GVG 只保留 2016 的连接配置', '2016', ['2005', '2010', '2015', '2020']),
+    ('overseas_devgvg', 'overseas', '海外 DEV GVG 只保留 5000 的连接配置', '5000', ['5001', '5500', '6000', '7001']),
+])
+async def test_gateway_gvg_preview_freezes_targets_in_confirmation(tmp_path, name, region, request_text, kept, targets):
     class Feishu(FakeFeishuClient):
         async def reply_card(self, message_id, card):
             self.replies.append((message_id, card))
@@ -256,7 +260,7 @@ async def test_gateway_gvg_preview_freezes_targets_in_confirmation(tmp_path):
     store.initialize()
     message_id = "om_keep"
     store.create_if_new(message_id, "event", "oc_group", "ou_requester",
-                        "国服 Weekly GVG 只保留 2016 的连接配置", chat_type="group")
+                        request_text, chat_type="group")
     feishu = Feishu()
     processor = MessageJobProcessor(
         config, store, ConversationStore(4), FakeAIClient(), feishu,
@@ -270,19 +274,25 @@ async def test_gateway_gvg_preview_freezes_targets_in_confirmation(tmp_path):
     from src.muliu_plan import parse_plan
 
     plan = parse_plan(job.plan_json)
-    assert plan.steps[0].args == ["preview-keep", "weeklygvg", "2016"]
-    targets = ["2005", "2010", "2015", "2020"]
+    assert plan.steps[0].args == ["preview-keep", name, kept]
+    assert plan.route_scope == job.route_region == region
     done = store.complete_worker_job(message_id, "test-worker", status="done")
-    await processor.present_gvg_preview(done, plan, json.dumps({"id": change_id(message_id), "cluster": 4, "targets": targets}))
+    preview = {"id": change_id(message_id), "cluster": 4, "targets": targets}
+    if region == 'overseas':
+        preview['scope'] = name  # Legacy Weekly previews had no scope field.
+    await processor.present_gvg_preview(done, plan, json.dumps(preview))
     pending = store.get(message_id)
     assert pending.status == "awaiting_confirmation" and pending.user_id == "ou_requester"
-    assert parse_plan(pending.plan_json).steps[0].args == ["apply", "weeklygvg", change_id(message_id), ",".join(targets)]
-    assert "2005、2010、2015、2020" in json.dumps(feishu.replies[0][1], ensure_ascii=False)
+    assert pending.route_region == region
+    assert parse_plan(pending.plan_json).steps[0].args == ["apply", name, change_id(message_id), ",".join(targets)]
+    assert '、'.join(targets) in json.dumps(feishu.replies[0][1], ensure_ascii=False)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("text", "operation", "scope", "cluster"), [
     ("国服 Weekly GVG 停服", "stop", "weeklygvg", "4"),
+    ("海外 DEV GVG 停服", "stop", "overseas_devgvg", "4"),
+    ("海外 GVG 4 重启", "restart", "overseas_devgvg", "4"),
     ("国服 DEV GVG 停服", "stop", "devgvg", "260005"),
     ("国服 QA GVG 停服", "stop", "qagvg", "260006"),
     ("关掉连着的游戏服 重启weekly gvg中心服", "restart", "weeklygvg", "4"),
@@ -322,6 +332,9 @@ async def test_gateway_topology_requires_original_requester_confirmation(tmp_pat
     job = store.claim_next_worker_job("test-worker")
     assert job and not feishu.replies
     plan = parse_plan(job.plan_json)
+    region = "overseas" if scope == "overseas_devgvg" else "cn"
+    assert plan.route_scope == job.route_region == region
+    dependency = "5202" if region == "overseas" else "2005"
     expected_preview = [["preview-stop", scope]]
     if operation == "restart":
         expected_preview.append(["preview-start-after-stop", scope])
@@ -330,7 +343,7 @@ async def test_gateway_topology_requires_original_requester_confirmation(tmp_pat
     done = store.complete_worker_job(message_id, "test-worker", status="done")
     stop_log = "GVG_TOPOLOGY_PREVIEW " + json.dumps({
         "scope": scope, "operation": "stop", "signature": "a" * 64,
-        "actions": [[0, "2005", "game", 0], [2, cluster, "gvg_zone", 0]],
+        "actions": [[0, dependency, "game", 0], [2, cluster, "gvg_zone", 0]],
     })
     logs = [stop_log]
     expected_steps = [["stop", scope, "a" * 64]]
@@ -345,7 +358,16 @@ async def test_gateway_topology_requires_original_requester_confirmation(tmp_pat
     assert pending.status == "awaiting_confirmation" and pending.user_id == "ou_requester"
     assert [step.args for step in parse_plan(pending.plan_json).steps] == expected_steps
     card = json.dumps(feishu.replies[0][1], ensure_ascii=False)
-    assert "game 2005" in card
+    assert f"game {dependency}" in card and pending.route_region == region
+    if region == "overseas":
+        assert "海外 DEV" in card and "国服 Weekly" not in card
     if operation == "restart":
         assert "停服批次" in card and "起服批次" in card
     assert store.claim_next_worker_job("test-worker") is None
+    action = dict(action='confirm_operation', request_message_id=message_id, confirmation_message_id='om_card',
+                  chat_id='oc_group', confirmation_token=pending.confirmation_token)
+    assert await processor.process_card_action(user_id='ou_other', **action) is None
+    assert store.claim_next_worker_job('test-worker') is None
+    assert await processor.process_card_action(user_id='ou_requester', **action)
+    confirmed = store.claim_next_worker_job('test-worker')
+    assert confirmed.route_region == region and confirmed.plan_json == pending.plan_json

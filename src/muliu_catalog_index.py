@@ -106,7 +106,7 @@ _ALIASES = {
     'J': '逻辑服 逻辑库', 'K': '战区 zone', 'L': '合服数据 合服记录',
     'M': '发布模式 gm面板 外部体验', 'N': '合服 并服 合到 合并到', 'N2': '合服工具 合服进程',
     'O': '阈值 热更 免重启 门槛 名额 hotfix', 'Q': '霸业 选服 开服配置检查',
-    'R': 'gvg weekly dev qa 中心服 中心号 拓扑 关联服', 'S': 'gmt 页签',
+    'R': 'gvg weekly dev qa 中心服 中心号 拓扑 关联服 overseas_devgvg nslg_gvgzonenum 连接配置', 'S': 'gmt 页签',
 }
 _CENTER = re.compile(r'中心[服号]\s*4(?!\d)|(?<!\d)(?:2022|2026|2028)(?!\d)')
 
@@ -171,6 +171,10 @@ def _select(scores: dict[str, float], query: str, top_k: int) -> set[str]:
     ranked = sorted((key for key in scores if scores[key]), key=scores.get, reverse=True)
     chosen = ranked[:max(1, min(6, top_k))]
     required = []
+    if 'gvg' in query or '海外集群' in query:
+        required.append('R')
+        if any(word in query for word in ('时间', '几点', '查时', 'ctime')):
+            required.extend(('A', 'F'))
     if 'N' in chosen:
         required.extend(('N', 'N2', 'B', 'C'))
     if 'R' in chosen and ('时间' in query or '开服' in query):

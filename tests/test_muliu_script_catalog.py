@@ -391,10 +391,12 @@ def test_overseas_cluster_4_time_query_resolves_to_overseas():
         ("basic_info.sh", ["4", "ctime"], "cn"),
         ("basic_info.sh", ["5", "ctime"], "overseas"),
         ("basic_info.sh", ["4"], "overseas"),
-        ("starttime", ["4", "ctime", "--backup", "yes"], "overseas"),
+        ("starttime", ["4", "ctime", "--backup", "yes"], "cn"),
+        ("starttime", ["4", "ctime", "--backup", "yes"], None),
+        ("starttime", ["4", "ctime"], "overseas"),
     ],
 )
-def test_overseas_cluster_4_registration_is_only_for_explicit_read_only_time_query(path, args, scope):
+def test_overseas_cluster_4_rejects_wrong_route_or_shape(path, args, scope):
     catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
     contracts = MuliuScriptCatalog(catalog_path).read_call_contracts()
     with pytest.raises(MuliuCallContractError):

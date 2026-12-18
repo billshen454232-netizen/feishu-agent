@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
-from .gvg_topology import validate_topology_steps
+from .gvg_topology import GVG_TOPOLOGY_PATH, validate_topology_steps
+from .server_environments import GVG_SCOPES
 
 
 _CONTRACT_BLOCK_PATTERN = re.compile(
@@ -60,6 +61,16 @@ class MuliuCallContract:
     # 可重复参数对（如 ``["--table", "{table}"]``）：模板中该段可以被匹配 1..N 次，
     # 用于「同一次调用改多张表」。``repeat`` 必须是 ``args`` 中一段连续子序列。
     repeat: tuple[str, ...] = ()
+
+    def allows_scoped_write(self) -> bool:
+        """The sole scoped write exception is the fixed overseas center, never a server variable."""
+        if (self.path != "/home/serverGeneralScript/starttime" or self.runner != "bash" or self.backend
+                or self.repeat or self.risk != "write" or self.route_scopes != {"overseas"}):
+            return False
+        if self.args in {("4",), ("4", "ctime", "--backup", "yes")}:
+            return not self.variable_patterns
+        return (self.args == ("4", "{timestamp}", "--backup", "yes")
+                and {k: v.pattern for k, v in self.variable_patterns.items()} == {"timestamp": "[0-9]{9,12}"})
 
     def _repeat_layout(self) -> tuple[tuple[str, ...], tuple[str, ...], int] | None:
         width = len(self.repeat)
@@ -258,6 +269,22 @@ class MuliuRunnerManifest:
             raise MuliuCallContractError("同一路径不能登记不同 runner：{}".format(path))
         return (next(iter(runners)),)
 
+    def for_region(self, region: str) -> "MuliuRunnerManifest":
+        """Filter before deployment since the dispatcher receives only path and argv."""
+        if region not in {"cn", "overseas"}:
+            raise MuliuCallContractError("未知 manifest 地区")
+        selected = []
+        for contract in self.contracts:
+            if contract.route_scopes and region not in contract.route_scopes:
+                continue
+            if contract.path == GVG_TOPOLOGY_PATH:
+                pattern = contract.variable_patterns["scope"]
+                routes = {spec[0] for name, spec in GVG_SCOPES.items() if pattern.fullmatch(name)}
+                if routes != {region}:
+                    continue
+            selected.append(contract)
+        return MuliuRunnerManifest(tuple(selected))
+
     def as_jsonable(self) -> dict[str, object]:
         return {
             "version": 1,
@@ -328,16 +355,20 @@ class MuliuCallContracts:
             )
 
         self._validate_contract_semantics(matched_contracts, plan.steps)
+        for step, contract in zip(plan.steps, matched_contracts):
+            if step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"]:
+                if plan.route_scope != "overseas" or len(plan.steps) != 1 or not contract.allows_scoped_write():
+                    raise MuliuCallContractError("starttime 4 必须单步显式指定海外路由，国服 Weekly GVG 使用 2022")
         try:
             is_topology = validate_topology_steps(plan)
         except MuliuPlanError as exc:
             raise MuliuCallContractError(str(exc)) from exc
         if plan.route_scope is None:
             if any(contract.route_scopes for contract in matched_contracts):
-                raise MuliuCallContractError("该已登记范围查询必须声明 cn 或 overseas 路由范围")
+                raise MuliuCallContractError("该已登记范围调用必须声明 cn 或 overseas 路由范围")
             return
         if (len(matched_contracts) != 1 and not is_topology) or not self.permits_route_scope(plan, plan.route_scope):
-            raise MuliuCallContractError("计划声明的范围路由未由已登记只读调用合同允许")
+            raise MuliuCallContractError("计划声明的范围路由未由已登记只读调用合同允许，也不符合海外中心专用合同")
 
     @staticmethod
     def _validate_contract_semantics(
@@ -403,7 +434,7 @@ class MuliuCallContracts:
         if not plan.steps:
             return False
         return all(
-            contract.risk == "read" and contract.route_scopes and route_scope in contract.route_scopes
+            route_scope in contract.route_scopes and (contract.risk == "read" or contract.allows_scoped_write())
             for step_number, step in enumerate(plan.steps, start=1)
             for contract in (self._matching_contract(step, step_number),)
         )
@@ -574,8 +605,6 @@ def _parse_contract(raw_contract: object, index: int) -> MuliuCallContract:
     backend = raw_contract.get("backend", "")
     if backend and backend not in _BACKEND_VALUES:
         raise MuliuCallContractError("{}.backend 必须是以下值之一：{}".format(label, ", ".join(sorted(_BACKEND_VALUES))))
-    if route_scopes and risk != "read":
-        raise MuliuCallContractError("{}.route_scopes 仅允许用于 read 合同".format(label))
 
     raw_args = raw_contract.get("args")
     if not isinstance(raw_args, list):
@@ -616,7 +645,7 @@ def _parse_contract(raw_contract: object, index: int) -> MuliuCallContract:
             raise MuliuCallContractError(
                 "{}.args 中的变量 {} 没有对应正则".format(label, argument)
             )
-    return MuliuCallContract(
+    contract = MuliuCallContract(
         name=name,
         path=path,
         args=args,
@@ -627,6 +656,9 @@ def _parse_contract(raw_contract: object, index: int) -> MuliuCallContract:
         backend=backend,
         repeat=repeat,
     )
+    if route_scopes and risk != "read" and not contract.allows_scoped_write():
+        raise MuliuCallContractError("{}.route_scopes 仅允许用于 read 合同或海外固定 starttime 4".format(label))
+    return contract
 
 
 def _parse_route_scopes(raw_route_scopes: object, label: str) -> frozenset[str]:

@@ -26,7 +26,7 @@ from .baye_check import BayeCheckCoordinator, BayeCheckError, BayeCheckSubmitUnk
 from .muliu_executor import MuliuStepResult
 from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
 from .gmt_server_tab import GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
-from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope
+from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope, list_weekly_gvg
 from .worker_protocol import serialize_execution_result
 
 logger = logging.getLogger(__name__)
@@ -490,15 +490,18 @@ class MuliuWorker:
         reason, unknown = "", False
         try:
             settings = self._config.server_manager
-            if not settings.enabled or "cn" not in settings.regions:
-                raise GvgQueryError("Worker 未启用国服 Server Manager。")
-            scope = self._route_resolver.weekly_scope()
-            client = self._sm_client("cn")
-            change = WeeklyGvgChange(scope, GvgChangeStore(self._config.job_queue.database_path), client, message_id)
-            if mode == "apply":
-                log, reason, unknown = change.apply(step.args[2], step.args[3].split(","))
+            scope = self._route_resolver.weekly_scope(step.args[1])
+            if not settings.enabled or scope.route_region not in settings.regions:
+                raise GvgQueryError(f"Worker 未启用{scope.label} Server Manager。")
+            client = self._sm_client(scope.route_region)
+            if mode == "list":
+                log = list_weekly_gvg(scope, client.read_gvg_config)
             else:
-                log = change.preview(mode, step.args[2])
+                change = WeeklyGvgChange(scope, GvgChangeStore(self._config.job_queue.database_path), client, message_id)
+                if mode == "apply":
+                    log, reason, unknown = change.apply(step.args[2], step.args[3].split(","))
+                else:
+                    log = change.preview(mode, step.args[2])
         except GvgQueryError as exc:
             return MuliuExecutionResult(summary=plan.summary, step_results=[], failed_step_number=1,
                                         failure_reason=str(exc))

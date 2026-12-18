@@ -5,16 +5,22 @@ import json
 import re
 
 from .muliu_plan import MuliuPlan, MuliuPlanError
+from .server_environments import GVG_SCOPES
 
 GVG_TOPOLOGY_PATH = "/home/serverGeneralScript/gvg_topology.py"
 GVG_TOPOLOGY_MODES = {"preview-stop": "stop", "preview-start": "start", "preview-start-after-stop": "start"}
-GVG_TOPOLOGY_LABELS = {"weeklygvg": "Weekly", "devgvg": "DEV", "qagvg": "QA"}
+GVG_TOPOLOGY_LABELS = {key: spec[2] for key, spec in GVG_SCOPES.items()}
 _PREVIEW_LINE = "GVG_TOPOLOGY_PREVIEW "
 _GVG_OPERATION = re.compile(r"(?:国服\s*)?(Weekly|DEV|QA)\s*GVG(?:\s*中心服)?\s*(停服|关服|起服|启动)[。！!]?", re.I)
 
 
 def topology_request(text: str) -> tuple[str, str] | None:
     """Keep the existing short commands as a fast path for single operations."""
+    overseas = re.fullmatch(r"(?:海外\s*(?:DEV\s*GVG(?:\s*4)?|GVG\s*4)|overseas_devgvg)\s*(?:中心服)?\s*"
+                            r"(停服|关服|起服|启动|重启)[。！!]?", text.strip(), re.I)
+    if overseas:
+        mode = {"起服": "preview-start", "启动": "preview-start", "重启": "restart"}.get(overseas[1], "preview-stop")
+        return mode, "overseas_devgvg"
     match = _GVG_OPERATION.fullmatch(text.strip())
     if match is None:
         return None
@@ -46,6 +52,10 @@ def parse_topology_preview(log: str, scope: str, operation: str) -> tuple[str, l
                 or not re.fullmatch(r"[a-f0-9]{64}", signature)):
             raise ValueError("unexpected preview")
         result = _action_lines(data["actions"])
+        if scope == "overseas_devgvg" and result:
+            roots = [server for _, server, group, _ in data["actions"] if group == "gvg_zone"]
+            if roots != ["4"] or (operation == "start" and len(result) != 1):
+                raise ValueError("unexpected overseas topology")
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("无法核实 GS-1 返回的 GVG 启停预检结果。") from exc
     return signature, result

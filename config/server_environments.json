@@ -16,6 +16,12 @@
       "region": "cn",
       "number": 260006,
       "primary_node": "2028"
+    },
+    "overseas_devgvg": {
+      "regions": ["hmt", "global", "kr", "vn"],
+      "game_environment": "dev",
+      "number": 4,
+      "nodes": []
     }
   },
   "environment_labels": {

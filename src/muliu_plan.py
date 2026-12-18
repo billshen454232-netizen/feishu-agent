@@ -40,8 +40,8 @@ class MuliuPlan:
     # Older persisted confirmation plans did not carry ``kind``. Keep an operation
     # default so they remain parseable while new AI responses must declare it.
     kind: MuliuPlanKind = MuliuPlanKind.OPERATION
-    # Only registered range queries may use an explicit closed Worker route instead
-    # of deriving one from a target server ID.
+    # Registered range queries and the overseas center 4 starttime contracts
+    # use an explicit Worker route instead of a target server ID.
     route_scope: str | None = None
 
 

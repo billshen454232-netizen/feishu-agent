@@ -12,7 +12,7 @@
 4. `<server_id>` 必须是 3 至 8 位 ASCII 数字，正则为 `[0-9]{3,8}`；在 JSON `args` 中必须作为字符串单独传入，例如 `"6001"`。用户若把环境标签和服号连写，例如 `HMT5000`，其中 `HMT` 是环境描述、`5000` 才是 `<server_id>`；计划只能把 `"5000"` 传给脚本，环境标签仅可写入摘要或描述。其他变量也必须符合对应调用模式的精确格式。
 5. 不得把未登记参数、`bash`/`python` 命令、工作目录或环境变量加入计划。Linux 原始脚本支持但本文件未登记的调用形状，仍视为不可调用。
 6. 每个请求必须输出受限 JSON 决策：`kind:"operation"` 只在用户请求的每个动作都能精确匹配已登记合同、且步骤总数不超过上限时使用；咨询当前能力、用途、风险、参数或“能否执行”时使用 `kind:"knowledge"` 和空步骤；有执行意图但缺少必要信息时使用 `kind:"clarify"` 和空步骤；任一必要动作未登记时使用 `kind:"reject"` 和空步骤。所有非 `operation` 决策都不得进入确认或执行。
-7. 对明确登记为范围查询的只读模式，用户明确指定国服或海外时，计划根字段使用 `route_scope:"cn"` 或 `route_scope:"overseas"`。它只决定受控 Worker 路由，绝不是脚本参数，不能加入 `args`，也不包含 URL、账号、任务 ID、IP 或其他私有配置。
+7. 对明确登记范围路由的只读模式和海外 DEV GVG 4 的模式 F 专用合同，用户明确指定国服或海外时，计划根字段使用 `route_scope:"cn"` 或 `route_scope:"overseas"`。它只决定受控 Worker 路由，绝不是脚本参数，不能加入 `args`，也不包含 URL、账号、任务 ID、IP 或其他私有配置。
 8. 请求缺少合法服务器编号，或范围查询缺少国服/海外范围，或意图不明确、要求未登记功能、任一必要动作无法精确匹配模式时，应返回 `kind:"clarify"` 并说明缺少的信息，例如：
 
    ```json
@@ -32,7 +32,7 @@
     - 匹配：`查询 6001 服基础信息`、`查看 6001 服务器当前状态`、`查看 6001 服开服信息`、`检查 6001 服版本和进程`、`查询 6000 服当前剧本`、`6000 服现在是什么剧本`。
   - **A2. 单服当前时间**：`["<server_id>", "ctime"]`
     - 匹配：`查询 5000 服当前时间`、`查看 5000 服服务器时间`。
-    - 海外集群 `4` 的查时使用固定参数 `["4", "ctime"]`。用户明确指定海外时，在根对象设置 `route_scope:"overseas"`，作为单步只读查询。只说「4」时先澄清环境。此固定参数不属于 `<server_id>`。
+    - 海外集群 `4` 的查时（「查海外 DEV GVG 时间」「海外 GVG 4 当前时间」、`overseas_devgvg`）使用 `basic-overseas-cluster-4-ctime`，固定参数 `["4", "ctime"]`。用户明确指定海外时，在根对象设置 `route_scope:"overseas"`，作为单步只读查询。只说「4」时先澄清环境。此固定参数不属于 `<server_id>`。
   - **A3. 按剧本反查指定范围的所有服务器**：`["ssinfo", "<scenario>"]`
     - 匹配：`查询国服所有剧本为 1000 的服务器`、`查询海外所有剧本为 1000 的服务器`、`查询国服有哪些 1000 剧本服务器`、`查询海外有哪些 1000 剧本服务器`。
     - 计划必须额外使用根字段 `route_scope:"cn"` 或 `route_scope:"overseas"`，由对应 Worker 的私有 Muliu profile 执行；脚本参数始终只有 `ssinfo` 和剧本号，绝不能添加“国服”或“海外”参数。未指定范围时必须要求补充。
@@ -128,6 +128,7 @@
 ### 模式 F：检查或设置 Debug 开服时间
 
 - **用途**：检查或修改一个明确指定测试服的 Debug 开服时间配置。
+- **海外 DEV GVG 4**（`overseas_devgvg`）直接用中心号，不用国服 2022。仅允许单步显式 `route_scope:"overseas"`。检查 `check-overseas-gvg-start-time` 用 `["4"]`，还原/使用当前时间 `reset-overseas-gvg-start-time` 用 `["4","ctime","--backup","yes"]`，指定时间 `set-overseas-gvg-start-time` 用 `["4","<timestamp>","--backup","yes"]`。三种均需确认。只说 GVG 4 时先澄清地区。
 - **匹配的自然语言**：`检查 5000 服开服时间配置`、`5000 服使用当前开服时间`、`设置 5000 服开服时间戳 1790820000`、`设置 5000 服开服时的时间为 2026 年 12 月 1 日 10 点`。这里的「开服时的时间」指 Debug 模拟开服时间。
 - **精确脚本路径**：`/home/serverGeneralScript/starttime`
 - **精确参数数组模板**：`["<server_id>"]`、`["<server_id>", "ctime", "--backup", "yes"]` 或 `["<server_id>", "<timestamp>", "--backup", "yes"]`
@@ -215,6 +216,10 @@
 - `海外所有DEV环境`：`5000,5001,5500,5501,6000,6001,7001,7002`
 - `海外所有weekly环境`：`5010,5011,5012,5013,5510,5511,6010,6011,7010,7011`
 - `海外所有QA环境`：`5020,5021,5520,5521,6020,6021,7020`
+- 国服 Weekly GVG（weeklygvg，cn，路由 cn，中心号 4）：Debug 开服时间用主节点 2022。
+- 国服 DEV GVG（devgvg，cn，路由 cn，中心号 260005）：Debug 开服时间用主节点 2026。
+- 国服 QA GVG（qagvg，cn，路由 cn，中心号 260006）：Debug 开服时间用主节点 2028。
+- 海外 DEV GVG（overseas_devgvg，hmt、global、kr、vn，路由 overseas，中心号 4）：又称海外 GVG 4、海外集群 4，所列区域 DEV 共用。查时和 Debug 开服时间直接用 4，必须显式 overseas，禁止用 2022。
 
 **标准计划示例**：
 
@@ -391,16 +396,19 @@
 - **执行方式**：必须**单独发起**，不能和其他操作放在同一个计划里。Worker 提交后立即回复「已提交」，约 3–10 分钟后在同一话题追加结果卡片（含两张截图）。给了期望开服时间且执行机返回了截图识别文字时，卡片附自动判定：开服时间应等于期望值，霸业第一阶段结束应为期望开服时间 + 4 小时。
 - **远端影响**：会清除检查手机上游戏的本地数据并重新登录（不影响游戏服数据）；占用检查手机，同一手机上一次未结束时会被拒绝。没给开服时间时不做自动判定，需人工核对截图。
 
-### 模式 R：查询国服 GVG 拓扑及按批次启停
+### 模式 R：查询 GVG 拓扑、连接配置及按批次启停
+
+- 海外 DEV GVG、海外 GVG 4 指 `overseas_devgvg`，四区 DEV 共享中心 4。显式 `route_scope:"overseas"`，使用 `list-overseas-gvg-connections`、`preview-overseas-gvg-topology`，参数与国服拓扑同形。停服包含动态发现的依赖服，起服仅起中心，重启不会恢复依赖服。不能把海外 GVG 4 当作国服 Weekly。
+- 查 NSLG_GVGZONENUM 或连接配置用 `list-weekly-gvg-config`（国服 weeklygvg，cn）或 `list-overseas-gvg-config`（海外 overseas_devgvg，overseas），只读核对登记的普通游戏服。查询实际关联服、依赖和运行态用拓扑。
 
 - 查询示例「列出国服 Weekly GVG 连接了哪些游戏服」「国服 QA GVG 有哪些关联服」。支持 Weekly、DEV、QA，分别对应 `weeklygvg`、`devgvg`、`qagvg`。
 - **国服 GVG 修改开服时间的主节点服号（模式 F）**：`weeklygvg`（中心号 4）→ `2022`，`devgvg`（中心号 260005）→ `2026`，`qagvg`（中心号 260006）→ `2028`。模式 R 不得用这些主节点服号或中心号替代 `scope` 或动态预检。
-- 查询合同使用 `kind:"operation"`、`route_scope:"cn"`、单步 `path:"/home/serverGeneralScript/gvg_topology.py"` 和 `args:["list", "<scope>"]`，用用户明确给出的环境填充 `<scope>`。
+- 国服拓扑查询合同使用 `kind:"operation"`、`route_scope:"cn"`、单步 `path:"/home/serverGeneralScript/gvg_topology.py"` 和 `args:["list", "<scope>"]`，用用户明确给出的环境填充 `<scope>`。
 - Worker 经 Task 89 运行 GS-1 拓扑扫描，报告 GVG 侧运行态和关联服状态。
-- GVG 停服自动按拓扑先停关联游戏服，再停所选 GVG。AI 对停服和起服分别生成 `["preview-stop", "<scope>"]` 和 `["preview-start", "<scope>"]`，两种都沿用本模式的路径和 `route_scope:"cn"`。
+- GVG 停服自动按拓扑先停关联游戏服，再停所选 GVG。AI 对停服和起服分别生成 `["preview-stop", "<scope>"]` 和 `["preview-start", "<scope>"]`，两种都沿用相应地区的拓扑路径和路由。
 - 用户要求重启（如「关掉连着的游戏服，重启 Weekly GVG 中心服」）时，AI 按顺序为同一组 GVG 生成这两个预检步骤。系统会把起服预检调整为停服后的场景，展示两个批次的确认卡。执行器核实停服成功后才启动 GVG。停下的普通游戏服另行起服。`preview-start-after-stop`、`stop` 和 `start` 是系统参数，由模型之外的流程生成。
 - **分步发送**：GVG 启停不可和模式 F `starttime` 修改开服时间或普通服启停（如重启 2016）混在同一条消息。按顺序逐条发送，按提示确认并等待当前操作完成后再发下一条。例如「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」→ 另发「启动 2016 服」。
-- **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」或「恢复 GVG 变更单 <单号>」。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型只能规划本模式的 `list` 查询。`preview-keep`、`preview-restore` 和 `apply` 都由系统生成。配置改动检测 game 停服状态，不自动启停进程。
+- **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」「恢复 GVG 变更单 <单号>」「海外 DEV GVG 只保留 5000 的连接配置」「恢复海外 DEV GVG 变更单 <单号>」。两区也支持单服「海外 DEV GVG 连接 5000」「海外 DEV GVG 断开 5000」，仅限 nil 与本区 4 互换。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型仅能规划连接配置的 `list` 查询。`preview-connect`、`preview-disconnect`、`preview-keep`、`preview-restore` 和 `apply` 都由系统生成。配置改动检测 game 停服状态，不自动启停进程。
 
 ### 模式 S：修改测试服的 GMT 选服页签
 
@@ -708,6 +716,24 @@
       },
       "runner": "bash",
       "risk": "write"
+    },
+    {
+      "name": "check-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": ["4"], "variables": {},
+      "runner": "bash", "risk": "write", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "reset-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": ["4", "ctime", "--backup", "yes"], "variables": {},
+      "runner": "bash", "risk": "write", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "set-overseas-gvg-start-time",
+      "path": "/home/serverGeneralScript/starttime",
+      "args": ["4", "{timestamp}", "--backup", "yes"], "variables": {"timestamp": "[0-9]{9,12}"},
+      "runner": "bash", "risk": "write", "route_scopes": ["overseas"]
     },
     {
       "name": "check-start-time",
@@ -1067,6 +1093,65 @@
       "variables": {"operation": "stop|start", "scope": "weeklygvg|devgvg|qagvg", "signature": "[a-f0-9]{64}"},
       "runner": "python3.7",
       "risk": "write"
+    },
+    {
+      "name": "list-overseas-gvg-connections",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": ["list", "{scope}"], "variables": {"scope": "overseas_devgvg"},
+      "runner": "python3.7", "risk": "read", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "preview-overseas-gvg-topology",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": ["{preview_mode}", "{scope}"],
+      "variables": {"preview_mode": "preview-stop|preview-start|preview-start-after-stop", "scope": "overseas_devgvg"},
+      "runner": "python3.7", "risk": "read", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "apply-overseas-gvg-topology",
+      "path": "/home/serverGeneralScript/gvg_topology.py",
+      "args": ["{operation}", "{scope}", "{signature}"],
+      "variables": {"operation": "stop|start", "scope": "overseas_devgvg", "signature": "[a-f0-9]{64}"},
+      "runner": "python3.7", "risk": "write"
+    },
+    {
+      "name": "list-weekly-gvg-config",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["list", "weeklygvg"], "variables": {},
+      "runner": "bash", "risk": "read", "route_scopes": ["cn"], "backend": "gvg_query"
+    },
+    {
+      "name": "list-overseas-gvg-config",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["list", "overseas_devgvg"], "variables": {},
+      "runner": "bash", "risk": "read", "route_scopes": ["overseas"], "backend": "gvg_query"
+    },
+    {
+      "name": "preview-weekly-gvg-switch",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["{mode}", "weeklygvg", "{server_id}"],
+      "variables": {"mode": "preview-connect|preview-disconnect", "server_id": "[0-9]{3,8}"},
+      "runner": "bash", "risk": "read", "route_scopes": ["cn"], "backend": "gvg_query"
+    },
+    {
+      "name": "preview-overseas-gvg-switch",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["{mode}", "overseas_devgvg", "{server_id}"],
+      "variables": {"mode": "preview-connect|preview-disconnect|preview-keep", "server_id": "[0-9]{3,8}"},
+      "runner": "bash", "risk": "read", "route_scopes": ["overseas"], "backend": "gvg_query"
+    },
+    {
+      "name": "preview-overseas-gvg-restore",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["preview-restore", "overseas_devgvg", "{change_id}"], "variables": {"change_id": "[0-9a-f]{16}"},
+      "runner": "bash", "risk": "read", "route_scopes": ["overseas"], "backend": "gvg_query"
+    },
+    {
+      "name": "apply-overseas-gvg-config",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["apply", "overseas_devgvg", "{change_id}", "{server_ids}"],
+      "variables": {"change_id": "[0-9a-f]{16}", "server_ids": "[0-9]{3,8}(?:,[0-9]{3,8}){0,19}"},
+      "runner": "bash", "risk": "write", "backend": "gvg_change"
     },
     {
       "name": "preview-weekly-gvg-keep",

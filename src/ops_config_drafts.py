@@ -15,7 +15,7 @@ from .environment_catalog import ENVIRONMENT_BEGIN, ENVIRONMENT_END, HotfixCatal
 from .environment_snapshot import EnvironmentSnapshot, EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .muliu_script_catalog import MuliuScriptCatalog, _CONTRACT_BLOCK_PATTERN
-from .server_environments import ServerEnvironments, _SERVER_ID_PATTERN
+from .server_environments import GvgCluster, ServerEnvironments, _SERVER_ID_PATTERN
 
 MAX_DRAFT_BYTES = 256 * 1024
 DRAFT_REASONS = {
@@ -30,7 +30,7 @@ _EDIT_KEYS = {"base_revision", "environment", "catalog", "reason"}
 _ENVIRONMENT_KEYS = {"schema_version", "regions", "groups", "environment_labels", "gvg_clusters"}
 _REGION_KEYS = {"name", "catalog_name", "aliases", "environments"}
 _GROUP_KEYS = {"name", "regions", "environments"}
-_GVG_KEYS = {"number", "region", "game_environment", "nodes", "primary_node"}
+_GVG_KEYS = {"number", "region", "regions", "game_environment", "nodes", "primary_node"}
 _IDENTIFIER = re.compile(r"[\w-]+")
 
 
@@ -95,24 +95,12 @@ def validate_environment_fields(environment: Any) -> None:
                 raise OpsConfigError("聚合分组的区域与环境选择器必须是标识数组")
     if not all(_label(label) for label in _entries(environment.get("environment_labels", {}), "环境显示名").values()):
         raise OpsConfigError("环境显示名必须是非空文本")
-    for cluster in _entries(environment.get("gvg_clusters", {}), "GVG 集群").values():
+    for name, cluster in _entries(environment.get("gvg_clusters", {}), "GVG 集群").items():
         _fields(cluster, _GVG_KEYS, "GVG 集群")
-        number = cluster.get("number")
-        if type(number) is not int or not 1 <= number <= 99_999_999:
-            raise OpsConfigError("GVG 集群编号必须是有效的正整数")
-        region = cluster.get("region")
-        if not _identifier(region) or region not in regions:
-            raise OpsConfigError("GVG 集群必须引用已登记的区域")
-        if "game_environment" in cluster:
-            game_environment = cluster["game_environment"]
-            if not _identifier(game_environment) or game_environment not in regions[region]["environments"]:
-                raise OpsConfigError("GVG 集群必须引用区域中已登记的环境")
-        if "primary_node" in cluster and not _server_id(cluster["primary_node"]):
-            raise OpsConfigError("GVG 主节点必须是有效的数字服号")
-        if "nodes" in cluster:
-            nodes = cluster["nodes"]
-            if not isinstance(nodes, list) or not nodes or not all(_server_id(node) for node in nodes):
-                raise OpsConfigError("GVG 节点必须是非空的数字服号数组")
+        try:
+            GvgCluster.parse(name, cluster, regions)
+        except ValueError as exc:
+            raise OpsConfigError(str(exc)) from exc
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

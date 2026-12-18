@@ -94,7 +94,7 @@ def test_sections_and_unique_ownership():
     assert '#### ' in next(m.text for m in sections.modes if m.mode_id == 'O')
     assert not sections.unassigned_contracts
     names = [c['name'] for m in sections.modes for c in m.contracts]
-    assert len(names) == len(set(names)) == 50
+    assert len(names) == len(set(names)) == 62
     assert set(names) == {c.name for c in parse_call_contracts(FULL).contracts}
     for mode in sections.modes:
         assert mode.contracts and all(c['path'] in mode.paths for c in mode.contracts)
@@ -144,7 +144,8 @@ def test_hotfix_snapshot_rebuild(monkeypatch):
     ('关服', 'B'), ('停服', 'B'), ('起服', 'C'), ('拉起', 'C'), ('清档', 'D'), ('清服并配置赛季', 'D E'),
     ('重启', 'B C'), ('查时', 'A F'), ('2010 合到 2018', 'B C N N2'), ('并服', 'N N2 B C'),
     ('合服后关闭合服进程并起服', 'N N2 B C'), ('Weekly GVG 中心服 4 开服时间', 'R A E F'),
-    ('QA GVG 2028 开服', 'R F'), ('DEV 中心服 2026', 'R F'), ('当前时间', 'A E F'),
+    ('查海外 DEV GVG 时间', 'A F R'), ('海外 GVG 4 当前时间', 'A F R'),
+    ('海外 DEV GVG NSLG_GVGZONENUM', 'R'), ('QA GVG 2028 开服', 'R F'), ('DEV 中心服 2026', 'R F'), ('当前时间', 'A E F'),
     ('正式开服时间', 'A E F'), ('开服时间', 'A E F'), ('霸业', 'Q'), ('逻辑服', 'J'), ('战区', 'K'),
     ('基础信息', 'A'), ('状态', 'A'), ('剧本', 'A E'), ('版本', 'I'), ('Gmt', 'S'), ('热更', 'O'),
     ('PaTch', 'H'), ('"Patch" OR (x:y*) NEAR() -- ; DROP TABLE modes;', 'H'),

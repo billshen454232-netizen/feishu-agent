@@ -52,6 +52,9 @@ class MuliuFirewall:
         if len(plan.steps) > self._config.max_steps:
             raise MuliuFirewallError("执行步骤超过配置上限")
 
+        if self._call_contracts is None and any(
+                step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"] for step in plan.steps):
+            raise MuliuFirewallError("starttime 4 缺少受控海外调用合同")
         if self._call_contracts is not None:
             try:
                 self._call_contracts.validate(plan)

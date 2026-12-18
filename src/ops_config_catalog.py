@@ -51,6 +51,9 @@ _DISPLAY = {
     "clear-server-opening-time": ("D", "清档并指定开服时间处理方式", ""),
     "modify-game-config": ("E", "修改服务器赛季与剧本", r"赛季.*剧本"),
     "set-formal-open-time": ("E", "设置正式开服时间", r"正式开服时间为"),
+    "check-overseas-gvg-start-time": ("F", "检查海外 DEV GVG 4 开服时间", ""),
+    "reset-overseas-gvg-start-time": ("F", "还原海外 DEV GVG 4 开服时间", ""),
+    "set-overseas-gvg-start-time": ("F", "设置海外 DEV GVG 4 开服时间", ""),
     "check-start-time": ("F", "检查 Debug 开服时间配置", r"^检查"),
     "set-start-time-current": ("F", "将 Debug 开服时间设为当前时间", r"使用当前"),
     "set-start-time-timestamp": ("F", "设置指定的 Debug 开服时间", r"^设置.*开服"),
@@ -79,6 +82,15 @@ _DISPLAY = {
     "restore-auto-hotfix": ("O", "还原自动热更配置", r"^还原"),
     "baye-open-time-check": ("Q", "检查选服开服时间与霸业配置", r"^(?!.*(?:开服时间\s*\d|开服时间应该)).*服"),
     "baye-open-time-check-with-time": ("Q", "按期望时间核对开服配置", r"开服时间\s*\d|开服时间应该"),
+    "list-overseas-gvg-connections": ("R", "查询海外 DEV GVG 4 拓扑", ""),
+    "preview-overseas-gvg-topology": ("R", "预检海外 DEV GVG 4 启停", ""),
+    "apply-overseas-gvg-topology": ("R", "应用海外 DEV GVG 4 启停", ""),
+    "list-weekly-gvg-config": ("R", "查询国服 Weekly GVG 连接配置", ""),
+    "list-overseas-gvg-config": ("R", "查询海外 DEV GVG 连接配置", ""),
+    "preview-weekly-gvg-switch": ("R", "预检国服 Weekly GVG 连接切换", r"国服 Weekly GVG 连接"),
+    "preview-overseas-gvg-switch": ("R", "预检海外 DEV GVG 连接切换", r"海外 DEV GVG (连接|断开|只保留)"),
+    "preview-overseas-gvg-restore": ("R", "预检恢复海外 DEV GVG 连接", r"恢复海外 DEV GVG"),
+    "apply-overseas-gvg-config": ("R", "应用海外 DEV GVG 连接变更", ""),
     "list-cn-gvg-connections": ("R", "查询国服 GVG 连接", r"连接了|关联服"),
     "preview-cn-gvg-topology": ("R", "预检国服 GVG 启停顺序", r"重启.*GVG"),
     "apply-cn-gvg-topology": ("R", "应用国服 GVG 启停", ""),
@@ -136,7 +148,7 @@ def _examples(section: str, pattern: str | None) -> list[str]:
 
 def _scope_label(contract: dict[str, Any], mode: str) -> str:
     scopes = set(contract.get("route_scopes", ()))
-    if scopes == {"overseas"}:
+    if scopes == {"overseas"} or contract["name"] in {"apply-overseas-gvg-topology", "apply-overseas-gvg-config"}:
         return "仅海外"
     if scopes == {"cn"} or mode in {"Q", "R"}:
         return "仅国服"
@@ -175,8 +187,8 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         # section-level purpose would also describe unrelated operations.
         examples = _examples(section, pattern)
         if name == "basic-overseas-cluster-4-ctime" and "海外集群 `4` 的查时" in section:
-            examples = ["查询海外集群 4 当前时间"]
-        if name in {"apply-cn-gvg-topology", "apply-weekly-gvg-config", "apply-gmt-server-tab"}:
+            examples = ["查询海外集群 4 当前时间", "查海外 DEV GVG 时间", "海外 GVG 4 当前时间"]
+        if name.startswith("apply-"):
             summary = f"{title}，由系统根据群内确认结果生成。"
         elif summary == title:
             summary = f"{title}。"

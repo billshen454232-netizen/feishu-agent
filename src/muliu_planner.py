@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`、`description` 三个字段，不得输出 `path` 或 `args`；后端按合同模板自动编译位置参数。注册表正文中的 `path` 和 `args` 写法是编译后的执行形态，仅供识别合同和参数含义。
 - `contract` 必须精确填写已登记合同的 `name`。`params` 必须是 JSON 对象，键名与模板的命名变量完全一致，不得缺少或增加键；无变量合同填 `{}`。
+- 海外 DEV GVG、海外 GVG 4、海外集群 4、overseas_devgvg 是 hmt/global/kr/vn 四区共享的海外中心。必须在根对象给 `route_scope:"overseas"`。只说 GVG 4 时 clarify 地区。禁止用国服 weeklygvg 或 2022 替代海外中心。
+- “查海外 DEV GVG 时间”“海外 GVG 4 当前时间”用模式 A `basic-overseas-cluster-4-ctime`，params 为空对象。海外中心 Debug 开服时间查状态、还原到当前、指定时间分别用模式 F `check-overseas-gvg-start-time`、`reset-overseas-gvg-start-time`、`set-overseas-gvg-start-time`，前两项无需参数，指定时间只填 timestamp。三者均单步确认。
+- 海外模式 R 拓扑查询 `list-overseas-gvg-connections`，启停预检 `preview-overseas-gvg-topology`，scope 填 overseas_devgvg。重启依次 preview-stop、preview-start，停服级联依赖，启动仅起中心。查询 NSLG_GVGZONENUM 连接配置用 `list-overseas-gvg-config` 或国服 `list-weekly-gvg-config`（cn），不得生成配置写入或带签名的启停。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
 - 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
 _MERGE_PARAM_RULE = "按用户原话中的中文标签填写命名参数，例如「4001剧本1赛季」必须填 `season` 为 `\"1\"`、`scenario` 为 `\"4001\"`；逐项核对业务含义、数值、顺序与缺项。"
@@ -584,7 +587,7 @@ class MuliuPlanner:
 - 两个来源服合到一个目标服使用 `merge-two-sources-single-target`（后端模板含 `--also`）。当前不支持两个来源服同时合到多个目标服，也不支持三个及以上目标服；遇到这些请求必须整单 reject。
 
 范围查询规则：
-- 仅当注册表明确声明范围路由的只读模式、且用户明确指定“国服”或“海外”时，根对象必须加入 `route_scope:"cn"` 或 `route_scope:"overseas"`；它只选择 Worker，不能写入 `params`。
+- 仅当注册表明确声明范围路由的模式、且用户明确指定“国服”或“海外”时，根对象必须加入 `route_scope:"cn"` 或 `route_scope:"overseas"`；它只选择 Worker，不能写入 `params`。
 - `basic-scenario-servers-info` 是该类模式。例如“查询国服所有剧本为 1000 的服务器”使用该合同、`params:{"scenario":"1000"}` 与 `route_scope:"cn"`；海外同理为 `overseas`。用户未指定国服或海外时，必须使用 `kind:"clarify"`，不能自行选择。
 - 国服 GVG 查询和启停使用模式 R，设置 `route_scope:"cn"`。Weekly、DEV、QA 分别对应 `weeklygvg`、`devgvg`、`qagvg`。未指定环境时返回 `clarify`。停服步骤包含先关拓扑关联游戏服，再关 GVG。关掉关联服后重启 GVG，应为同一环境依次生成 `preview-stop`、`preview-start` 两步。只生成预检参数，配置变更仍走对应专用入口。
 - 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
@@ -688,7 +691,7 @@ class MuliuPlanner:
 %s
 ---
 
-只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围只读查询；非空步骤必须精确匹配注册表的一个调用合同。
+只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围查询或海外中心 4 的专用模式 F 合同；非空步骤必须精确匹配注册表的一个调用合同。
 - `steps` 必须是数组。只有 operation 可以含步骤且至少需要一步，其他 kind 必须为 `"steps":[]`。
 %s
 """ % (_MERGE_PARAM_RULE, user_text, candidate_json, script_catalog, _NAMED_STEP_RULES)
@@ -767,7 +770,7 @@ class MuliuPlanner:
 
 必须满足：
 - 根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；
-- `route_scope` 只能为 `cn` 或 `overseas`，且仅能用于注册表明确声明的范围只读查询；
+- `route_scope` 只能为 `cn` 或 `overseas`，且仅能用于注册表明确声明的范围查询或海外中心 4 的专用模式 F 合同；
 - `kind` 只能为 `operation`、`knowledge`、`team_kb`、`clarify`、`reject`；
 - `steps` 必须是数组；即使只有一个步骤，也必须是 `"steps":[{...}]`；
 - `kind:"operation"` 必须有至少一个精确匹配合同的步骤，且总步数不得超过注册表上限；其他 kind 必须为 `"steps":[]`；

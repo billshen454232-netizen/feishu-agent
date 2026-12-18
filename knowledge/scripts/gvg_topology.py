@@ -14,9 +14,10 @@ from pathlib import Path
 CODE_ROOT = Path("/data/app/muliu_ws/workspace/code")
 INVENTORY = CODE_ROOT / "config/qa_env_all_machine.txt"
 SCOPES = {
-    "weeklygvg": ("Weekly", "4"),
-    "devgvg": ("DEV", "260005"),
-    "qagvg": ("QA", "260006"),
+    "weeklygvg": ("国服 Weekly", "4"),
+    "devgvg": ("国服 DEV", "260005"),
+    "qagvg": ("国服 QA", "260006"),
+    "overseas_devgvg": ("海外 DEV", "4"),
 }
 ID = re.compile(r"[0-9]{1,8}")
 LABEL = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -71,7 +72,7 @@ def dependency_lines(scan, scope):
     def display(values):
         return "、".join(numbers(values)) or "无"
 
-    return ["国服 {} GVG {} 本次拓扑扫描".format(label, cluster),
+    return ["{} GVG {} 本次拓扑扫描".format(label, cluster),
             "GVG Zone 运行态报告的服号：" + (display(reported) if root_runtime else "未取得"),
             "拓扑关联且 game 仍在运行：" + display(active),
             "拓扑关联且 game 已停：" + display(stopped),
@@ -96,9 +97,15 @@ def plan_preview(plan, scope, operation, *, include_running_gvg=False):
             if (status != "pending" or not ID.fullmatch(server) or not LABEL.fullmatch(group)
                     or (server == cluster and group != "gvg_zone")):
                 raise TopologyError("拓扑执行计划包含无法核实的节点。")
+            if server == "4" and (scope == "overseas_devgvg") != (action["mode"] == "hk_qa_gvg_zone"):
+                raise TopologyError("GVG 4 部署模式与目标地区不一致。")
             identities.append([index, server, group, action["machine"], action["mode"], action.get("start_shell_script"),
                                [(m["machine"], m["role"], m["scripts"]) for m in action.get("member_start_plans", [])]])
             display.append([index, server, group, len(action.get("member_start_plans") or [])])
+    if scope == "overseas_devgvg" and display:
+        roots = [server for _, server, group, _ in display if group == "gvg_zone"]
+        if roots != [cluster] or (operation == "start" and len(display) != 1):
+            raise TopologyError("海外 GVG 必须唯一定位中心 4，起服只允许启动中心。")
     if len(display) > 20:
         raise TopologyError("拓扑计划超过单张确认卡的 20 项上限。")
     signature = hashlib.sha256(json.dumps([scope, cluster, operation, identities], ensure_ascii=True).encode()).hexdigest()
@@ -165,7 +172,7 @@ def phase_result(scope, operation, output, status, *, require_root=False):
     result = json.loads(result_file.read_text(encoding="utf-8"))
     terminal = "shutdown_completed" if operation == "stop" else "start_completed"
     action_label = "关服" if operation == "stop" else "起服"
-    lines = ["国服 {} GVG {} {}".format(label, cluster, action_label)]
+    lines = ["{} GVG {} {}".format(label, cluster, action_label)]
     root_completed = False
     for batch in result["batches"]:
         for action in batch["actions"]:

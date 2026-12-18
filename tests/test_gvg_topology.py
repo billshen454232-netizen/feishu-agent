@@ -151,6 +151,25 @@ async def test_task_89_runs_gvg_start_only_after_verified_stop(monkeypatch, stop
     assert result.succeeded == (stop_outcome == "success")
 
 
+def test_overseas_preview_binds_mode_scope_and_start_targets():
+    root = dict(host_num="4", group="gvg_zone", status="pending", machine="GS-46", mode="hk_qa_gvg_zone")
+    game = dict(host_num="5202", group="game", status="pending", machine="GS-26", mode="hk_qa_gs")
+    plan = {"batches": [{"batch_index": 0, "actions": [game]}, {"batch_index": 2, "actions": [root]}]}
+    preview = wrapper.plan_preview(plan, "overseas_devgvg", "stop")
+    assert preview["actions"] == [[0, "5202", "game", 0], [2, "4", "gvg_zone", 0]]
+    with pytest.raises(wrapper.TopologyError):
+        wrapper.plan_preview(plan, "weeklygvg", "stop")
+    with pytest.raises(wrapper.TopologyError):
+        wrapper.plan_preview(plan, "overseas_devgvg", "start")
+    plan["batches"].pop(0)
+    start = wrapper.plan_preview(plan, "overseas_devgvg", "start")
+    assert start["actions"] == [[2, "4", "gvg_zone", 0]]
+    assert start["signature"] != preview["signature"]
+    root["mode"] = "qa_gvg_zone"
+    with pytest.raises(wrapper.TopologyError):
+        wrapper.plan_preview(plan, "overseas_devgvg", "start")
+
+
 def test_gs1_scope_matches_registered_assets():
     assets = json.loads((SOURCE.parents[2] / "config/server_environments.json").read_text(encoding="utf-8"))
     assert {scope: int(cluster) for scope, (_, cluster) in wrapper.SCOPES.items()} == {

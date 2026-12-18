@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +22,61 @@ class EnvironmentMapping:
     server_ids: tuple[str, ...]
 
 
+# These scopes have fixed counterparts in the GS-1 topology entry point.
+GVG_SCOPES = {
+    "weeklygvg": ("cn", 4, "国服 Weekly"),
+    "devgvg": ("cn", 260005, "国服 DEV"),
+    "qagvg": ("cn", 260006, "国服 QA"),
+    "overseas_devgvg": ("overseas", 4, "海外 DEV"),
+}
+
+
+@dataclass(frozen=True)
+class GvgCluster:
+    number: int
+    regions: tuple[str, ...]
+    route_region: str
+    game_environment: str | None
+    primary_node: str | None
+    nodes: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, name: str, entry: Any, regions: dict) -> "GvgCluster":
+        if not isinstance(entry, dict) or ("region" in entry) == ("regions" in entry):
+            raise ServerEnvironmentsError("GVG 集群必须且只能指定 region 或 regions")
+        keys = entry.get("regions", [entry.get("region")])
+        if (not isinstance(keys, list) or not keys or any(not isinstance(k, str) or k not in regions for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise ServerEnvironmentsError("GVG 集群必须引用已登记且不重复的区域")
+        routes = {"cn" if k == "cn" else "overseas" for k in keys}
+        if len(routes) != 1:
+            raise ServerEnvironmentsError("GVG 集群不能混用国服与海外区域")
+        route = routes.pop()
+        number = entry.get("number")
+        if type(number) is not int or not 1 <= number <= 99_999_999:
+            raise ServerEnvironmentsError("GVG 集群编号必须是有效的正整数")
+        if name in GVG_SCOPES and (route, number) != GVG_SCOPES[name][:2]:
+            raise ServerEnvironmentsError("GVG 集群路由或中心号与受控拓扑不一致")
+        env = entry.get("game_environment")
+        if "game_environment" in entry and (not isinstance(env, str) or not env or any(
+                env not in regions[key]["environments"] for key in keys)):
+            raise ServerEnvironmentsError("GVG 集群必须引用每个区域中已登记的环境")
+        if name == "overseas_devgvg" and env not in (None, "dev"):
+            raise ServerEnvironmentsError("海外 DEV GVG 只能关联 dev 环境")
+        primary, nodes = entry.get("primary_node"), entry.get("nodes", [])
+        if primary not in (None, "") and (not isinstance(primary, str) or not _SERVER_ID_PATTERN.fullmatch(primary)):
+            raise ServerEnvironmentsError("GVG 主节点必须是有效的数字服号")
+        if not isinstance(nodes, list) or any(not isinstance(n, str) or not _SERVER_ID_PATTERN.fullmatch(n) for n in nodes):
+            raise ServerEnvironmentsError("GVG 节点必须是数字服号数组")
+        return cls(number, tuple(keys), route, env, primary or None, tuple(nodes))
+
+
 @dataclass(frozen=True)
 class ServerEnvironments:
     regions: dict[str, dict[str, Any]]
     groups: dict[str, dict[str, Any]]
     environment_labels: dict[str, str]
+    gvg_clusters: dict[str, GvgCluster] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | Path) -> "ServerEnvironments":
@@ -120,11 +170,29 @@ class ServerEnvironments:
                 "environments": tuple(environment_keys),
             }
 
+        clusters = raw.get("gvg_clusters", {})
+        if not isinstance(clusters, dict) or not all(isinstance(k, str) and re.fullmatch(r"[\w-]+", k) for k in clusters):
+            raise ServerEnvironmentsError("GVG 集群定义无效")
         return cls(
+            gvg_clusters={name: GvgCluster.parse(name, spec, normalized_regions) for name, spec in clusters.items()},
             regions=normalized_regions,
             groups=normalized_groups,
             environment_labels=normalized_labels,
         )
+
+    def gvg_context_lines(self) -> tuple[str, ...]:
+        lines = []
+        for name, (route, _, label) in GVG_SCOPES.items():
+            cluster = self.gvg_clusters.get(name)
+            if cluster is None:
+                continue
+            regions = '、'.join(cluster.regions)
+            target = cluster.primary_node or next(iter(cluster.nodes), None)
+            rule = f"Debug 开服时间用主节点 {target}" if target else "无主节点号"
+            if name == "overseas_devgvg":
+                rule = '又称海外 GVG 4、海外集群 4，所列区域 DEV 共用。查时和 Debug 开服时间直接用 4，必须显式 overseas，禁止用 2022'
+            lines.append(f"{label} GVG（{name}，{regions}，路由 {route}，中心号 {cluster.number}）：{rule}。")
+        return tuple(lines)
 
     def region_mappings(self) -> tuple[EnvironmentMapping, ...]:
         mappings: list[EnvironmentMapping] = []
