@@ -58,6 +58,52 @@ ENTRY_PAGES = {
 }
 
 
+_CSS_COMMENT = rb"/\*.*?\*/"
+_CSS_STRING = rb'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
+_CSS_SPACE = rb"(?:\s|" + _CSS_COMMENT + rb")*"
+# Match comments and strings too, so text resembling an import inside them is left alone.
+_CSS_IMPORT_OR_LITERAL = re.compile(
+    rb"@import" + _CSS_SPACE
+    + rb"(?:url\(" + _CSS_SPACE + rb"(?P<url>" + _CSS_STRING + rb"|(?:\\.|[^\s\\()'\"])+)"
+    + _CSS_SPACE + rb"\)|(?P<string>" + _CSS_STRING + rb"))"
+    + rb"(?:" + _CSS_COMMENT + rb"|" + _CSS_STRING + rb"|[^;{}'\"/]|/(?!\*))*;"
+    + rb"|" + _CSS_COMMENT + rb"|" + _CSS_STRING,
+    re.IGNORECASE | re.DOTALL,
+)
+_GOOGLE_FONTS_URL = re.compile(rb"https?://fonts\.googleapis\.com(?:[/?#]|$)", re.IGNORECASE)
+
+
+def _strip_external_font_imports(site: Path) -> None:
+    def strip_import(match: re.Match[bytes]) -> bytes:
+        url = match["url"] or match["string"]
+        if url and _GOOGLE_FONTS_URL.match(url.strip(b"'\"")):
+            return b""
+        return match[0]
+
+    assets = site / "_assets"
+    try:
+        stylesheets = list(assets.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("Could not scan CSS assets in %s: %s", assets, exc)
+        return
+
+    for path in stylesheets:
+        if path.suffix.lower() != ".css":
+            continue
+        try:
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            cleaned = _CSS_IMPORT_OR_LITERAL.sub(strip_import, data)
+            if cleaned != data:
+                path.write_bytes(cleaned)
+                logger.info("Removed Google Fonts imports from %s", path)
+        except OSError as exc:
+            logger.warning("Could not strip Google Fonts imports from %s: %s", path, exc)
+
+
 def _sync_entry_pages(site: Path, include_audit_confirm: bool = False) -> None:
     """Keep static entry HTML pages inside <kb_root>/site synchronized for nginx static serving."""
     site.mkdir(parents=True, exist_ok=True)
@@ -74,6 +120,9 @@ def _sync_entry_pages(site: Path, include_audit_confirm: bool = False) -> None:
         data = src.read_bytes()
         if not dst.is_file() or dst.read_bytes() != data:
             dst.write_bytes(data)
+    _strip_external_font_imports(site)
+
+
 DEFAULT_GROUPS = ("系统组", "赛季组", "国服", "其他")
 GROUP_NAME = re.compile(r"[0-9A-Za-z_·一-龥][0-9A-Za-z_·一-龥 -]{0,19}")
 NAME = re.compile(r"^[0-9A-Za-z_·一-龥]{1,20}$")

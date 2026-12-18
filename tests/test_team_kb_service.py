@@ -17,6 +17,85 @@ server = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(server)
 normalize = server.normalize
 
+
+@pytest.mark.parametrize(
+    "font_import",
+    [
+        b"@import url(https://fonts.googleapis.com/css?family=Roboto+Mono|Source+Sans+Pro:300,400,600);",
+        b'''@import url("http://fonts.googleapis.com/css?family=Roboto");''',
+        b"@import url('https://fonts.googleapis.com/css?family=Roboto');",
+        b"@import 'https://fonts.googleapis.com/css?family=Roboto';",
+        b'''@import "http://fonts.googleapis.com/css?family=Roboto" screen;''',
+    ],
+)
+def test_sync_entry_pages_strips_google_fonts_once(tmp_path, monkeypatch, caplog, font_import):
+    site = tmp_path / "site"
+    assets = site / "_assets"
+    assets.mkdir(parents=True)
+    stylesheet = assets / "vue.css"
+    local_css = (
+        b"body{font-family:Roboto,sans-serif}\r\n"
+        b"/* @import 'https://fonts.googleapis.com/example'; */\r\n"
+        b'''a::before{content:"@import 'https://fonts.googleapis.com/example';"}\r\n'''
+    )
+    stylesheet.write_bytes(font_import + local_css)
+    local_stylesheet = assets / "local.css"
+    local_imports = b'@import "local-theme.css";@import url(https://fonts.googleapis.com.example/css);'
+    local_stylesheet.write_bytes(local_imports)
+
+    writes = []
+    write_bytes = Path.write_bytes
+
+    def record_write(path, data):
+        writes.append(path)
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", record_write)
+    with caplog.at_level("INFO", logger="team-kb"):
+        server._sync_entry_pages(site)
+        assert stylesheet.read_bytes() == local_css
+        assert local_stylesheet.read_bytes() == local_imports
+        assert [path for path in writes if path.parent == assets] == [stylesheet]
+        assert "Removed Google Fonts imports" in caplog.text
+
+        writes.clear()
+        caplog.clear()
+        server._sync_entry_pages(site)
+        assert stylesheet.read_bytes() == local_css
+        assert writes == []
+        assert "Removed Google Fonts imports" not in caplog.text
+
+
+def test_sync_entry_pages_continues_after_css_write_error(tmp_path, monkeypatch, caplog):
+    site = tmp_path / "site"
+    assets = site / "_assets"
+    assets.mkdir(parents=True)
+    blocked = assets / "blocked.css"
+    writable = assets / "writable.css"
+    font_import = b"@import url(https://fonts.googleapis.com/css?family=Roboto);"
+    for path in (blocked, writable):
+        path.write_bytes(font_import + b"body{}")
+    write_bytes = Path.write_bytes
+
+    def fail_blocked_write(path, data):
+        if path == blocked:
+            raise PermissionError("mock read-only CSS")
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_blocked_write)
+    server._sync_entry_pages(site)
+    assert (site / "index.html").is_file()
+    assert blocked.read_bytes() == font_import + b"body{}"
+    assert writable.read_bytes() == b"body{}"
+    assert "blocked.css" in caplog.text
+    assert "mock read-only CSS" in caplog.text
+
+
+def test_docsify_aliases_nested_sidebars_to_root():
+    index = (_TOOLS / "index.html").read_text(encoding="utf-8")
+    assert "alias: { '/.*/_sidebar.md': '/_sidebar.md' }" in index
+
+
 TABLE = """---
 负责人: 唐黎艳
 状态: 待补充
