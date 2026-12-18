@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.config import MuliuConfig
-from src.gvg_topology import GVG_TOPOLOGY_PATH, parse_topology_preview
+from src.gvg_topology import GVG_TOPOLOGY_PATH, parse_topology_preview, topology_request
 from src.muliu_executor import MuliuExecutionError, MuliuExecutor, MuliuSubmittedError
 from src.muliu_plan import MuliuPlan, MuliuStep
 from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog
@@ -17,6 +17,41 @@ SPEC = importlib.util.spec_from_file_location("gs1_gvg_topology", SOURCE)
 assert SPEC and SPEC.loader
 wrapper = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(wrapper)
+
+
+@pytest.mark.parametrize(("target", "scope"), [
+    ("海外DEV GVG", "overseas_devgvg"), ("国服Weekly GVG", "weeklygvg"),
+])
+@pytest.mark.parametrize(("verb", "mode"), [
+    ("停服", "preview-stop"), ("关服", "preview-stop"), ("关闭", "preview-stop"), ("停止", "preview-stop"),
+    ("起服", "preview-start"), ("启动", "preview-start"), ("开启", "preview-start"), ("重启", "restart"),
+])
+def test_topology_request_accepts_verbs_before_or_after_target(target, scope, verb, mode):
+    assert topology_request(f" {verb}{target}！ ") == (mode, scope)
+    assert topology_request(f"{target} {verb}") == (mode, scope)
+
+
+@pytest.mark.parametrize(("text", "mode", "scope"), [
+    ("海外GVG 4重启", "restart", "overseas_devgvg"),
+    ("重启overseas_devgvg", "restart", "overseas_devgvg"),
+    ("关闭 海外 dev gvg 4 中心服", "preview-stop", "overseas_devgvg"),
+    ("重启Weekly GVG", "restart", "weeklygvg"),
+    ("重启国服DEV GVG", "restart", "devgvg"),
+    ("关闭国服QA GVG", "preview-stop", "qagvg"),
+    ("启动国服DEV GVG", "preview-start", "devgvg"),
+    ("qa gvg中心服开启。", "preview-start", "qagvg"),
+])
+def test_topology_request_accepts_explicit_scope_aliases(text, mode, scope):
+    assert topology_request(text) == (mode, scope)
+
+
+@pytest.mark.parametrize("text", [
+    "重启GVG 4", "关闭GVG 4", "国服 GVG 起服", "重启海外GVG", "重启海外QA GVG", "海外DEV GVG 5重启",
+    "重启国服Weekly GVG然后改时间", "停服海外DEV GVG并启动2005", "国服Weekly GVG停服后起服",
+    "海外DEV GVG 4当前时间", "查询国服Weekly GVG连接", "海外DEV GVG 连接 5000",
+])
+def test_topology_request_yields_ambiguous_compound_and_query_requests(text):
+    assert topology_request(text) is None
 
 
 @pytest.mark.parametrize(("scope", "cluster"), [("weeklygvg", "4"), ("devgvg", "260005"), ("qagvg", "260006")])

@@ -4,28 +4,45 @@ from __future__ import annotations
 import json
 import re
 
-from .muliu_plan import MuliuPlan, MuliuPlanError
+from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
 from .server_environments import GVG_SCOPES
 
 GVG_TOPOLOGY_PATH = "/home/serverGeneralScript/gvg_topology.py"
 GVG_TOPOLOGY_MODES = {"preview-stop": "stop", "preview-start": "start", "preview-start-after-stop": "start"}
 GVG_TOPOLOGY_LABELS = {key: spec[2] for key, spec in GVG_SCOPES.items()}
 _PREVIEW_LINE = "GVG_TOPOLOGY_PREVIEW "
-_GVG_OPERATION = re.compile(r"(?:国服\s*)?(Weekly|DEV|QA)\s*GVG(?:\s*中心服)?\s*(停服|关服|起服|启动)[。！!]?", re.I)
+_REQUEST_MODES = {
+    "停服": "preview-stop", "关服": "preview-stop", "关闭": "preview-stop", "停止": "preview-stop",
+    "起服": "preview-start", "启动": "preview-start", "开启": "preview-start",
+    "重启": "restart",
+}
+_VERB = "|".join(_REQUEST_MODES)
+_TARGET = (r"(?:(?P<overseas>海外\s*(?:DEV\s*GVG(?:\s*4)?|GVG\s*4)|overseas_devgvg)"
+           r"|(?:国服\s*)?(?P<domestic>Weekly|DEV|QA)\s*GVG)(?:\s*中心服)?")
+_GVG_REQUESTS = (
+    re.compile(rf"(?P<verb>{_VERB})\s*{_TARGET}[。！!]?", re.I),
+    re.compile(rf"{_TARGET}\s*(?P<verb>{_VERB})[。！!]?", re.I),
+)
 
 
 def topology_request(text: str) -> tuple[str, str] | None:
-    """Keep the existing short commands as a fast path for single operations."""
-    overseas = re.fullmatch(r"(?:海外\s*(?:DEV\s*GVG(?:\s*4)?|GVG\s*4)|overseas_devgvg)\s*(?:中心服)?\s*"
-                            r"(停服|关服|起服|启动|重启)[。！!]?", text.strip(), re.I)
-    if overseas:
-        mode = {"起服": "preview-start", "启动": "preview-start", "重启": "restart"}.get(overseas[1], "preview-stop")
-        return mode, "overseas_devgvg"
-    match = _GVG_OPERATION.fullmatch(text.strip())
-    if match is None:
-        return None
-    mode = "preview-stop" if match[2] in {"停服", "关服"} else "preview-start"
-    return mode, match[1].lower() + "gvg"
+    """Recognize a single short command for an explicit GVG scope."""
+    text = text.strip()
+    for pattern in _GVG_REQUESTS:
+        match = pattern.fullmatch(text)
+        if match:
+            scope = "overseas_devgvg" if match["overseas"] else match["domestic"].lower() + "gvg"
+            return _REQUEST_MODES[match["verb"]], scope
+    return None
+
+
+def build_topology_plan(mode: str, scope: str) -> MuliuPlan:
+    """Build the preview plan for a recognized topology request."""
+    region, _, label = GVG_SCOPES[scope]
+    modes = ("preview-stop", "preview-start-after-stop") if mode == "restart" else (mode,)
+    return MuliuPlan(f"{label} GVG 启停预检", [
+        MuliuStep(GVG_TOPOLOGY_PATH, [item, scope], "按 GS-1 拓扑生成执行批次") for item in modes
+    ], route_scope=region)
 
 
 def validate_topology_steps(plan: MuliuPlan) -> bool:

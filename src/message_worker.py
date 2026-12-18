@@ -19,7 +19,10 @@ from .conversation_log import ConversationLogEntry
 from .conversation import ConversationStore
 from .gmt_server_tab import GMT_TAB_PATH, GmtError, parse_preview as parse_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH, GvgQueryError, WeeklyGvgScope, change_request, parse_preview
-from .gvg_topology import GVG_TOPOLOGY_LABELS, GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH, parse_topology_preview, topology_request
+from .gvg_topology import (
+    GVG_TOPOLOGY_LABELS, GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH,
+    build_topology_plan, parse_topology_preview, topology_request,
+)
 from .message_jobs import MessageJobStore
 from .muliu_executor import MuliuExecutionError, MuliuExecutionResult, MuliuSubmittedError
 from .muliu_firewall import MuliuFirewallError
@@ -367,13 +370,8 @@ class MessageJobProcessor:
                 await self._ask_team_kb(message_id, job, question)
                 return
             topology = topology_request(job.text)
-            if topology:
-                mode, scope = topology
-                modes = ("preview-stop", "preview-start-after-stop") if mode == "restart" else (mode,)
-                preview = MuliuPlan(f"{GVG_TOPOLOGY_LABELS[scope]} GVG 启停预检", [
-                    MuliuStep(GVG_TOPOLOGY_PATH, [item, scope], "按 GS-1 拓扑生成执行批次") for item in modes
-                ], route_scope=GVG_SCOPES[scope][0])
-                await self._queue_worker_preview(job, preview)
+            if topology is not None:
+                await self._queue_worker_preview(job, build_topology_plan(*topology))
                 return
             gvg_request = change_request(job.text)
             if gvg_request is not None:

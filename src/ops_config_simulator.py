@@ -10,6 +10,7 @@ import httpx
 from pathlib import PurePosixPath
 from typing import Any
 
+from .gvg_topology import build_topology_plan, topology_request
 from .muliu_firewall import MuliuFirewall, MuliuFirewallError
 from .muliu_plan import MuliuPlanError, MuliuPlanKind, MuliuStep
 from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner, MuliuPlanningProgress
@@ -28,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 _STAGES = {"initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden"}
 _STAGES |= {"full_fallback_" + stage for stage in _STAGES}
+_TOPOLOGY_STAGE = "topology_fast_path"
+_STAGES.add(_TOPOLOGY_STAGE)
 
 
 class _PipelineTimeout(Exception):
@@ -152,10 +155,17 @@ class OpsConfigSimulator:
 
         async def pipeline() -> None:
             nonlocal phase
-            generation = await self._planner.create_plan_with_trace(text)
+            topology = topology_request(text)
+            if topology is None:
+                generation = await self._planner.create_plan_with_trace(text)
+                mark(0, "pass", "已生成有效决策")
+            else:
+                generation = MuliuPlanGeneration(
+                    plan=build_topology_plan(*topology), raw_responses=(), response_stages=(_TOPOLOGY_STAGE,),
+                )
+                mark(0, "pass", "已通过 GVG 拓扑快捷路径生成预检计划")
             plan = generation.plan
             result["trace"] = _trace(generation)
-            mark(0, "pass", "已生成有效决策")
             if plan.kind is not MuliuPlanKind.OPERATION:
                 result.update(kind=plan.kind.value, kind_label=_LABELS[plan.kind.value], summary=_public_text(plan.summary))
                 mark(4, "skip", "该类请求无需执行命令")

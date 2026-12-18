@@ -3,15 +3,18 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from src.conversation import ConversationStore
 from src.gvg_connection import (GVG_QUERY_PATH, GvgChangeStore, GvgQueryError, WeeklyGvgChange,
                                 WeeklyGvgScope, change_request, parse_preview)
 from src.gvg_topology import GVG_TOPOLOGY_PATH
-from src.message_worker import _plan_to_json
+from src.message_jobs import MessageJobStore
+from src.message_worker import MessageJobProcessor, _plan_to_json
 from src.muliu_firewall import MuliuFirewall, MuliuFirewallError
-from src.muliu_plan import MuliuPlan, MuliuStep
+from src.muliu_plan import MuliuPlan, MuliuStep, parse_plan
 from src.muliu_planner import MuliuPlanner, convert_time_arguments
 from src.muliu_routing import MuliuPlanRouteResolver, MuliuRoutingError
 from src.muliu_script_catalog import MuliuScriptCatalog, MuliuCallContractError
@@ -136,6 +139,42 @@ def test_connection_and_topology_scope_isolation(scope, region, foreign):
             resolver.resolve(plan(GVG_QUERY_PATH, [mode, scope, foreign], region))
     with pytest.raises(MuliuRoutingError):
         resolver.resolve(plan(GVG_QUERY_PATH, ['apply', scope, 'a'*16, foreign], None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text,scope,region,expected_modes', [
+    ('重启海外DEV GVG', SCOPE, 'overseas', ['preview-stop', 'preview-start-after-stop']),
+    ('重启国服Weekly GVG', 'weeklygvg', 'cn', ['preview-stop', 'preview-start-after-stop']),
+    ('国服Weekly GVG重启', 'weeklygvg', 'cn', ['preview-stop', 'preview-start-after-stop']),
+    ('关闭海外DEV GVG', SCOPE, 'overseas', ['preview-stop']),
+    ('启动国服DEV GVG', 'devgvg', 'cn', ['preview-start']),
+])
+async def test_feishu_topology_short_command_queues_read_preview(tmp_path, text, scope, region, expected_modes):
+    config = make_config()
+    config = replace(config, runtime=replace(config.runtime, role='gateway'))
+    store = MessageJobStore(tmp_path / 'jobs.db')
+    store.initialize()
+    store.create_if_new('om_topology', 'event', 'oc_group', 'ou_requester', text, chat_type='group')
+    planner = SimpleNamespace(create_plan_with_trace=AsyncMock(side_effect=AssertionError('shortcut reached planner')))
+    feishu = SimpleNamespace(reply_text=AsyncMock(), reply_card=AsyncMock())
+    processor = MessageJobProcessor(
+        config, store, ConversationStore(4), None, feishu, operation_planner=planner,
+        muliu_firewall=MuliuFirewall(config.muliu, CONTRACTS),
+        route_resolver=MuliuPlanRouteResolver(str(ENV), CONTRACTS),
+    )
+
+    await processor.process_one('om_topology')
+
+    planner.create_plan_with_trace.assert_not_awaited()
+    feishu.reply_text.assert_not_awaited()
+    feishu.reply_card.assert_not_awaited()
+    job = store.claim_next_worker_job('test-worker')
+    assert job is not None and job.route_region == region
+    preview = parse_plan(job.plan_json)
+    assert preview.route_scope == region and CONTRACTS.is_read_only(preview)
+    assert [(step.path, step.args) for step in preview.steps] == [
+        (GVG_TOPOLOGY_PATH, [mode, scope]) for mode in expected_modes
+    ]
 
 
 def test_connection_switch_and_scope_bound_recovery(tmp_path):

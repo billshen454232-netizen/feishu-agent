@@ -16,7 +16,7 @@ from src.muliu_executor import MuliuExecutor, MuliuHttpClient
 from src.muliu_firewall import MuliuFirewall
 from src.muliu_planner import MuliuPlanner
 from src.muliu_routing import MuliuPlanRouteResolver, MuliuRoutingError
-from src.muliu_script_catalog import MuliuScriptCatalog
+from src.muliu_script_catalog import MuliuCallContractError, MuliuCallContracts, MuliuScriptCatalog
 from src.ops_config_drafts import OpsConfigDraftStore
 from src.ops_config_simulator import OpsConfigSimulator
 from test_ops_config_drafts import CONFIG, CSRF, EDITOR, TestAccessVerifier, _headers, configuration
@@ -26,7 +26,7 @@ ROOT = '/home/serverGeneralScript'
 
 
 @pytest.fixture
-def sandbox(tmp_path, monkeypatch):
+def sandbox(tmp_path, monkeypatch, request):
     catalog = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md')
     contracts = catalog.read_call_contracts()
     planner = MuliuPlanner(None, catalog, 10, plan_repair_attempts=0)
@@ -34,13 +34,18 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(planner, '_generate', answer)
     firewall = MuliuFirewall(MuliuConfig(script_root=ROOT), contracts)
     env = CONFIG / 'server_environments.json'
-    routes = MuliuPlanRouteResolver(str(env), contracts)
     db = tmp_path / 'sandbox.sqlite3'
     report = ExecutionReportStore(db)
     report.initialize()
-    drafts = OpsConfigDraftStore(db, env.read_text(encoding='utf-8'), catalog.read())
+    drafts = OpsConfigDraftStore(db, env, catalog.read())
     drafts.initialize()
+    if getattr(request, 'param', None) == 'without_overseas':
+        data = drafts.current().data()
+        del data['gvg_clusters']['overseas_devgvg']
+        drafts.publish({'server_environments': data, 'expected_published_revision': 0}, editor=EDITOR)
+    routes = MuliuPlanRouteResolver(str(env), contracts, drafts)
     before = drafts.state()
+    db_before = db.read_bytes()
     forbidden = Mock(side_effect=AssertionError('sandbox reached a side-effect boundary'))
     for cls, methods in [(MuliuExecutor, ['execute_plan']), (MuliuHttpClient, ['execute_step', 'save_arguments', 'execute_task']),
                          (MessageJobStore, ['create_if_new', 'queue_for_worker', 'queue_read_query_for_worker']),
@@ -53,6 +58,7 @@ def sandbox(tmp_path, monkeypatch):
         yield client, answer, routes
     forbidden.assert_not_called()
     assert drafts.state() == before
+    assert db.read_bytes() == db_before
 
 
 def step(script, *args):
@@ -136,6 +142,62 @@ def test_read_operation(sandbox):
     assert result['kind'] == 'operation' and result['read_only'] is True
     assert result['route']['region'] == 'cn'
     assert [c['status'] for c in result['checks']] == ['pass'] * 5
+
+
+@pytest.mark.parametrize('text,scope,region', [
+    ('重启海外DEV GVG', 'overseas_devgvg', 'overseas'),
+    ('重启国服Weekly GVG', 'weeklygvg', 'cn'),
+])
+def test_topology_restart_skips_planner(sandbox, monkeypatch, text, scope, region):
+    client, answer, _ = sandbox
+    planner = AsyncMock(side_effect=AssertionError('shortcut reached planner'))
+    monkeypatch.setattr(MuliuPlanner, 'create_plan_with_trace', planner)
+
+    response = client.post(URL, json={'text': text}, headers=_headers('viewer'))
+
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    planner.assert_not_awaited()
+    answer.assert_not_awaited()
+    result = response.json()
+    assert result['kind'] == 'operation' and result['read_only'] is True
+    assert result['route_scope'] == result['route']['region'] == region
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+    assert [s['args'] for s in result['steps']] == [['preview-stop', scope], ['preview-start-after-stop', scope]]
+    assert [s['contract_name'] for s in result['steps']] == [f'preview-{region}-gvg-topology'] * 2
+    assert result['trace']['stages'] == ['topology_fast_path'] and result['trace']['ai_calls'] == []
+
+
+@pytest.mark.parametrize('sandbox', ['without_overseas'], indirect=True)
+def test_topology_restart_without_active_overseas_registration(sandbox):
+    client, answer, _ = sandbox
+    response = client.post(URL, json={'text': '重启海外DEV GVG'}, headers=_headers('viewer'))
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result['kind'] == 'error' and result['route'] is None
+    assert [c['status'] for c in result['checks']] == ['pass', 'pass', 'pass', 'fail', 'skip']
+    assert result['summary'] == '无法选择唯一目标区域，请核对服号与区域。'
+    assert result['trace']['stages'] == ['topology_fast_path'] and result['trace']['ai_calls'] == []
+    answer.assert_not_awaited()
+
+
+@pytest.mark.parametrize('gate', ['contract', 'firewall'])
+def test_topology_restart_cannot_bypass_validation(sandbox, monkeypatch, gate):
+    client, answer, _ = sandbox
+    if gate == 'contract':
+        monkeypatch.setattr(MuliuCallContracts, 'validate', Mock(side_effect=MuliuCallContractError('拒绝合同')))
+    else:
+        monkeypatch.setattr(MuliuFirewall, '_validate_path', reject_path)
+
+    response = client.post(URL, json={'text': '重启国服Weekly GVG'}, headers=_headers('viewer'))
+
+    assert response.status_code == 200
+    result = response.json()
+    index = 1 if gate == 'contract' else 2
+    assert result['kind'] == 'error' and result['route'] is None
+    assert [c['status'] for c in result['checks']] == ['pass'] * index + ['fail'] + ['skip'] * (4 - index)
+    assert result['trace']['stages'] == ['topology_fast_path'] and result['trace']['ai_calls'] == []
+    answer.assert_not_awaited()
 
 
 def test_write_operation(sandbox):
