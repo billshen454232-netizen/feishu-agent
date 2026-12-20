@@ -1,6 +1,7 @@
 """Gateway storage for nightly Team KB gap-audit queues and triage reports."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import closing, nullcontext
 import csv
 from html import escape
@@ -188,13 +189,13 @@ class _SourceOwnership:
         return next((str(row[key]).strip() for key in keys if row[key] and str(row[key]).strip()), "")
 
     def group(self, row: sqlite3.Row) -> str:
-        hint = self._first(row, "r_group_hint", "q_group_hint")
-        if hint:
-            return hint
         chat_type = self._first(row, "q_chat_type", "j_chat_type")
-        if chat_type and chat_type != "group":
-            return ""
-        return self.group_hints.get(self.chat_id(row), "")
+        if not chat_type or chat_type == "group":
+            # Prefer the current mapping over the snapshot taken when the question arrived.
+            mapped_group = self.group_hints.get(self.chat_id(row))
+            if mapped_group:
+                return mapped_group
+        return self._first(row, "r_group_hint", "q_group_hint")
 
     def chat_id(self, row: sqlite3.Row) -> str:
         return self._first(row, "r_chat_id", "q_chat_id", "j_chat_id")
@@ -232,6 +233,30 @@ class _SourceOwnership:
     def event_fields(self, row: sqlite3.Row) -> dict[str, str]:
         name, user_id = self.asker(row)
         return {"group": self.group(row), "asker": name, "asker_id": user_id, "chat_id": self.chat_id(row)}
+
+    def by_source_id(self, source_ids: set[str]) -> dict[str, sqlite3.Row]:
+        rows: dict[str, sqlite3.Row] = {}
+        for alias, table, key, event_at in (
+            ('r', 'qa_records', 'message_id', 'COALESCE(NULLIF(r.feedback_at,0), r.created_at)'),
+            ('q', 'team_kb_questions', 'question_id', 'COALESCE(NULLIF(q.answered_at,0), q.asked_at)'),
+            ('j', 'message_jobs', 'message_id', 'j.created_at'),
+        ):
+            missing = sorted(source_ids - rows.keys())
+            if not missing:
+                break
+            if table not in self.tables:
+                continue
+            source_id = f'{alias}.{key}'
+            joins, columns = self.related(alias, source_id)
+            for start in range(0, len(missing), 500):
+                batch = missing[start : start + 500]
+                placeholders = ','.join('?' * len(batch))
+                found = self.conn.execute(
+                    f'SELECT {source_id} AS source_id, {event_at} AS event_at, {columns} '
+                    f'FROM {table} {alias} {joins} WHERE {source_id} IN ({placeholders})', batch,
+                )
+                rows.update((row['source_id'], row) for row in found)
+        return rows
 
 
 class TeamKbAuditStore:
@@ -338,6 +363,7 @@ class TeamKbAuditStore:
                     conn.execute(f"ALTER TABLE team_kb_audit_items ADD COLUMN {col} {col_def}")
             conn.commit()
         self.backfill_audit_ownership()
+        self.recompute_ungrouped_audit_items()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.database_path)
@@ -361,33 +387,98 @@ class TeamKbAuditStore:
             if not pending:
                 return 0
             ownership = _SourceOwnership(conn)
-            by_window: dict[tuple[int, int], dict[str, list[int]]] = {}
-            for item in pending:
-                start, end = int(item['window_start'] or 0), int(item['window_end'] or 0)
-                window = (start, end) if start and end >= start else (0, 0)
-                full_norm = _audit_norm(item['question'])
-                norm = item['norm_question']
-                # Older reports capped the stored norm at 300 characters. Match the full text when available.
-                if not norm or norm == full_norm[:300]:
-                    norm = full_norm
-                if norm:
-                    by_window.setdefault(window, {}).setdefault(norm, []).append(item['item_id'])
             updates = []
-            for (start, end), items in by_window.items():
-                matches = self._historical_sources(ownership, start, end, set(items))
-                for norm, rows in matches.items():
-                    groups = {ownership.group(row) for row in rows}
-                    if len(groups) != 1:
-                        continue
-                    events = [{**ownership.event_fields(row), 'timestamp': row['event_at']} for row in rows]
-                    owner = summarize_askers(events)
-                    source_ids = json.dumps([row['source_id'] for row in rows])
-                    group = groups.pop()
-                    updates.extend((group, owner, source_ids, item_id) for item_id in items[norm])
+            for items, rows in self._historical_matches(ownership, pending):
+                groups = {ownership.group(row) for row in rows}
+                if len(groups) != 1:
+                    continue
+                group = groups.pop()
+                if group == UNGROUPED:
+                    group = ''
+                owner = self._source_owner(ownership, rows)
+                source_ids = json.dumps([row['source_id'] for row in rows])
+                updates.extend((group, owner, source_ids, item['item_id']) for item in items)
             return conn.executemany(
-                "UPDATE team_kb_audit_items SET suggested_group=?, suggested_owner=?, source_ids_json=? "
+                "UPDATE team_kb_audit_items SET suggested_group=COALESCE(NULLIF(?, ''), suggested_group), "
+                "suggested_owner=COALESCE(NULLIF(?, ''), suggested_owner), source_ids_json=? "
                 "WHERE item_id=? AND source_ids_json='[]' AND status IN ('open','reviewing','covered')", updates,
             ).rowcount
+
+    def recompute_ungrouped_audit_items(self) -> int:
+        """Assign pending ungrouped items when their surviving sources agree on a group."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            pending = conn.execute(
+                "SELECT i.item_id, i.norm_question, i.question, i.source_ids_json, r.window_start, r.window_end "
+                "FROM team_kb_audit_items i LEFT JOIN team_kb_audit_reports r USING (report_id) "
+                "WHERE i.status IN ('open','reviewing','covered') "
+                "AND (i.suggested_group IS NULL OR TRIM(i.suggested_group) IN ('', ?))", (UNGROUPED,),
+            ).fetchall()
+            if not pending:
+                return 0
+            ownership = _SourceOwnership(conn)
+            legacy: list[sqlite3.Row] = []
+            linked: dict[int, list[str]] = {}
+            all_ids: set[str] = set()
+            for item in pending:
+                try:
+                    ids = json.loads((item['source_ids_json'] or '').strip() or '[]')
+                except ValueError:
+                    continue
+                if ids == []:
+                    legacy.append(item)
+                elif isinstance(ids, list):
+                    valid_ids = list(dict.fromkeys(mid for mid in ids if isinstance(mid, str) and mid.strip()))
+                    linked[item['item_id']] = valid_ids
+                    all_ids.update(valid_ids)
+
+            updates = []
+
+            def add_matches(item_ids: list[int], rows: list[sqlite3.Row], source_ids: str | None = None) -> None:
+                groups = {ownership.group(row) for row in rows}
+                if len(groups) != 1 or groups & {'', UNGROUPED}:
+                    return
+                group = groups.pop()
+                owner = self._source_owner(ownership, rows)
+                updates.extend((group, owner, source_ids, item_id) for item_id in item_ids)
+
+            sources = ownership.by_source_id(all_ids)
+            for item_id, ids in linked.items():
+                add_matches([item_id], [sources[mid] for mid in ids if mid in sources])
+            for items, rows in self._historical_matches(ownership, legacy):
+                add_matches([item['item_id'] for item in items], rows, json.dumps([row['source_id'] for row in rows]))
+            return conn.executemany(
+                "UPDATE team_kb_audit_items SET suggested_group=?, "
+                "suggested_owner=CASE WHEN COALESCE(TRIM(suggested_owner), '')='' "
+                "AND ? != '' THEN ? ELSE suggested_owner END, source_ids_json=COALESCE(?, source_ids_json) "
+                "WHERE item_id=?", ((group, owner, owner, ids, item_id) for group, owner, ids, item_id in updates),
+            ).rowcount
+
+    @staticmethod
+    def _source_owner(ownership: _SourceOwnership, rows: list[sqlite3.Row]) -> str:
+        events = []
+        for row in rows:
+            name, user_id = ownership.asker(row)
+            events.append({'asker': name, 'asker_id': user_id, 'timestamp': row['event_at']})
+        return summarize_askers(events)
+
+    def _historical_matches(
+        self, ownership: _SourceOwnership, pending: list[sqlite3.Row],
+    ) -> Iterator[tuple[list[sqlite3.Row], list[sqlite3.Row]]]:
+        by_window: dict[tuple[int, int], dict[str, list[sqlite3.Row]]] = {}
+        for item in pending:
+            start, end = int(item['window_start'] or 0), int(item['window_end'] or 0)
+            window = (start, end) if start and end >= start else (0, 0)
+            full_norm = _audit_norm(item['question'])
+            norm = item['norm_question']
+            # Older reports capped the stored norm at 300 characters. Match the full text when available.
+            if not norm or norm == full_norm[:300]:
+                norm = full_norm
+            if norm:
+                by_window.setdefault(window, {}).setdefault(norm, []).append(item)
+        for (start, end), items in by_window.items():
+            for norm, rows in self._historical_sources(ownership, start, end, set(items)).items():
+                yield items[norm], rows
 
     @staticmethod
     def _historical_sources(ownership: _SourceOwnership, start: int, end: int,
@@ -1796,11 +1887,8 @@ class TeamKbAuditStore:
             where = status_where
             params = list(status_params)
             if clean_group and clean_group != "all":
-                if clean_group == "未分组":
-                    where += " AND TRIM(COALESCE(suggested_group, '')) = ''"
-                else:
-                    where += " AND TRIM(COALESCE(suggested_group, '')) = ?"
-                    params.append(clean_group)
+                where += " AND COALESCE(NULLIF(TRIM(suggested_group), ''), '未分组') = ?"
+                params.append(clean_group)
             total = int(conn.execute(f"SELECT COUNT(*) FROM team_kb_audit_items WHERE {where}", params).fetchone()[0])
             rows = conn.execute(
                 f"SELECT * FROM team_kb_audit_items WHERE {where} "

@@ -93,6 +93,7 @@ def test_message_routing_settings_switch_and_persist_group_changes(tmp_path):
     assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": ["oc_ops"]}).status_code == 400
     assert client.put(groups_url, headers=HEADERS, json=groups).json() == {
         "message_routing_groups": {"oc_wiki": "wiki", "oc_ops": "operations"},
+        "recomputed_audit_items": 0,
     }
     assert client.put(mode_url, headers=HEADERS, json={"mode": "wiki_group"}).status_code == 200
     assert client.put(groups_url, headers=HEADERS, json={**groups, "wiki": []}).status_code == 409
@@ -661,9 +662,64 @@ def test_message_routing_groups_supports_optional_wiki_group_hints(tmp_path):
     assert res.json() == {
         "message_routing_groups": {"oc_battle": "wiki", "oc_general": "wiki", "oc_season": "wiki", "oc_ops": "operations"},
         "wiki_group_hints": {"oc_battle": "战斗组", "oc_season": "赛季组"},
+        "recomputed_audit_items": 0,
     }
     assert client.put(groups_url, headers=HEADERS, json={"wiki": ["oc_battle bad*group"], "operations": []}).status_code == 400
     assert client.get("/api/summary").json()["wiki_group_hints"] == {"oc_battle": "战斗组", "oc_season": "赛季组"}
     assert _store(tmp_path).wiki_group_hints() == {"oc_battle": "战斗组", "oc_season": "赛季组"}
+
+
+def test_saving_routing_groups_recomputes_pending_audit_items(tmp_path):
+    from src.team_kb_audit import TeamKbAuditStore
+    from src.team_kb_questions import TeamKbQuestionStore
+
+    store = _store(tmp_path)
+    audit = TeamKbAuditStore(store.database_path)
+    questions = TeamKbQuestionStore(store.database_path)
+    audit.initialize()
+    questions.initialize()
+    questions.ask("source", "oc_system", "旧问题", chat_type="group", user_name="张三", now=110)
+    audit.save_report({"report_id": "legacy", "items": [
+        {"question": "旧问题", "source_ids": ["source"], "suggested_group": "未分组"},
+    ]}, now=120)
+    client = _client_with(create_admin_app(store, wiki_chat_routing_available=True, team_kb_audit=audit))
+    url = "/api/settings/message-routing-groups"
+    bad = client.put(url, headers=HEADERS, json={"wiki": ["oc_system系统组"], "operations": []})
+    assert bad.status_code == 400
+    assert bad.json()["detail"] == "群 ID 与组名之间必须用空格分隔，例如：oc_xxx 战斗组"
+    assert store.wiki_group_hints() == {}
+    assert audit.workbench_audit_page(group="未分组")["total"] == 1
+
+    payload = {"wiki": ["oc_system 系统组"], "operations": []}
+    saved = client.put(url, headers=HEADERS, json=payload)
+    assert saved.status_code == 200
+    assert saved.json() == {
+        "message_routing_groups": {"oc_system": "wiki"},
+        "wiki_group_hints": {"oc_system": "系统组"},
+        "recomputed_audit_items": 1,
+    }
+    item, = audit.workbench_audit_page(group="系统组")["items"]
+    assert item["suggested_owner"] == "张三"
+    assert client.put(url, headers=HEADERS, json=payload).json()["recomputed_audit_items"] == 0
+
+
+def test_routing_groups_save_survives_recompute_error(tmp_path, monkeypatch):
+    from src.team_kb_audit import TeamKbAuditStore
+
+    store = _store(tmp_path)
+    audit = TeamKbAuditStore(store.database_path)
+    audit.initialize()
+
+    def fail():
+        raise RuntimeError("recompute failed")
+
+    monkeypatch.setattr(audit, "recompute_ungrouped_audit_items", fail)
+    client = _client_with(create_admin_app(store, wiki_chat_routing_available=True, team_kb_audit=audit))
+    saved = client.put("/api/settings/message-routing-groups", headers=HEADERS,
+                       json={"wiki": ["oc_system 系统组"], "operations": []})
+    assert saved.status_code == 200
+    assert saved.json()["recomputed_audit_items"] == 0
+    assert store.message_routing_groups() == {"oc_system": "wiki"}
+    assert store.wiki_group_hints() == {"oc_system": "系统组"}
 
 

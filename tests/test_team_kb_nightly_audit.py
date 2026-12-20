@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -1144,6 +1145,81 @@ def test_admin_review_toggle_syncs_to_jks_and_allows_direct_upload(monkeypatch, 
         assert kb.require_review is True
 
 
+def test_backfill_keeps_existing_group_without_wiki_mapping(tmp_path):
+    db = tmp_path / "backfill.sqlite3"
+    audit, questions, reports = TeamKbAuditStore(db), TeamKbQuestionStore(db), ExecutionReportStore(db)
+    for store in (audit, questions, reports):
+        store.initialize()
+    questions.ask("source", "oc_system", "登录 失败？", now=110, chat_type="group", user_name="张三")
+    audit.save_report({"report_id": "legacy", "window_start": 100, "window_end": 120, "items": [
+        {"question": "登录失败", "suggested_group": "历史组"},
+    ]}, now=120)
+
+    assert reports.wiki_group_hints() == {}
+    assert audit.backfill_audit_ownership() == 1
+    x, = audit.workbench_audit_page()["items"]
+    assert (x["suggested_group"], x["suggested_owner"], x["source_ids"]) == ("历史组", "张三", ["source"])
+    assert audit.backfill_audit_ownership() == 0
+
+
+def test_recompute_ungrouped_audit_items_matches_current_origin_groups(tmp_path):
+    from src.message_jobs import MessageJobStore
+
+    db = tmp_path / "recompute.sqlite3"
+    audit, questions, reports, qa, jobs = (
+        TeamKbAuditStore(db), TeamKbQuestionStore(db), ExecutionReportStore(db), QaStore(db), MessageJobStore(db))
+    for store in (audit, questions, reports, qa, jobs):
+        store.initialize()
+    qa.record("qa", "问题", "原回答", sources={}, model="", elapsed_ms=0, domain=DOMAIN_TEAM_KB,
+              chat_id="oc_a", group_hint="旧映射", asker_name="张三", now=108)
+    questions.ask("same", "oc_same", "同组问题", now=109, chat_type="group", user_name="李四")
+    questions.ask("other", "oc_b", "其他组问题", now=111, chat_type="group")
+    questions.ask("unknown", "oc_unknown", "无映射问题", now=112, chat_type="group")
+    questions.ask("outside", "oc_b", "旧题文", now=220, chat_type="group")
+    jobs.create_if_new("job", "evt", "oc_a", "ou_job", "问题：旧 题文？", chat_type="group", now=115)
+    jobs.set_user_name("job", "王五")
+    cases = [
+        ("linked", "open", " 未分组 ", "", ["qa", "same", "expired"]),
+        ("owner", "reviewing", "   ", "已有提问人", ["same"]),
+        ("job_only", "covered", "", "", ["job"]),
+        ("旧题文", "covered", "", "", []),
+        ("conflict", "open", "未分组", "", ["same", "other"]),
+        ("partial", "open", "未分组", "", ["same", "unknown"]),
+        ("unmapped", "open", "未分组", "", ["unknown"]),
+        ("no_source", "open", "未分组", "", ["expired"]),
+        ("resolved", "resolved", "未分组", "", ["same"]),
+        ("ignored", "ignored", "未分组", "", ["same"]),
+        ("dismissed", "dismissed", "未分组", "", ["same"]),
+        ("grouped", "open", "原有组", "", ["same"]),
+    ]
+    audit.save_report({"report_id": "old", "window_start": 100, "window_end": 120, "items": [
+        dict(question=question, source_ids=ids) for question, _, _, _, ids in cases
+    ]}, now=120)
+    with sqlite3.connect(db) as conn:
+        conn.executemany("UPDATE team_kb_audit_items SET status=?, suggested_group=?, suggested_owner=? WHERE question=?",
+                         [(status, group, owner, question) for question, status, group, owner, _ in cases])
+        conn.execute("UPDATE team_kb_audit_items SET source_ids_json='' WHERE question='旧题文'")
+    reports.set_wiki_group_hints({"oc_a": "系统组", "oc_same": "系统组", "oc_b": "战斗组"})
+
+    assert audit.recompute_ungrouped_audit_items() == 4
+    assert audit.recompute_ungrouped_audit_items() == 0
+    with sqlite3.connect(db) as conn:
+        actual = {q: (st, group, owner, json.loads(ids)) for q, st, group, owner, ids in conn.execute(
+            "SELECT question, status, suggested_group, suggested_owner, source_ids_json FROM team_kb_audit_items"
+        )}
+    assert actual == {
+        **{q: (st, group, owner, ids) for q, st, group, owner, ids in cases[4:]},
+        "linked": ("open", "系统组", "李四、张三", ["qa", "same", "expired"]),
+        "owner": ("reviewing", "系统组", "已有提问人", ["same"]),
+        "job_only": ("covered", "系统组", "王五", ["job"]),
+        "旧题文": ("covered", "系统组", "王五", ["job"]),
+    }
+
+    reports.set_wiki_group_hints({"oc_unknown": "补配组"})
+    audit.initialize()
+    assert [row["question"] for row in audit.workbench_audit_page(group="补配组")["items"]] == ["unmapped"]
+
+
 def test_feedback_and_nightly_queue_derive_group_and_asker_from_origin(tmp_path):
     from src.message_jobs import MessageJobStore
 
@@ -1152,9 +1228,9 @@ def test_feedback_and_nightly_queue_derive_group_and_asker_from_origin(tmp_path)
         QaStore(db), TeamKbQuestionStore(db), TeamKbAuditStore(db), ExecutionReportStore(db), MessageJobStore(db))
     for store in (qa, questions, audit, reports, jobs):
         store.initialize()
-    reports.set_wiki_group_hints({"oc_mapped": "映射组", "oc_private": "错误映射"})
+    reports.set_wiki_group_hints({"oc_current": "映射组", "oc_private": "错误映射"})
     sources = [{"group": "文档组", "title": "引用资料"}]
-    jobs.create_if_new("mapped", "evt_mapped", "oc_mapped", "ou_job", "群聊问题", chat_type="group", now=100)
+    jobs.create_if_new("mapped", "evt_mapped", "oc_current", "ou_job", "群聊问题", chat_type="group", now=100)
     jobs.set_user_name("mapped", "当前消息姓名")
     jobs.create_if_new("private", "evt_private", "oc_private", "ou_known", "私聊问题", chat_type="p2p", now=100)
     jobs.create_if_new("historical", "evt_history", "oc_else", "ou_known", "历史问题", chat_type="group", now=90)
@@ -1192,10 +1268,15 @@ def test_feedback_and_nightly_queue_derive_group_and_asker_from_origin(tmp_path)
         assert "历史姓名" not in content
     events = {row["id"]: row for row in audit.collect_nightly_queue(since_ts=100, now=105)["items"]}
     assert {mid: (row["group"] or "未分组", row["asker"]) for mid, row in events.items()} == expected
-    assert (events["mapped"]["chat_id"], events["mapped"]["asker_id"]) == ("oc_mapped", "ou_job")
-    reports.set_wiki_group_hints({"oc_mapped": "新映射组"})
-    assert audit.workbench_feedback_page(group="新映射组")["total"] == 1
-    assert audit.workbench_feedback_page(group="问题表来源组")["total"] == 1
+    assert (events["mapped"]["chat_id"], events["mapped"]["asker_id"]) == ("oc_current", "ou_job")
+    reports.set_wiki_group_hints({"oc_mapped": "新映射组", "oc_unknown": "补配组"})
+    for group, ids in (("新映射组", {"hint", "failed_hint"}), ("补配组", {"no_map", "failed"})):
+        page = audit.workbench_feedback_page(group=group)
+        assert page["total"] == 2
+        assert {(row["id"], row["group"]) for row in page["items"]} == {(mid, group) for mid in ids}
+        content = audit.export_workbench_feedback(fmt="csv", group=group)["content"]
+        exported = csv.DictReader(io.StringIO(content.lstrip("\ufeff")))
+        assert {(row["ID"], row["归属组"]) for row in exported} == {(mid, group) for mid in ids}
 
 
 def test_qa_feedback_recovers_user_name_from_db_after_restart(tmp_path):

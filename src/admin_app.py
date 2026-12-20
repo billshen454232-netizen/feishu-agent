@@ -18,6 +18,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .access_auth import AccessDenied, CloudflareAccessVerifier
@@ -323,6 +324,8 @@ def create_admin_app(
                 if route == "wiki":
                     m = re.fullmatch(r"(oc_[A-Za-z0-9_-]+)(?:[\s|,，:：]+(.+))?", cleaned)
                     if not m:
+                        if re.match(r"oc_[A-Za-z0-9_-]+[^\x00-\x7f\s]", cleaned):
+                            raise HTTPException(status_code=400, detail="群 ID 与组名之间必须用空格分隔，例如：oc_xxx 战斗组")
                         raise HTTPException(status_code=400, detail="群 ID 必须以 oc_ 开头")
                     chat_id = m.group(1)
                     hint = (m.group(2) or "").strip()
@@ -344,7 +347,13 @@ def create_admin_app(
         store.set_message_routing_groups(groups)
         store.set_wiki_group_hints(hints)
         logger.info("message routing groups updated count=%s hints=%s operator=%s", len(groups), len(hints), request.state.operator)
-        res: dict[str, Any] = {"message_routing_groups": groups}
+        recomputed = 0
+        if team_kb_audit is not None:
+            try:
+                recomputed = await run_in_threadpool(team_kb_audit.recompute_ungrouped_audit_items)
+            except Exception:
+                logger.exception("failed to recompute ungrouped audit items after saving routing groups")
+        res: dict[str, Any] = {"message_routing_groups": groups, "recomputed_audit_items": recomputed}
         if hints:
             res["wiki_group_hints"] = hints
         return res
@@ -1288,7 +1297,7 @@ _INDEX_HTML = r"""<!doctype html>
         </p>
         <details>
           <summary>编辑群线路</summary>
-          <p class="mode-hint">每行一个飞书群 ID；Wiki 群可在群 ID 后空格写对应组名（如 <code>oc_xxx 战斗组</code>，优先查该组，未写则全库检索）。按群分流时，Wiki 群直接查 Wiki；运维群和未配置的群保留原 AI 规划。</p>
+          <p class="mode-hint">Wiki 问答群每行填写 <code>oc_xxx 组名</code>，群 ID 与组名用空格分隔。填写组名时优先查该组，省略组名时全库检索，该群的巡检与点踩归入「未分组」。运维群每行填写一个飞书群 ID。按群分流时，Wiki 群直接查 Wiki，运维群和未配置的群保留原 AI 规划。</p>
           <form id="routing-groups">
             <p><label>Wiki 问答群<br><textarea name="wiki" rows="2" cols="43" spellcheck="false"></textarea></label></p>
             <p><label>服务器运维群<br><textarea name="operations" rows="2" cols="43" spellcheck="false"></textarea></label></p>
@@ -1522,6 +1531,9 @@ async function api(method, url, body) {
     return await res.json();
   } catch (err) {
     if (controller?.signal.aborted) throw new Error("请求超时，请重试");
+    if (err instanceof TypeError) {
+      throw new Error(`${err.message}。可能是登录会话已过期或网络中断，请刷新页面后重试`);
+    }
     throw err;
   } finally {
     clearTimeout(timeout);
@@ -2952,7 +2964,9 @@ $("#routing-groups").onsubmit = async (event) => {
   try {
     const result = await api("PUT", "/api/settings/message-routing-groups", payload);
     setRoutingGroups(result.message_routing_groups, result.wiki_group_hints || {});
-    toast("群线路已保存。");
+    toast(result.recomputed_audit_items > 0
+      ? `群线路已保存，已自动重算 ${result.recomputed_audit_items} 条未分组巡检归属。`
+      : "群线路已保存。");
   } catch (err) {
     toast(`保存失败：${err.message}`, true);
   } finally {
