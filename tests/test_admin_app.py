@@ -498,6 +498,17 @@ def test_unsatisfied_answers_round_trip_through_excel_and_archive_in_one_go(tmp_
     assert qa_store.get_record("om_kb")["status"] == "archived"
 
 
+def test_admin_can_continue_correction_on_imported_team_kb_answers(tmp_path):
+    client, qa_store, _ = _qa_client(tmp_path)
+    qa_store.record("om_kb", "浮桥谁测的", "待纠正的回答", sources={}, model="m", elapsed_ms=1, domain="team_kb")
+    for message_id in ("om_kb", "om_q"):
+        qa_store.import_answer(message_id, "Excel 回答", filler="评审", operator="admin")
+    response = client.post("/api/qa/om_kb/correct", headers=HEADERS, json={"correction": "补充正确说明"})
+    assert response.status_code == 200 and response.json()["round"] == 2
+    assert qa_store.get_record("om_kb")["status"] == "correcting"
+    assert client.post("/api/qa/om_q/correct", headers=HEADERS, json={"correction": "补充说明"}).status_code == 409
+
+
 def test_correct_answers_can_be_dismissed_with_a_thumbs_up(tmp_path):
     client, qa_store, _ = _qa_client(tmp_path)
     assert client.post("/api/qa/om_q/dismiss", headers=HEADERS, json={"correct": True}).json() == {"status": "dismissed"}

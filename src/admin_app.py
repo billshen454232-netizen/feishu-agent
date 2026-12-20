@@ -46,6 +46,7 @@ from .qa_library import (
     FIX_PENDING,
     FIX_STATUSES,
     QA_ARCHIVED,
+    QA_CORRECTING,
     QA_DISMISSED,
     QA_IMPORTED,
     QA_LIST_FILTERS,
@@ -803,7 +804,10 @@ def _add_qa_routes(app: FastAPI, qa: QaService) -> None:
         if not isinstance(correction, str) or not correction.strip() or len(correction) > 2000:
             raise HTTPException(status_code=400, detail="纠正说明需为 1-2000 字")
         record = record_or_404(message_id)
-        if record["status"] not in {QA_PENDING, "correcting"}:
+        correctable = {QA_PENDING, QA_CORRECTING}
+        if record.get("domain") == DOMAIN_TEAM_KB:
+            correctable.add(QA_IMPORTED)
+        if record["status"] not in correctable:
             raise HTTPException(status_code=409, detail="该问答当前状态不能纠正")
         corrections = [revision["correction"] for revision in record["revisions"]] + [correction.strip()]
         try:

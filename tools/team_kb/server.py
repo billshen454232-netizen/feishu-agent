@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlsplit
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -133,6 +133,16 @@ MAX_REL_PATH_CHARS = 220
 MAX_FILE_BYTES = 3 * 1024 * 1024
 MAX_FILES = 20
 MAX_BODY_BYTES = 45 * 1024 * 1024
+MAX_QA_IMPORT_BODY = 4 * ((10 * 1024 * 1024 + 2) // 3) + 65536
+QA_XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+WORKBENCH_QA_PATHS = {
+    "GET": r"qa(?:/export)?",
+    "POST": r"qa/(?:import|archive-imported|[^/]+/(?:correct|draft|archive|feedback|dismiss|restore))",
+    "PUT": r"qa-archive/[0-9]+",
+    "DELETE": r"(?:qa/[^/]+|qa-archive/[0-9]+)",
+}
+WORKBENCH_QA_ERRORS = {400: "问答请求有误", 404: "问答不存在", 409: "问答状态已变化，请刷新后重试",
+                       502: "网关问答操作失败", 503: "网关问答服务不可用"}
 MAX_ADVISE_BYTES = 64 * 1024
 MAX_QUERY = 50
 REVIEW_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
@@ -1383,6 +1393,8 @@ class Handler(BaseHTTPRequestHandler):
             result = self.kb.index.search(query)
             result["ms"] = round((time.perf_counter() - started) * 1000, 1)
             return self._json(200, result)
+        if self._matches_workbench_qa("GET", url.path):
+            return self._proxy_workbench_qa("GET", url)
         if url.path in (
             "/api/workbench/summary",
             "/api/workbench/feedback",
@@ -1524,7 +1536,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
+        if self._matches_workbench_qa("POST", path):
+            return self._proxy_workbench_qa("POST", url)
         if path == "/internal/advise":
             return self._advise()
         if path == "/api/auth/login":
@@ -1621,6 +1636,101 @@ class Handler(BaseHTTPRequestHandler):
                 payload["group"] = session["group"]
             if not str(payload.get("owner") or "").strip():
                 payload["owner"] = session["name"]
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch_workbench_qa_write("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch_workbench_qa_write("DELETE")
+
+    def _dispatch_workbench_qa_write(self, method: str) -> None:
+        url = urlparse(self.path)
+        if self._matches_workbench_qa(method, url.path):
+            return self._proxy_workbench_qa(method, url)
+        self._json(404, {"ok": False, "error": "接口不存在"})
+
+    @staticmethod
+    def _matches_workbench_qa(method: str, path: str) -> bool:
+        return re.fullmatch(r"/api/workbench/" + WORKBENCH_QA_PATHS[method], path) is not None
+
+    def _proxy_workbench_qa(self, method: str, url) -> None:
+        session = self.auth.session_from_headers(self.headers.get("Cookie", "")) if self.auth is not None else None
+        if (self.auth is not None or method != "GET") and not session:
+            return self._json(401, {"ok": False, "error": "请先使用公司 Windows 域账号登录"})
+        if self.gateway_call is None:
+            return self._json(503, {"ok": False, "error": "尚未连接网关，暂时无法操作问答"})
+
+        segments = url.path.removeprefix("/api/workbench/").split("/")
+        decoded = [unquote(part) for part in segments]
+        if any(part in (".", "..") or any(ch in part for ch in "/\\\x00") for part in decoded):
+            return self._json(400, {"ok": False, "error": "问答编号有误"})
+        endpoint = "/".join(quote(part, safe="") for part in decoded)
+        path = "/internal/team-kb/workbench/" + endpoint
+        payload = None
+        if method == "GET":
+            filters = parse_qs(url.query)
+            keys = ("status", "group", "q", "page", "page_size") if endpoint == "qa" else ("status", "group", "q")
+            params = {key: filters[key][0] for key in keys if key in filters}
+            for key, fallback in (("page", "1"), ("page_size", "15")):
+                if key in params:
+                    try:
+                        int(params[key])
+                    except ValueError:
+                        params[key] = fallback
+            if params:
+                path += "?" + urlencode(params)
+        else:
+            operator = str(session.get("name") or session.get("username") or "").strip()
+            if not operator:
+                return self._json(401, {"ok": False, "error": "公司账号登录态无效"})
+            if method == "DELETE":
+                path += "?" + urlencode({"operator": operator})
+            else:
+                limit = MAX_QA_IMPORT_BODY if endpoint == "qa/import" else 256 * 1024
+                try:
+                    payload, err = self._read_json_body(limit)
+                except ValueError:
+                    return self._json(400, {"ok": False, "error": "请求格式不对"})
+                if err is not None:
+                    return self._json(400, {"ok": False, "error": err[1]["error"]})
+                payload["operator"] = operator
+
+        try:
+            result = self._call_gateway(method, path, payload)
+            if endpoint == "qa/export":
+                if not isinstance(result, bytes):
+                    raise ValueError("expected XLSX bytes")
+            elif not isinstance(result, dict):
+                raise ValueError("expected JSON object")
+        except WorkbenchQaGatewayError as exc:
+            return self._json(exc.status, {"ok": False, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - do not expose transport internals
+            logger.warning("workbench QA gateway failed: %s", type(exc).__name__)
+            return self._json(502, {"ok": False, "error": WORKBENCH_QA_ERRORS[502]})
+
+        if endpoint == "qa/export":
+            self.send_response(200)
+            self.send_header("Content-Type", QA_XLSX_TYPE)
+            self.send_header("Content-Disposition", 'attachment; filename="team-kb-qa.xlsx"')
+            self.send_header("Content-Length", str(len(result)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(result)
+            return
+        if endpoint == "qa":
+            try:
+                result["groups"] = list(self.kb.groups())
+            except ValueError:
+                result["groups"] = []
+        if method != "GET" and self.sync is not None and (
+            endpoint.startswith("qa-archive/") or endpoint == "qa/archive-imported"
+            or endpoint.endswith(("/archive", "/feedback")) or method == "DELETE"
+        ):
+            try:
+                self.sync.wake()
+            except Exception as exc:  # noqa: BLE001 - the Gateway already saved the change
+                logger.warning("workbench QA sync wake failed: %s", type(exc).__name__)
+        return self._json(200, {**result, "ok": True})
 
     def _proxy_workbench_get(self, url) -> None:
         if self.auth is not None:
@@ -2317,8 +2427,18 @@ class QuestionPoller(threading.Thread):
         return gateway_request(self.base_url, self.token, method, path, payload, timeout=timeout)
 
 
+class WorkbenchQaGatewayError(RuntimeError):
+    def __init__(self, status: int, detail: str = "") -> None:
+        self.status = status if status in WORKBENCH_QA_ERRORS else 502
+        super().__init__(detail or WORKBENCH_QA_ERRORS[self.status])
+
+
 def gateway_request(base_url: str, token: str, method: str, path: str, payload: Optional[Dict] = None,
-                    timeout: float = 20) -> Dict:
+                    timeout: float = 20) -> Any:
+    endpoint = path.split("?", 1)[0]
+    is_workbench_qa = endpoint.startswith(("/internal/team-kb/workbench/qa/", "/internal/team-kb/workbench/qa-archive/")) or endpoint == "/internal/team-kb/workbench/qa"
+    if is_workbench_qa and method == "POST" and endpoint.endswith(("/correct", "/draft", "/archive-imported")):
+        timeout = max(timeout, 120)
     request = Request(
         base_url + path, method=method,
         data=None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -2328,8 +2448,25 @@ def gateway_request(base_url: str, token: str, method: str, path: str, payload: 
     )
     try:
         with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8") or "{}")
+            body = response.read()
+            if endpoint == "/internal/team-kb/workbench/qa/export":
+                if response.headers.get_content_type() != QA_XLSX_TYPE:
+                    raise WorkbenchQaGatewayError(502)
+                return body
+            return json.loads(body.decode("utf-8") or "{}")
     except HTTPError as exc:
+        if is_workbench_qa:
+            detail = ""
+            with exc:
+                if exc.code in WORKBENCH_QA_ERRORS:
+                    try:
+                        data = json.loads(exc.read(4096))
+                        message = data.get("detail") if isinstance(data, dict) else None
+                        if isinstance(message, str) and len(message) <= 300 and message.isprintable():
+                            detail = message
+                    except (ValueError, OSError):
+                        pass
+            raise WorkbenchQaGatewayError(exc.code, detail) from None
         raise RuntimeError("{} {} -> HTTP {}".format(method, path.split("?")[0], exc.code)) from None
     except URLError as exc:
         raise RuntimeError("{} {} -> {}".format(method, path.split("?")[0], exc.reason)) from None

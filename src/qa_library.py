@@ -84,6 +84,10 @@ def is_standalone_question(question: str) -> bool:
 # ---------------------------------------------------------------- store
 
 
+class QaStateConflict(ValueError):
+    """The record is no longer in a writable review state."""
+
+
 class QaStore:
     """Q&A records, correction rounds, archive and doc-fix suggestions (same SQLite as message_jobs)."""
 
@@ -209,18 +213,22 @@ class QaStore:
             conn.execute("UPDATE qa_records SET asker_name = ? WHERE message_id = ? AND domain = ? AND asker_name = ''",
                          (asker_name, message_id, DOMAIN_TEAM_KB))
 
-    def get_record(self, message_id: str) -> dict[str, Any] | None:
+    def get_record(self, message_id: str, *, domain: str | None = None) -> dict[str, Any] | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM qa_records WHERE message_id = ?", (message_id,)).fetchone()
+            row = conn.execute("SELECT * FROM qa_records WHERE message_id = ? AND (? IS NULL OR domain = ?)",
+                               (message_id, domain, domain)).fetchone()
         return self._record_dict(row) if row else None
 
-    def list_records(self, status: str, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
+    def list_records(self, status: str, *, limit: int, offset: int,
+                     domain: str | None = None) -> tuple[list[dict[str, Any]], int]:
         if status not in QA_LIST_FILTERS:
             raise ValueError("unknown qa status: {}".format(status))
         if status == QA_UNSATISFIED:
             where, params = "r.feedback = 'down' AND r.status IN ({})".format(",".join("?" * len(_UNRESOLVED))), _UNRESOLVED
         else:
             where, params = "r.status = ?", (status,)
+        where += " AND (? IS NULL OR r.domain = ?)"
+        params = (*params, domain, domain)
         with self._connect() as conn:
             has_jobs = self._has_table(conn, "message_jobs")
             join = "LEFT JOIN message_jobs j ON j.message_id = r.message_id" if has_jobs else ""
@@ -232,24 +240,25 @@ class QaStore:
             )
             rows = conn.execute(
                 "SELECT r.*, {} FROM qa_records r {} WHERE {} "
-                "ORDER BY r.created_at DESC LIMIT ? OFFSET ?".format(extra, join, where),
+                "ORDER BY r.created_at DESC, r.message_id DESC LIMIT ? OFFSET ?".format(extra, join, where),
                 (*params, limit, offset),
             ).fetchall()
             total = conn.execute("SELECT COUNT(*) FROM qa_records r WHERE {}".format(where), params).fetchone()[0]
         records = [self._record_dict(row) for row in rows]
         for item in records:
-            item["revisions"] = self.list_revisions(item["message_id"])
+            item["revisions"] = self.list_revisions(item["message_id"], domain=domain)
         return records, int(total)
 
-    def count_records(self) -> dict[str, int]:
+    def count_records(self, *, domain: str | None = None) -> dict[str, int]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS n FROM qa_records GROUP BY status").fetchall()
+            rows = conn.execute("SELECT status, COUNT(*) AS n FROM qa_records WHERE (? IS NULL OR domain = ?) GROUP BY status",
+                                (domain, domain)).fetchall()
         counts = {status: 0 for status in QA_STATUSES}
         counts.update({str(row["status"]): int(row["n"]) for row in rows})
         with self._connect() as conn:
             counts[QA_UNSATISFIED] = int(conn.execute(
-                "SELECT COUNT(*) FROM qa_records WHERE feedback = 'down' AND status IN ({})".format(
-                    ",".join("?" * len(_UNRESOLVED))), _UNRESOLVED).fetchone()[0])
+                "SELECT COUNT(*) FROM qa_records WHERE (? IS NULL OR domain = ?) AND feedback = 'down' AND status IN ({})".format(
+                    ",".join("?" * len(_UNRESOLVED))), (domain, domain, *_UNRESOLVED)).fetchone()[0])
         return counts
 
     def lookup_user_name(self, user_id: str) -> str:
@@ -281,37 +290,42 @@ class QaStore:
         return ""
 
     def set_feedback(self, message_id: str, vote: str, *, user_id: str = "", user_name: str = "",
-                     now: int | None = None) -> bool:
+                     now: int | None = None, domain: str | None = None) -> bool:
         """Record 👍 (``up``) / 👎 (``down``) / cleared (``""``) for an answer; the latest vote wins."""
         if vote not in FEEDBACK_VOTES:
             raise ValueError("unknown feedback vote: {}".format(vote))
         with self._connect() as conn:
             cursor = conn.execute(
-                "UPDATE qa_records SET feedback = ?, feedback_user = ?, feedback_name = ?, feedback_at = ? WHERE message_id = ?",
-                (vote, user_id[:100], user_name[:100], _now(now), message_id),
+                "UPDATE qa_records SET feedback = ?, feedback_user = ?, feedback_name = ?, feedback_at = ? "
+                "WHERE message_id = ? AND (? IS NULL OR domain = ?)",
+                (vote, user_id[:100], user_name[:100], _now(now), message_id, domain, domain),
             )
             conn.commit()
         return cursor.rowcount > 0
 
-    def set_record_status(self, message_id: str, status: str, now: int | None = None) -> bool:
+    def set_record_status(self, message_id: str, status: str, now: int | None = None, *,
+                          domain: str | None = None) -> bool:
         if status not in QA_STATUSES:
             raise ValueError("unknown qa status: {}".format(status))
         with self._connect() as conn:
             cursor = conn.execute(
-                "UPDATE qa_records SET status = ?, reviewed_at = ? WHERE message_id = ?",
-                (status, _now(now), message_id),
+                "UPDATE qa_records SET status = ?, reviewed_at = ? WHERE message_id = ? AND (? IS NULL OR domain = ?)",
+                (status, _now(now), message_id, domain, domain),
             )
             conn.commit()
         return cursor.rowcount > 0
 
-    def delete_record(self, message_id: str) -> bool:
-        """Delete one QA review record and its revisions without touching active archived answers."""
+    def delete_record(self, message_id: str, *, domain: str | None = None) -> bool:
+        """Delete one QA review record and its revisions without deleting archived answers."""
         with self._connect() as conn:
-            conn.execute("UPDATE qa_archive SET source_message_id = '' WHERE source_message_id = ?", (message_id,))
+            cursor = conn.execute("DELETE FROM qa_records WHERE message_id = ? AND (? IS NULL OR domain = ?)",
+                                  (message_id, domain, domain))
+            if not cursor.rowcount:
+                return False
+            conn.execute("UPDATE qa_archive SET source_message_id = '' WHERE source_message_id = ? "
+                         "AND (? IS NULL OR domain = ?)", (message_id, domain, domain))
             conn.execute("DELETE FROM qa_revisions WHERE message_id = ?", (message_id,))
-            cursor = conn.execute("DELETE FROM qa_records WHERE message_id = ?", (message_id,))
-            conn.commit()
-        return cursor.rowcount > 0
+        return True
 
     def add_revision(
         self,
@@ -324,8 +338,13 @@ class QaStore:
         operator: str,
         status: str = QA_CORRECTING,
         now: int | None = None,
+        domain: str | None = None,
+        allowed_statuses: tuple[str, ...] | None = None,
     ) -> int:
         with self._connect() as conn:
+            if domain is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_source(conn, message_id, domain, allowed_statuses)
             current = conn.execute(
                 "SELECT COALESCE(MAX(round), 0) FROM qa_revisions WHERE message_id = ?", (message_id,)
             ).fetchone()[0]
@@ -338,17 +357,29 @@ class QaStore:
                 (message_id, round_number, _mask(correction), _mask(answer), model, elapsed_ms, operator, _now(now)),
             )
             conn.execute(
-                "UPDATE qa_records SET status = ?, reviewed_at = ? WHERE message_id = ?",
-                (status, _now(now), message_id),
+                "UPDATE qa_records SET status = ?, reviewed_at = ? WHERE message_id = ? AND (? IS NULL OR domain = ?)",
+                (status, _now(now), message_id, domain, domain),
             )
             conn.commit()
         return round_number
 
-    def import_answer(self, message_id: str, answer: str, *, filler: str, operator: str, now: int | None = None) -> int:
+    @staticmethod
+    def _require_source(conn: sqlite3.Connection, message_id: str, domain: str,
+                        allowed_statuses: tuple[str, ...] | None = None) -> None:
+        row = conn.execute("SELECT status FROM qa_records WHERE message_id = ? AND domain = ?",
+                           (message_id, domain)).fetchone()
+        if row is None:
+            raise LookupError("问答不存在")
+        if allowed_statuses is not None and row["status"] not in allowed_statuses:
+            raise QaStateConflict("问答状态已变化，请刷新后重试")
+
+    def import_answer(self, message_id: str, answer: str, *, filler: str, operator: str, now: int | None = None,
+                      domain: str | None = None) -> int:
         """An asker's correct answer from the Excel round trip: a revision, the record waits as 「待确认」."""
         note = "Excel 导入（填写人：{}）".format(filler or "未填写")
         return self.add_revision(message_id, note, answer, model=EXCEL_IMPORT_MODEL, elapsed_ms=0, operator=operator,
-                                 status=QA_IMPORTED, now=now)
+                                 status=QA_IMPORTED, now=now, domain=domain,
+                                 allowed_statuses=(QA_PENDING, QA_CORRECTING, QA_IMPORTED, QA_REUSED))
 
     def team_kb_feature_times(self) -> dict[str, int]:
         """Last upload time of every team-kb feature (path → epoch), reported by the team-kb service."""
@@ -363,18 +394,19 @@ class QaStore:
         for item in archives:
             if item.get("domain") != DOMAIN_TEAM_KB:
                 continue
-            record = self.get_record(item["source_message_id"]) if item.get("source_message_id") else None
+            record = self.get_record(item["source_message_id"], domain=DOMAIN_TEAM_KB) if item.get("source_message_id") else None
             paths = [s.get("path", "") for s in ((record or {}).get("sources") or {}).get("team_kb", [])]
             newest = max((times.get(path, 0) for path in paths), default=0)
             item["stale"] = newest > int(item.get("updated_at") or 0)
         return archives
 
-    def list_revisions(self, message_id: str) -> list[dict[str, Any]]:
+    def list_revisions(self, message_id: str, *, domain: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT round, correction, answer, model, elapsed_ms, operator, created_at "
-                "FROM qa_revisions WHERE message_id = ? ORDER BY round",
-                (message_id,),
+                "FROM qa_revisions v WHERE message_id = ? AND (? IS NULL OR EXISTS ("
+                "SELECT 1 FROM qa_records r WHERE r.message_id = v.message_id AND r.domain = ?)) ORDER BY round",
+                (message_id, domain, domain),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -393,11 +425,16 @@ class QaStore:
         operator: str,
         domain: str = DOMAIN_SCRIPT,
         now: int | None = None,
+        archive_source: bool = False,
+        allowed_statuses: tuple[str, ...] | None = None,
     ) -> int:
         timestamp = _now(now)
         target_domain = domain if domain in DOMAINS else DOMAIN_SCRIPT
         norm_q = text_match.normalize(canonical_question)
         with self._connect() as conn:
+            if archive_source:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_source(conn, source_message_id, target_domain, allowed_statuses)
             if norm_q or source_message_id:
                 existing = conn.execute(
                     "SELECT archive_id, canonical_question, source_message_id FROM qa_archive WHERE status = ? AND domain = ?",
@@ -435,14 +472,17 @@ class QaStore:
                     target_domain,
                 ),
             )
+            if archive_source:
+                conn.execute("UPDATE qa_records SET status = ?, reviewed_at = ? WHERE message_id = ? AND domain = ?",
+                             (QA_ARCHIVED, timestamp, source_message_id, target_domain))
             conn.commit()
         return int(cursor.lastrowid)
 
     def promote_team_kb_feedback(self, message_id: str, vote: str, *, operator: str = "",
                                  now: int | None = None) -> int | None:
         """Auto-promote 👍 standalone team-kb answers to reviewed archive; retire on 👎."""
-        record = self.get_record(message_id)
-        if record is None or record.get("domain") != DOMAIN_TEAM_KB:
+        record = self.get_record(message_id, domain=DOMAIN_TEAM_KB)
+        if record is None:
             return None
         timestamp = _now(now)
         if vote == "up":
@@ -467,7 +507,7 @@ class QaStore:
                 domain=DOMAIN_TEAM_KB,
                 now=timestamp,
             )
-            self.set_record_status(message_id, QA_ARCHIVED, now=timestamp)
+            self.set_record_status(message_id, QA_ARCHIVED, now=timestamp, domain=DOMAIN_TEAM_KB)
             return archive_id
         if vote == "down" and record.get("status") == QA_ARCHIVED:
             with self._connect() as conn:
@@ -477,7 +517,7 @@ class QaStore:
                 )
                 conn.commit()
             if cursor.rowcount > 0:
-                self.set_record_status(message_id, QA_PENDING, now=timestamp)
+                self.set_record_status(message_id, QA_PENDING, now=timestamp, domain=DOMAIN_TEAM_KB)
         return None
 
     def team_kb_sync_items(self) -> list[dict[str, Any]]:
@@ -486,7 +526,7 @@ class QaStore:
         self.annotate_team_kb_stale(archives)
         items = []
         for item in archives:
-            record = self.get_record(item["source_message_id"]) if item.get("source_message_id") else None
+            record = self.get_record(item["source_message_id"], domain=DOMAIN_TEAM_KB) if item.get("source_message_id") else None
             raw_sources = [s for s in ((record or {}).get("sources") or {}).get("team_kb", []) if isinstance(s, dict)]
             items.append({
                 "archive_id": int(item["archive_id"]),
@@ -501,9 +541,10 @@ class QaStore:
             })
         return items
 
-    def get_archive(self, archive_id: int) -> dict[str, Any] | None:
+    def get_archive(self, archive_id: int, *, domain: str | None = None) -> dict[str, Any] | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM qa_archive WHERE archive_id = ?", (archive_id,)).fetchone()
+            row = conn.execute("SELECT * FROM qa_archive WHERE archive_id = ? AND (? IS NULL OR domain = ?)",
+                               (archive_id, domain, domain)).fetchone()
         return dict(row) if row else None
 
     def active_archive(self, domain: str = DOMAIN_SCRIPT) -> list[dict[str, Any]]:
@@ -511,7 +552,7 @@ class QaStore:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT a.*, r.question AS source_question FROM qa_archive a "
-                "LEFT JOIN qa_records r ON r.message_id = a.source_message_id "
+                "LEFT JOIN qa_records r ON r.message_id = a.source_message_id AND r.domain = a.domain "
                 "WHERE a.status = ? AND a.domain = ?", (ARCHIVE_ACTIVE, domain)
             ).fetchall()
         return [dict(row) for row in rows]
@@ -534,7 +575,8 @@ class QaStore:
         counts.update({str(row["status"]): int(row["n"]) for row in rows})
         return counts
 
-    def update_archive(self, archive_id: int, fields: dict[str, Any], now: int | None = None) -> bool:
+    def update_archive(self, archive_id: int, fields: dict[str, Any], now: int | None = None, *,
+                       domain: str | None = None) -> bool:
         allowed = {"canonical_question", "answer", "category", "keywords", "scripts", "status"}
         values = {key: value for key, value in fields.items() if key in allowed}
         if "category" in values and values["category"] not in CATEGORIES:
@@ -549,15 +591,16 @@ class QaStore:
         assignments = ", ".join("{} = ?".format(key) for key in values)
         with self._connect() as conn:
             cursor = conn.execute(
-                "UPDATE qa_archive SET {}, updated_at = ? WHERE archive_id = ?".format(assignments),
-                (*values.values(), _now(now), archive_id),
+                "UPDATE qa_archive SET {}, updated_at = ? WHERE archive_id = ? AND (? IS NULL OR domain = ?)".format(assignments),
+                (*values.values(), _now(now), archive_id, domain, domain),
             )
             conn.commit()
         return cursor.rowcount > 0
 
-    def delete_archive(self, archive_id: int) -> bool:
+    def delete_archive(self, archive_id: int, *, domain: str | None = None) -> bool:
         with self._connect() as conn:
-            cursor = conn.execute("DELETE FROM qa_archive WHERE archive_id = ?", (archive_id,))
+            cursor = conn.execute("DELETE FROM qa_archive WHERE archive_id = ? AND (? IS NULL OR domain = ?)",
+                                  (archive_id, domain, domain))
             conn.commit()
         return cursor.rowcount > 0
 

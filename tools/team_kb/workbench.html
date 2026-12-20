@@ -130,6 +130,13 @@
     .res-ans summary { cursor: pointer; color: #2b7a5b; }
     .res-doc-list { display: flex; flex-direction: column; gap: 4px; word-break: break-all; }
     code { background: #eff2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    .qa-controls, .qa-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .qa-controls input[type="search"] { flex: 1 1 200px; width: auto; }
+    .qa-answer { overflow-wrap: anywhere; }
+    .qa-revision { margin-top: 12px; padding-left: 10px; border-left: 2px solid var(--border); }
+    .qa-editor { background: #f8fafc; padding: 12px; border: 1px solid var(--border); border-radius: 6px; margin-top: 12px; }
+    .qa-editor .qa-actions { margin-top: 8px; }
+    .qa-round { cursor: help; text-decoration: underline dotted; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -185,6 +192,7 @@
       <button type="button" class="main-tab" data-tab="audit">夜间巡检与导出 <span class="tab-badge" id="cnt-audit">–</span></button>
       <button type="button" class="main-tab" data-tab="reviews">待审核上传进度 <span class="tab-badge" id="cnt-reviews">–</span></button>
       <button type="button" class="main-tab" data-tab="resolved">已处理问题 <span class="tab-badge" id="cnt-resolved">–</span></button>
+      <button type="button" class="main-tab" data-tab="qa">全部问答 <span class="tab-badge" id="cnt-qa" title="待评审">–</span></button>
     </div>
 
     <section id="pane-feedback">
@@ -271,11 +279,37 @@
       <div id="res-list"></div>
       <div id="res-pager" class="pager" hidden></div>
     </section>
+
+    <section id="pane-qa" hidden>
+      <div class="item-card">
+        <div id="qa-status" class="pills" aria-label="问答状态"></div>
+        <div id="qa-groups" class="pills" aria-label="来源归属组" style="margin-top:8px;"></div>
+        <form id="qa-search-form" class="qa-controls" style="margin-top:10px;">
+          <input type="search" id="qa-search" placeholder="搜索问答或提问人" aria-label="问答关键词" maxlength="200">
+          <button type="submit" class="btn btn-sm">搜索</button>
+          <button type="button" id="qa-refresh" class="btn btn-outline btn-sm">刷新</button>
+        </form>
+        <div class="qa-actions" style="margin-top:10px;">
+          <button type="button" id="qa-export" class="btn btn-outline btn-sm">导出当前筛选 Excel</button>
+          <button type="button" id="qa-import-btn" class="btn btn-outline btn-sm">导入 Excel</button>
+          <input type="file" id="qa-import-file" accept=".xlsx" hidden>
+          <button type="button" id="qa-archive-all" class="btn btn-outline btn-sm">批量归档待确认</button>
+        </div>
+        <div id="qa-notice" class="status-banner info" role="status" hidden></div>
+      </div>
+      <div id="qa-list"></div>
+      <div id="qa-pager" class="pager" hidden></div>
+    </section>
   </div>
 
   <script>
     (function () {
       var $ = function (id) { return document.getElementById(id); };
+      var qaStatuses = {
+        all: '全部', pending: '待评审', unsatisfied: '不满意', imported: '待确认', correcting: '纠正中',
+        archived: '已归档', archive: '归档库', retired: '已下线', dismissed: '不归档', reused: '直接复用'
+      };
+      var qaCategories = ['开服', '关服', '清档', '合服', '热更', '配置', '查询', '通用', '知识库'];
       var state = {
         tab: 'feedback',
         user: null,
@@ -284,6 +318,9 @@
         days: 0,
         selectedGroup: 'all',
         fbStatus: 'open',
+        qaStatus: 'all',
+        qaQuery: '',
+        qaBusy: false,
         auditStatus: 'open',
         revFilter: 'pending',
         resDays: 0,
@@ -313,8 +350,12 @@
         var days = p.get('days');
         var sub = p.get('submitter');
         var page = p.get('page');
-        if (tab && ['feedback', 'audit', 'reviews', 'resolved'].indexOf(tab) >= 0) state.tab = tab;
+        if (tab && ['feedback', 'audit', 'reviews', 'resolved', 'qa'].indexOf(tab) >= 0) state.tab = tab;
         if (grp) state.selectedGroup = grp;
+        if (state.tab === 'qa') {
+          var status = p.get('status');
+          state.qaStatus = Object.hasOwn(qaStatuses, status) ? status : 'all';
+        }
         if (days && ['0', '1', '3', '7', '30', '90'].indexOf(days) >= 0) {
           if (state.tab === 'resolved') state.resDays = Number(days);
           else if (['0', '1', '3', '7', '30'].indexOf(days) >= 0) state.days = Number(days);
@@ -327,7 +368,9 @@
         var p = new URLSearchParams();
         p.set('tab', state.tab);
         if (state.selectedGroup && state.selectedGroup !== 'all') p.set('group', state.selectedGroup);
-        if (state.tab === 'resolved') {
+        if (state.tab === 'qa') {
+          if (state.qaStatus !== 'all') p.set('status', state.qaStatus);
+        } else if (state.tab === 'resolved') {
           if (state.resDays !== 0) p.set('days', String(state.resDays));
           if (state.resSubmitter) p.set('submitter', state.resSubmitter);
         } else if (state.days !== 0) {
@@ -362,6 +405,7 @@
           $('cnt-audit').textContent = c.audit_open != null ? c.audit_open : 0;
           $('cnt-reviews').textContent = c.reviews_pending != null ? c.reviews_pending : 0;
           $('cnt-resolved').textContent = c.resolved_total != null ? c.resolved_total : 0;
+          $('cnt-qa').textContent = c.qa_pending_count != null ? c.qa_pending_count : 0;
         }).catch(function () {});
       }
 
@@ -900,10 +944,246 @@
           '</table></div>';
       }
 
+      function qaFilters() {
+        return new URLSearchParams({status: state.qaStatus, group: state.selectedGroup, q: state.qaQuery}).toString();
+      }
+
+      function qaButton(action, label, primary) {
+        return `<button type="button" class="btn btn-sm${primary ? '' : ' btn-outline'}" data-qa-action="${action}">${label}</button>`;
+      }
+
+      function qaBadge(text, style) {
+        return `<span class="badge ${style || ''}">${esc(text)}</span>`;
+      }
+
+      function qaTiming(ms) {
+        return ((Number(ms) || 0) / 1000).toFixed(1) + ' 秒';
+      }
+
+      function qaRoundTimings(value) {
+        var rounds = Array.isArray(value) ? value.filter(Boolean) : [];
+        if (!rounds.length) return '';
+        var tip = rounds.map(function (r) {
+          var label = r.stage === 'judge' ? '外部核验' : '回答';
+          var tools = Array.isArray(r.tools) && r.tools.length ? ' · ' + r.tools.join('、') : '';
+          return '第 ' + r.round + ' 轮 ' + label + ' ' + qaTiming(r.ms) + tools + (r.stop ? ' · ' + r.stop : '');
+        }).join('\n');
+        var parts = rounds.map(function (r) { return (r.stage === 'judge' ? '核验 ' : '') + qaTiming(r.ms); });
+        return ` <span class="qa-round" tabindex="0" title="${esc(tip)}">（${esc(parts.join(' + '))}）</span>`;
+      }
+
+      function renderQaRecord(r) {
+        var source = r.sources || {};
+        var references = (source.archives || []).map(function (id) { return '已审核问答 #' + id; })
+          .concat((source.docs || []).map(function (path) { return String(path).replace(/^knowledge\//, ''); }),
+                  (source.team_kb || []).map(function (f) { return [f.title, f.group, f.owner].filter(Boolean).join(' · '); }));
+        var actions = '';
+        if (r.status === 'pending') {
+          actions += qaButton('draft', '回答正确，去归档', true) + qaButton('dismiss-ok', '回答正确，不归档')
+            + qaButton('open-correct', '回答错误，去纠正');
+        } else if (r.status === 'imported' || r.status === 'correcting') {
+          actions += qaButton('draft', r.status === 'imported' ? '确认归档' : '这次对了，去归档', true)
+            + qaButton('open-correct', '继续纠正') + qaButton('dismiss', '不归档');
+        } else if (r.status === 'dismissed') {
+          actions += qaButton('restore', '恢复为待评审');
+        }
+        if (r.status !== 'archived' && r.status !== 'dismissed') {
+          actions += r.feedback === 'down' ? qaButton('clear-feedback', '取消不满意') : qaButton('down', '标记不满意');
+        }
+        if (r.status !== 'archived') actions += qaButton('delete', '删除');
+        var voter = r.feedback_name || r.feedback_user;
+        var feedback = r.feedback === 'down' ? '不满意' : r.feedback === 'up' ? '有用' : '';
+        var revisions = (r.revisions || []).map(function (v) {
+          var imported = v.model === 'excel-import';
+          return `<div class="qa-revision">
+            <div class="meta-line">${imported ? 'Excel 导入' : '第 ' + esc(v.round) + ' 轮纠正'} · ${esc(v.operator || '—')} · ${esc(fmtTime(v.created_at))}</div>
+            <div class="diag-box">${esc(v.correction)}</div>
+            <div class="meta-line">${imported ? '填写的正确回答' : 'AI 重新回答 · ' + esc(v.model || '—') + ' · ' + qaTiming(v.elapsed_ms)}</div>
+            <div class="draft-box qa-answer">${esc(v.answer)}</div>
+          </div>`;
+        }).join('');
+        return `<article class="item-card" data-qa-id="${esc(r.message_id)}" data-qa-kind="record">
+          <div class="item-head"><div class="badges"><strong>${esc(r.asker || '未知成员')}</strong>
+            ${qaBadge(r.group)}${qaBadge(qaStatuses[r.status] || r.status)}
+            ${feedback ? qaBadge(feedback + (voter ? '（' + voter + '）' : ''), r.feedback === 'down' ? 'down' : 'covered') : ''}</div>
+            <span class="meta-line">${esc(fmtTime(r.created_at))}</span></div>
+          <p class="item-q">${esc(r.question)}</p>
+          <div class="meta-line">${r.status === 'reused' ? '直接复用的已审核答案' : '机器人回答'}
+            ${r.answer_model ? ' · ' + esc(r.answer_model) : ''}${r.answer_ms ? ' · 总耗时 ' + qaTiming(r.answer_ms) : ''}${qaRoundTimings(r.round_timings)}</div>
+          <div class="orig-box qa-answer">${esc(r.answer)}</div>
+          ${references.length ? '<div class="diag-box">引用来源：' + esc(references.join('，')) + '</div>' : ''}
+          ${revisions}
+          ${actions ? '<div class="card-actions-bar"><div class="qa-actions">' + actions + '</div></div>' : ''}
+          <div class="qa-editor" hidden></div>
+        </article>`;
+      }
+
+      function renderQaArchive(r) {
+        var active = r.status === 'active';
+        return `<article class="item-card" data-qa-id="${esc(r.archive_id)}" data-qa-kind="archive">
+          <div class="item-head"><div class="badges"><strong>#${esc(r.archive_id)}</strong>${qaBadge(r.category)}${qaBadge(r.group)}
+            ${qaBadge(active ? '已上线' : '已下线', active ? 'archived' : '')}${r.stale ? qaBadge('引用资料已更新', 'down') : ''}</div>
+            <div class="meta-line">归档于 ${esc(fmtTime(r.created_at))} · ${esc(r.operator || '—')}</div></div>
+          <p class="item-q">${esc(r.canonical_question)}</p>
+          <div class="draft-box qa-answer">${esc(r.answer)}</div>
+          <div class="diag-box">关键词：${esc(r.keywords || '—')} · 涉及功能：${esc(r.scripts || '—')}</div>
+          <div class="meta-line">命中 ${esc(r.hit_count)} 次 · 最近命中 ${esc(fmtTime(r.last_hit_at))}</div>
+          <div class="card-actions-bar"><div class="qa-actions">${qaButton('edit', '编辑')}
+            ${qaButton(active ? 'retire' : 'activate', active ? '下线' : '恢复上线')}${qaButton('delete', '删除')}</div></div>
+          <div class="qa-editor" hidden></div>
+        </article>`;
+      }
+
+      function renderQaPage(data) {
+        var groups = data.group_counts || {};
+        var statuses = data.status_counts || {};
+        var groupNames = [...new Set(['all', ...state.groups, ...Object.keys(groups), state.selectedGroup, '未分组'])]
+          .filter(function (g) { return g !== '未分组'; }).concat('未分组');
+        function pill(value, label, count, active, attr) {
+          return `<button type="button" class="pill${active ? ' active' : ''}" ${attr}="${esc(value)}" aria-pressed="${active}">${esc(label)} (${Number(count) || 0})</button>`;
+        }
+        $('qa-status').innerHTML = Object.entries(qaStatuses).map(function ([status, label]) {
+          return pill(status, label, statuses[status], state.qaStatus === status, 'data-qa-status');
+        }).join('');
+        $('qa-groups').innerHTML = groupNames.map(function (group) {
+          return pill(group, group === 'all' ? '全部' : group, groups[group], state.selectedGroup === group, 'data-qa-group');
+        }).join('');
+        $('qa-search').placeholder = data.mode === 'archive' ? '搜索问法、答案、关键词或功能' : '搜索问答或提问人';
+        $('qa-list').innerHTML = data.items.length ? data.items.map(data.mode === 'archive' ? renderQaArchive : renderQaRecord).join('')
+          : '<div class="empty">当前筛选下没有问答</div>';
+        renderPager('qa-pager', data.total, data.page, data.page_size);
+        $('qa-import-btn').disabled = $('qa-archive-all').disabled = !state.user || state.qaBusy;
+        $('qa-list').querySelectorAll('button[data-qa-action]').forEach(function (button) {
+          button.disabled = !state.user;
+        });
+      }
+
+      function qaNotice(message, failed) {
+        var notice = $('qa-notice');
+        notice.className = 'status-banner ' + (failed ? 'err' : 'info');
+        notice.textContent = message;
+        notice.hidden = !message;
+      }
+
+      async function qaApi(method, path, body) {
+        var options = {method: method, credentials: 'same-origin', cache: 'no-store'};
+        if (body !== undefined) {
+          options.headers = {'Content-Type': 'application/json'};
+          options.body = JSON.stringify(body);
+        }
+        var response = await fetch('api/workbench/' + path, options);
+        if (response.ok && path.startsWith('qa/export?')) return response.blob();
+        var data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.error || '问答操作失败');
+        return data;
+      }
+
+      async function withQaJob(button, message, run) {
+        if (state.qaBusy) return;
+        state.qaBusy = true;
+        button.disabled = true;
+        qaNotice(message);
+        try {
+          await run();
+        } catch (err) {
+          qaNotice(err.message || '问答操作失败', true);
+        } finally {
+          state.qaBusy = false;
+          button.disabled = false;
+          $('qa-import-btn').disabled = $('qa-archive-all').disabled = !state.user;
+        }
+      }
+
+      async function refreshQaAfterWrite(message) {
+        qaNotice(message);
+        await refreshCurrentView();
+      }
+
+      function showQaArchiveEditor(editor, draft, isArchive) {
+        editor.innerHTML = `<div class="grid-2">
+          <label>标准问法<input name="canonical_question" maxlength="300" value="${esc(draft.canonical_question)}"></label>
+          <label>分类<select name="category">${qaCategories.map(function (c) {
+            return `<option${c === draft.category ? ' selected' : ''}>${esc(c)}</option>`;
+          }).join('')}</select></label>
+          <label>关键词<input name="keywords" maxlength="500" value="${esc(draft.keywords)}"></label>
+          <label>涉及功能<input name="scripts" maxlength="300" value="${esc(draft.scripts)}"></label>
+        </div><label>答案<textarea name="answer" rows="6" maxlength="8000">${esc(draft.answer)}</textarea></label>
+        <div class="qa-actions">${qaButton(isArchive ? 'save' : 'archive', isArchive ? '保存归档' : '确认归档', true)}${qaButton('cancel', '取消')}</div>`;
+        editor.hidden = false;
+        editor.querySelector('input').focus();
+      }
+
+      function handleQaCardClick(event) {
+        var button = event.target.closest('[data-qa-action]');
+        if (!button || !state.user || state.qaBusy) return;
+        var card = button.closest('[data-qa-id]');
+        var editor = card.querySelector('.qa-editor');
+        var archive = card.dataset.qaKind === 'archive';
+        var id = card.dataset.qaId;
+        var path = (archive ? 'qa-archive/' : 'qa/') + encodeURIComponent(id);
+        var action = button.dataset.qaAction;
+        if (action === 'cancel') { editor.hidden = true; return; }
+        if (action === 'open-correct') {
+          editor.innerHTML = `<label>哪里错了？请填写正确的说法。AI 重答只在这里显示，不会发回群里。
+            <textarea name="correction" maxlength="2000" rows="4"></textarea></label>
+            <div class="qa-actions">${qaButton('correct', '让 AI 重新回答', true)}${qaButton('cancel', '取消')}</div>`;
+          editor.hidden = false;
+          editor.querySelector('textarea').focus();
+          return;
+        }
+        if (action === 'edit') {
+          var item = state.qaItems.find(function (row) { return String(row.archive_id) === id; });
+          if (item) showQaArchiveEditor(editor, item, true);
+          return;
+        }
+        if (action === 'delete' && !confirm(archive ? '确定删除这条归档答案？' : '确定删除这条问答及纠正记录？')) return;
+        var method = 'POST';
+        var body = {};
+        if (action === 'delete') {
+          method = 'DELETE';
+          body = undefined;
+        } else if (action === 'correct') {
+          var correction = editor.querySelector('[name="correction"]').value.trim();
+          if (!correction) { qaNotice('请先填写纠正说明', true); return; }
+          body.correction = correction;
+          path += '/correct';
+        } else if (action === 'draft' || action === 'restore') {
+          path += '/' + action;
+        } else if (action === 'archive' || action === 'save') {
+          editor.querySelectorAll('[name]').forEach(function (field) { body[field.name] = field.value.trim(); });
+          if (!body.canonical_question || !body.answer) { qaNotice('标准问法与答案不能为空', true); return; }
+          if (action === 'save') method = 'PUT';
+          else path += '/archive';
+        } else if (action === 'retire' || action === 'activate') {
+          method = 'PUT';
+          body.status = action === 'retire' ? 'retired' : 'active';
+        } else if (action === 'dismiss' || action === 'dismiss-ok') {
+          path += '/dismiss';
+          body.correct = action === 'dismiss-ok';
+        } else if (action === 'down' || action === 'clear-feedback') {
+          path += '/feedback';
+          body.vote = action === 'down' ? 'down' : '';
+        } else return;
+        var isAi = action === 'draft' || action === 'correct';
+        return withQaJob(button, isAi ? '正在等待 AI 生成…' : '正在保存…', async function () {
+          var result = await qaApi(method, path, body);
+          if (action === 'draft') {
+            showQaArchiveEditor(editor, result, false);
+            qaNotice('请检查 AI 草案，再确认归档。');
+          } else {
+            // A status change can move this card out of the current filter.
+            if (action === 'correct' && state.tab === 'qa' && state.qaStatus === 'imported') {
+              state.qaStatus = 'correcting'; state.page = 1; writeHash();
+            }
+            await refreshQaAfterWrite(action === 'correct' ? '已保存 AI 重答' : '已保存');
+          }
+        });
+      }
+
       function loadActiveTab() {
         $('global-err').hidden = true;
         var seq = ++state.reqSeq;
-        var listMap = {feedback: 'fb-list', audit: 'audit-list', reviews: 'rev-list', resolved: 'res-list'};
+        var listMap = {feedback: 'fb-list', audit: 'audit-list', reviews: 'rev-list', resolved: 'res-list', qa: 'qa-list'};
         var listId = listMap[state.tab] || 'fb-list';
         $(listId).innerHTML = '<div class="loading-box">正在异步加载第 ' + state.page + ' 页…</div>';
 
@@ -918,6 +1198,9 @@
           url = 'api/workbench/audit?status=' + encodeURIComponent(state.auditStatus)
             + '&group=' + encodeURIComponent(state.selectedGroup)
             + '&page=' + state.page + '&page_size=' + state.pageSize;
+        } else if (state.tab === 'qa') {
+          $('qa-pager').hidden = true;
+          url = 'api/workbench/qa?' + qaFilters() + '&page=' + state.page + '&page_size=' + state.pageSize;
         } else if (state.tab === 'reviews') {
           url = 'api/workbench/reviews?status=' + encodeURIComponent(state.revFilter)
             + '&group=' + encodeURIComponent(state.selectedGroup)
@@ -944,7 +1227,12 @@
           if (state.tab === 'feedback') return renderFeedbackPage(res.data);
           else if (state.tab === 'audit') renderAuditPage(res.data);
           else if (state.tab === 'reviews') renderReviewsPage(res.data);
-          else renderResolvedPage(res.data);
+          else if (state.tab === 'qa') {
+            var lastPage = Math.max(1, Math.ceil(res.data.total / res.data.page_size));
+            if (state.page > lastPage) { state.page = lastPage; writeHash(); return loadActiveTab(); }
+            state.qaItems = res.data.items;
+            renderQaPage(res.data);
+          } else renderResolvedPage(res.data);
         }).catch(function (err) {
           if (seq !== state.reqSeq) return;
           $('global-err').textContent = (err && err.message) || '加载失败';
@@ -971,6 +1259,7 @@
         $('pane-audit').hidden = tab !== 'audit';
         $('pane-reviews').hidden = tab !== 'reviews';
         $('pane-resolved').hidden = tab !== 'resolved';
+        $('pane-qa').hidden = tab !== 'qa';
         if (!skipFetch) loadActiveTab();
       }
 
@@ -1008,6 +1297,73 @@
 
       Array.prototype.forEach.call(document.querySelectorAll('.main-tab'), function (b) {
         b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab'), false); });
+      });
+      $('qa-list').addEventListener('click', handleQaCardClick);
+      $('qa-status').addEventListener('click', function (event) {
+        var pill = event.target.closest('[data-qa-status]');
+        if (!pill) return;
+        state.qaStatus = pill.dataset.qaStatus;
+        state.page = 1;
+        writeHash();
+        loadActiveTab();
+      });
+      $('qa-groups').addEventListener('click', function (event) {
+        var pill = event.target.closest('[data-qa-group]');
+        if (!pill) return;
+        state.selectedGroup = pill.dataset.qaGroup;
+        state.page = 1;
+        writeHash();
+        loadActiveTab();
+      });
+      $('qa-search-form').addEventListener('submit', function (event) {
+        event.preventDefault();
+        state.qaQuery = $('qa-search').value.trim();
+        state.page = 1;
+        writeHash();
+        loadActiveTab();
+      });
+      $('qa-refresh').addEventListener('click', refreshCurrentView);
+      $('qa-export').addEventListener('click', function () {
+        withQaJob(this, '正在生成 Excel…', async function () {
+          var blob = await qaApi('GET', 'qa/export?' + qaFilters());
+          var url = URL.createObjectURL(blob);
+          var link = document.createElement('a');
+          link.href = url;
+          link.download = 'team-kb-qa.xlsx';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+          qaNotice('');
+        });
+      });
+      $('qa-import-btn').addEventListener('click', function () { $('qa-import-file').click(); });
+      $('qa-import-file').addEventListener('change', function () {
+        var file = this.files[0];
+        this.value = '';
+        if (!file) return;
+        if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > 10 * 1024 * 1024) {
+          qaNotice('请选择不超过 10 MB 的 .xlsx 文件', true); return;
+        }
+        withQaJob($('qa-import-btn'), '正在导入 Excel…', async function () {
+          var content = await new Promise(function (resolve, reject) {
+            var reader = new FileReader();
+            reader.onload = function () { resolve(String(reader.result).split(',', 2)[1]); };
+            reader.onerror = function () { reject(new Error('无法读取 Excel 文件')); };
+            reader.readAsDataURL(file);
+          });
+          var result = await qaApi('POST', 'qa/import', {name: file.name, content: content});
+          var problems = result.problems || [];
+          var detail = problems.length ? '；跳过或问题 ' + problems.length + ' 项。' + problems.slice(0, 5).join('；') : '';
+          await refreshQaAfterWrite('已导入 ' + result.imported + ' 条待确认问答' + detail);
+        });
+      });
+      $('qa-archive-all').addEventListener('click', function () {
+        if (!confirm('归档所有组的待确认问答？将用原问题和 Excel 填写的答案。')) return;
+        withQaJob(this, '正在批量归档…', async function () {
+          var result = await qaApi('POST', 'qa/archive-imported', {});
+          await refreshQaAfterWrite('已归档 ' + result.archived + ' 条问答');
+        });
       });
       $('fb-days').addEventListener('change', function () { state.days = Number($('fb-days').value); state.page = 1; writeHash(); loadActiveTab(); });
       $('fb-status').addEventListener('change', function () { state.fbStatus = $('fb-status').value; state.page = 1; loadActiveTab(); });

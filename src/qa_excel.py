@@ -21,11 +21,15 @@ class QaExcelError(ValueError):
     """The workbook cannot be produced or read."""
 
 
+class QaExcelUnavailable(QaExcelError):
+    """The optional Excel dependency is unavailable."""
+
+
 def _openpyxl():
     try:
         import openpyxl  # noqa: PLC0415 - optional Gateway dependency
     except ImportError as exc:
-        raise QaExcelError("Gateway 未安装 openpyxl：在 Gateway 执行 .venv/bin/pip install -r requirements-gateway.txt") from exc
+        raise QaExcelUnavailable("Gateway 未安装 openpyxl：在 Gateway 执行 .venv/bin/pip install -r requirements-gateway.txt") from exc
     return openpyxl
 
 
@@ -42,33 +46,44 @@ def _sources(record: dict[str, Any]) -> str:
     return "，".join(names)
 
 
-def export_records(records: list[dict[str, Any]]) -> bytes:
+def export_records(records: list[dict[str, Any]], *, sheet_title: str = "不满意问答") -> bytes:
+    rows = ([
+        record["message_id"],
+        time.strftime("%Y-%m-%d %H:%M", time.localtime(int(record.get("created_at") or 0))),
+        record.get("asker") or record.get("user_name") or record.get("user_id") or "",
+        "组内知识库" if record.get("domain") == "team_kb" else "脚本资料",
+        record.get("question", ""), _final_answer(record), _sources(record), "", "",
+    ] for record in records[:MAX_ROWS])
+    return _export(sheet_title, HEADERS, WIDTHS, rows)
+
+
+def export_archives(items: list[dict[str, Any]]) -> bytes:
+    headers = ("归档编号", "标准问法", "答案", "分类", "关键词", "涉及功能", "归属组", "归档人", "命中次数")
+    fields = ("archive_id", "canonical_question", "answer", "category", "keywords", "scripts", "group", "operator", "hit_count")
+    return _export("问答归档库", headers, (12, 36, 60, 12, 24, 24, 16, 16, 12),
+                   ([item[field] for field in fields] for item in items[:MAX_ROWS]))
+
+
+def _export(title, headers, widths, rows) -> bytes:
     openpyxl = _openpyxl()
     from openpyxl.styles import Alignment, Font, PatternFill  # noqa: PLC0415
 
     workbook = openpyxl.Workbook()
     sheet = workbook.active
-    sheet.title = "不满意问答"
-    sheet.append(HEADERS)
-    for record in records[:MAX_ROWS]:
-        sheet.append([
-            record["message_id"],
-            time.strftime("%Y-%m-%d %H:%M", time.localtime(int(record.get("created_at") or 0))),
-            record.get("user_name") or record.get("user_id") or "",
-            "组内知识库" if record.get("domain") == "team_kb" else "脚本资料",
-            record.get("question", ""),
-            _final_answer(record),
-            _sources(record),
-            "",
-            "",
-        ])
+    sheet.title = title
+    sheet.append(headers)
+    for row in rows:
+        sheet.append(row)
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"  # Source text is data, never an Excel formula or error cell.
     header_fill = PatternFill("solid", fgColor="DDEBF7")
     fill_fill = PatternFill("solid", fgColor="FFF2CC")  # the two columns the askers fill in
-    for index, width in enumerate(WIDTHS, start=1):
+    for index, width in enumerate(widths, start=1):
         letter = sheet.cell(row=1, column=index).column_letter
         sheet.column_dimensions[letter].width = width
         sheet.cell(row=1, column=index).font = Font(bold=True)
-        sheet.cell(row=1, column=index).fill = fill_fill if HEADERS[index - 1] in ("正确回答", "填写人") else header_fill
+        sheet.cell(row=1, column=index).fill = fill_fill if headers[index - 1] in ("正确回答", "填写人") else header_fill
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
             cell.alignment = Alignment(wrap_text=True, vertical="top")

@@ -935,7 +935,10 @@ def test_member_workbench_sample_answer_feedback_and_reviews(monkeypatch, tmp_pa
             # Server-side paginated per-tab endpoints + summary counts
             st, sum_raw = call("GET", "/api/workbench/summary")
             sum_data = json.loads(sum_raw)
-            assert st == 200 and sum_data["counts"] == {"feedback_open": 2, "audit_open": 1, "reviews_pending": 1, "resolved_total": 0}
+            assert st == 200 and sum_data["counts"] == {
+                "feedback_open": 2, "audit_open": 1, "reviews_pending": 1, "resolved_total": 0,
+                "qa_pending_count": 1, "qa_total_count": 1,
+            }
 
             st, fbp1_raw = call("GET", "/api/workbench/feedback?days=0&status=open&page=1&page_size=1")
             fbp1 = json.loads(fbp1_raw)

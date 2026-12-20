@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
@@ -13,10 +14,10 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 
 from .ai_client import SwitchableAIClient, create_ai_client
 from .config import ConfigError, describe_gateway_ai, load_config, resolve_gateway_channel, update_gateway_ai
@@ -46,7 +47,11 @@ from .baye_check import (
     parse_judgement,
     should_judge,
 )
-from .qa_library import QaService, QaStore
+from . import qa_excel
+from .qa_library import (
+    ARCHIVE_STATUSES, CATEGORIES, DOMAIN_TEAM_KB, QA_CORRECTING, QA_DISMISSED,
+    QA_IMPORTED, QA_PENDING, QA_STATUSES, TEAM_KB_CATEGORY, QaService, QaStateConflict, QaStore,
+)
 from .duty_queries import DutyQueries
 from .event_handler import FeishuEventHandler
 from .gmt_server_tab import GMT_TAB_PATH
@@ -172,6 +177,15 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             config.conversation_log.directory,
             max_text_chars=config.conversation_log.max_text_chars,
         )
+    qa_service = QaService(
+        answer_client=ai_client,
+        curation_client=interpretation_ai_client,
+        knowledge_base=script_knowledge_base,
+        capability_context=capability_context,
+        catalog_text=script_catalog.read,
+        store=qa_store,
+        knowledge_root=config.script_knowledge.path,
+    )
     job_processor = MessageJobProcessor(
         config=config,
         store=job_store,
@@ -193,15 +207,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         interpretation_ai_client=interpretation_ai_client,
         blocked_guidance_ai_client=interpretation_ai_client,
         clear_notifier=ClearNotifier(config.clear_notification) if config.clear_notification.enabled else None,
-        qa_service=QaService(
-            answer_client=ai_client,
-            curation_client=interpretation_ai_client,
-            knowledge_base=script_knowledge_base,
-            capability_context=capability_context,
-            catalog_text=script_catalog.read,
-            store=qa_store,
-            knowledge_root=config.script_knowledge.path,
-        ),
+        qa_service=qa_service,
         # Only a Gateway has the intranet team-kb service pulling questions.
         team_kb_questions=team_kb_questions if config.runtime.role == "gateway" else None,
     )
@@ -334,7 +340,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
             app, config, job_store, job_processor, route_store, executable_contracts, leases=leases,
             environments=ops_config_drafts,
             feishu_client=feishu_client, judge_ai_client=interpretation_ai_client, team_kb_reviews=team_kb_reviews,
-            team_kb_questions=team_kb_questions, qa_store=qa_store, team_kb_audit=team_kb_audit,
+            team_kb_questions=team_kb_questions, qa_store=qa_store, qa_service=qa_service, team_kb_audit=team_kb_audit,
             team_kb_model_broker=team_kb_model_broker, report_store=report_store,
         )
         if duty_queries is not None:
@@ -551,6 +557,254 @@ def _create_worker_app(config: Any) -> FastAPI:
     return app
 
 
+def _add_workbench_qa_routes(
+    app: FastAPI,
+    require_worker: Callable[[str | None, str | None], Any],
+    store: QaStore | None,
+    qa: QaService | None,
+    audit: TeamKbAuditStore | None,
+) -> None:
+    prefix = "/internal/team-kb/workbench"
+    domain = DOMAIN_TEAM_KB
+    correctable = (QA_PENDING, QA_CORRECTING, QA_IMPORTED)
+    xlsx_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    max_xlsx_bytes = 10 * 1024 * 1024
+
+    def require_qa(authorization: Optional[str] = Header(default=None),
+                   x_feishu_worker_id: Optional[str] = Header(default=None)) -> None:
+        require_worker(authorization, x_feishu_worker_id)
+        if store is None or qa is None or qa.store is None:
+            raise HTTPException(503, "问答服务不可用")
+
+    # Ownership and the QA tables share the Gateway SQLite database.
+    query = audit if audit is not None else TeamKbAuditStore(store.database_path) if store is not None else None
+    route = {"dependencies": [Depends(require_qa)], "include_in_schema": False}
+
+    def not_found() -> HTTPException:
+        return HTTPException(404, "问答不存在")
+
+    def record_for(message_id: str) -> dict[str, Any]:
+        record = store.get_record(message_id, domain=domain)
+        if record is None:
+            raise not_found()
+        record["revisions"] = store.list_revisions(message_id, domain=domain)
+        return record
+
+    def final_answer(record: dict[str, Any]) -> str:
+        return record["revisions"][-1]["answer"] if record["revisions"] else record["answer"]
+
+    def operator_for(payload: dict[str, Any]) -> str:
+        return str(payload.get("operator") or "").strip()[:100]
+
+    def verify_changed(changed: bool) -> None:
+        if not changed:
+            raise not_found()
+
+    def archive_fields(payload: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
+        fields = {} if partial else {"category": TEAM_KB_CATEGORY, "keywords": "", "scripts": ""}
+        for key, limit in (("canonical_question", 300), ("answer", 8000), ("keywords", 500), ("scripts", 300)):
+            if partial and key not in payload:
+                continue
+            value = payload.get(key, "")
+            if not isinstance(value, str) or len(value.strip()) > limit:
+                raise HTTPException(400, f"{key} 须为不超过 {limit} 字的文本")
+            if key in ("canonical_question", "answer") and not value.strip():
+                raise HTTPException(400, "标准问法与答案不能为空")
+            fields[key] = value.strip()
+        if "category" in payload:
+            if payload["category"] not in CATEGORIES:
+                raise HTTPException(400, "未知问答分类")
+            fields["category"] = payload["category"]
+        if partial and "status" in payload:
+            if payload["status"] not in ARCHIVE_STATUSES:
+                raise HTTPException(400, "未知归档状态")
+            fields["status"] = payload["status"]
+        return fields
+
+    @app.get(prefix + "/qa", **route)
+    def list_qa(status: str = "all", group: str = "all", q: str = "", page: int = 1,
+                page_size: int = 15) -> dict[str, Any]:
+        try:
+            return query.workbench_qa_page(status=status, group=group, q=q, page=page, page_size=page_size)
+        except ValueError as exc:
+            raise HTTPException(400, "未知问答状态") from exc
+
+    @app.get(prefix + "/qa/export", **route)
+    def export_qa(status: str = "all", group: str = "all", q: str = "") -> Response:
+        try:
+            data = query.workbench_qa_export_items(status=status, group=group, q=q, limit=qa_excel.MAX_ROWS)
+        except ValueError as exc:
+            raise HTTPException(400, "未知问答状态") from exc
+        try:
+            content = (qa_excel.export_archives(data["items"]) if data["mode"] == "archive"
+                       else qa_excel.export_records(data["items"], sheet_title="组内知识库问答"))
+        except qa_excel.QaExcelUnavailable as exc:
+            raise HTTPException(503, "Gateway 未安装 openpyxl") from exc
+        return Response(content, media_type=xlsx_type, headers={
+            "Content-Disposition": 'attachment; filename="team-kb-qa.xlsx"', "Cache-Control": "no-store",
+        })
+
+    @app.post(prefix + "/qa/import", **route)
+    def import_qa(payload: dict[str, Any]) -> dict[str, Any]:
+        content = payload.get("content")
+        if not isinstance(content, str) or not content or len(content) > 4 * ((max_xlsx_bytes + 2) // 3):
+            raise HTTPException(400, "文件为空、格式有误或超过 10 MB")
+        try:
+            data = base64.b64decode(content, validate=True)
+        except ValueError as exc:
+            raise HTTPException(400, "文件内容读取失败") from exc
+        if not data or len(data) > max_xlsx_bytes:
+            raise HTTPException(400, "文件为空或超过 10 MB")
+        try:
+            filled, problems = qa_excel.parse_import(data)
+        except qa_excel.QaExcelUnavailable as exc:
+            raise HTTPException(503, "Gateway 未安装 openpyxl") from exc
+        except qa_excel.QaExcelError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        imported = 0
+        operator = operator_for(payload)
+        for row in filled:
+            try:
+                store.import_answer(row["message_id"], row["answer"], filler=row["filler"], operator=operator, domain=domain)
+            except LookupError:
+                problems.append(f"第 {row['row']} 行编号不存在")
+            except QaStateConflict:
+                problems.append(f"第 {row['row']} 行已处理，跳过")
+            else:
+                imported += 1
+        return {"imported": imported, "problems": problems}
+
+    @app.post(prefix + "/qa/archive-imported", **route)
+    def archive_imported(payload: dict[str, Any]) -> dict[str, int]:
+        archived = 0
+        operator = operator_for(payload)
+        while True:
+            records, _ = store.list_records(QA_IMPORTED, domain=domain, limit=qa_excel.MAX_ROWS, offset=0)
+            if not records:
+                return {"archived": archived}
+            for record in records:
+                features = ", ".join(str(ref["title"]) for ref in record["sources"].get("team_kb", []) if ref.get("title"))
+                try:
+                    store.add_archive(source_message_id=record["message_id"], canonical_question=record["question"][:300],
+                                      answer=final_answer(record), category=TEAM_KB_CATEGORY, keywords="", scripts=features[:300],
+                                      catalog_digest="", operator=operator, domain=domain, archive_source=True,
+                                      allowed_statuses=(QA_IMPORTED,))
+                except (LookupError, QaStateConflict):
+                    continue
+                archived += 1
+
+    @app.post(prefix + "/qa/{message_id}/correct", **route)
+    async def correct(message_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        record = record_for(message_id)
+        correction = payload.get("correction")
+        if not isinstance(correction, str) or not correction.strip() or len(correction) > 2000:
+            raise HTTPException(400, "纠正说明需为 1–2000 字")
+        if record["status"] not in correctable:
+            raise HTTPException(409, "该问答当前状态不能纠正")
+        corrections = [revision["correction"] for revision in record["revisions"]] + [correction.strip()]
+        try:
+            answer = await qa.reanswer(record, corrections)
+        except Exception as exc:  # noqa: BLE001 - return a clean upstream failure
+            logger.warning("workbench QA reanswer failed: %s", type(exc).__name__)
+            raise HTTPException(502, "AI 重新回答失败") from exc
+        try:
+            number = store.add_revision(message_id, correction.strip(), answer.text, model=answer.model,
+                                        elapsed_ms=answer.elapsed_ms, operator=operator_for(payload), domain=domain,
+                                        allowed_statuses=correctable)
+        except LookupError as exc:
+            raise not_found() from exc
+        except QaStateConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"round": number, "answer": answer.text, "model": answer.model, "elapsed_ms": answer.elapsed_ms}
+
+    @app.post(prefix + "/qa/{message_id}/draft", **route)
+    async def draft(message_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        record = record_for(message_id)
+        try:
+            return await qa.draft_archive(record, final_answer(record), corrected=bool(record["revisions"]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("workbench QA archive draft failed: %s", type(exc).__name__)
+            raise HTTPException(502, "AI 生成归档信息失败") from exc
+
+    @app.post(prefix + "/qa/{message_id}/archive", **route)
+    def archive(message_id: str, payload: dict[str, Any]) -> dict[str, int]:
+        record = record_for(message_id)
+        fields = archive_fields(payload)
+        fixes = payload.get("doc_fixes") or []
+        if not isinstance(fixes, list):
+            raise HTTPException(400, "文档修订格式有误")
+        cited = set(record["sources"].get("docs", []))
+        suggestions = []
+        for fix in fixes:
+            if not isinstance(fix, dict):
+                continue
+            path, original = str(fix.get("doc_path", "")), str(fix.get("original_excerpt", ""))
+            document = qa._doc_file(path) if path in cited and original else None
+            if document is not None and document.read_text(encoding="utf-8", errors="replace").count(original) == 1:
+                suggestions.append((path, original, str(fix.get("proposed_excerpt", "")), str(fix.get("reason", ""))[:300]))
+        try:
+            archive_id = store.add_archive(source_message_id=message_id, **fields, catalog_digest="",
+                                           operator=operator_for(payload), domain=domain, archive_source=True)
+        except LookupError as exc:
+            raise not_found() from exc
+        for suggestion in suggestions:
+            store.add_doc_fix(archive_id, *suggestion)
+        logger.info("workbench QA archived id=%s archive=%s operator=%s", message_id, archive_id, operator_for(payload))
+        return {"archive_id": archive_id, "doc_fixes": len(suggestions)}
+
+    @app.post(prefix + "/qa/{message_id}/feedback", **route)
+    def feedback(message_id: str, payload: dict[str, Any]) -> dict[str, str]:
+        record_for(message_id)
+        vote = payload.get("vote", "")
+        if vote not in ("down", ""):
+            raise HTTPException(400, "vote 只能是 down 或空")
+        operator = operator_for(payload)
+        verify_changed(store.set_feedback(message_id, vote, user_id="admin", user_name=operator, domain=domain))
+        if vote == "down":
+            store.promote_team_kb_feedback(message_id, vote, operator=operator)
+        return {"feedback": vote}
+
+    @app.post(prefix + "/qa/{message_id}/dismiss", **route)
+    def dismiss(message_id: str, payload: dict[str, Any]) -> dict[str, str]:
+        record_for(message_id)
+        correct = payload.get("correct", False)
+        if not isinstance(correct, bool):
+            raise HTTPException(400, "correct 须为布尔值")
+        verify_changed(store.set_record_status(message_id, QA_DISMISSED, domain=domain))
+        if correct:
+            verify_changed(store.set_feedback(message_id, "up", user_id="admin", user_name=operator_for(payload), domain=domain))
+        return {"status": QA_DISMISSED}
+
+    @app.post(prefix + "/qa/{message_id}/restore", **route)
+    def restore(message_id: str, payload: dict[str, Any]) -> dict[str, str]:
+        verify_changed(store.set_record_status(message_id, QA_PENDING, domain=domain))
+        logger.info("workbench QA restored id=%s operator=%s", message_id, operator_for(payload))
+        return {"status": QA_PENDING}
+
+    @app.delete(prefix + "/qa/{message_id}", **route)
+    def delete_record(message_id: str, operator: str = "") -> dict[str, str]:
+        verify_changed(store.delete_record(message_id, domain=domain))
+        logger.info("workbench QA deleted id=%s operator=%s", message_id, operator[:100])
+        return {"status": "deleted"}
+
+    @app.put(prefix + "/qa-archive/{archive_id}", **route)
+    def edit_archive(archive_id: int, payload: dict[str, Any]) -> dict[str, str]:
+        if store.get_archive(archive_id, domain=domain) is None:
+            raise not_found()
+        fields = archive_fields(payload, partial=True)
+        if not fields:
+            raise HTTPException(400, "没有要保存的归档字段")
+        verify_changed(store.update_archive(archive_id, fields, domain=domain))
+        logger.info("workbench QA archive edited id=%s operator=%s", archive_id, operator_for(payload))
+        return {"status": "ok"}
+
+    @app.delete(prefix + "/qa-archive/{archive_id}", **route)
+    def delete_archive(archive_id: int, operator: str = "") -> dict[str, str]:
+        verify_changed(store.delete_archive(archive_id, domain=domain))
+        logger.info("workbench QA archive deleted id=%s operator=%s", archive_id, operator[:100])
+        return {"status": "deleted"}
+
+
 def _add_gateway_worker_routes(
     app: FastAPI,
     config: Any,
@@ -566,6 +820,7 @@ def _add_gateway_worker_routes(
     team_kb_reviews: Optional[TeamKbReviewStore] = None,
     team_kb_questions: Optional[TeamKbQuestionStore] = None,
     qa_store: Optional[QaStore] = None,
+    qa_service: Optional[QaService] = None,
     team_kb_audit: Optional[TeamKbAuditStore] = None,
     team_kb_model_broker: Optional[_TeamKbModelBroker] = None,
     report_store: Optional[ExecutionReportStore] = None,
@@ -1152,6 +1407,8 @@ def _add_gateway_worker_routes(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "item": item}
 
+    _add_workbench_qa_routes(app, require_worker, qa_store, qa_service, team_kb_audit)
+
     @app.get("/internal/team-kb/workbench/summary", include_in_schema=False)
     async def get_internal_workbench_summary(
         authorization: Optional[str] = Header(default=None),
@@ -1161,6 +1418,9 @@ def _add_gateway_worker_routes(
         require_team_kb_questions(authorization, x_feishu_worker_id)
         counts = team_kb_audit.workbench_badge_counts() if team_kb_audit is not None else {"feedback_open": 0, "audit_open": 0}
         counts["reviews_pending"] = team_kb_reviews.count_pending() if team_kb_reviews is not None else 0
+        qa_counts = qa_store.count_records(domain=DOMAIN_TEAM_KB) if qa_store is not None else {}
+        counts["qa_pending_count"] = qa_counts.get(QA_PENDING, 0)
+        counts["qa_total_count"] = sum(qa_counts.get(status, 0) for status in QA_STATUSES)
         return {"ok": True, "counts": counts}
 
     @app.get("/internal/team-kb/workbench/feedback", include_in_schema=False)

@@ -17,7 +17,10 @@ from tools.team_kb.audit_ownership import summarize_askers
 from tools.team_kb.normalize import mask_text
 
 from .operation_message import _lark_md_safe, mask_sensitive_operation_data
-from .qa_library import DOMAIN_TEAM_KB, TEAM_KB_CATEGORY, QaStore
+from .qa_library import (
+    ARCHIVE_ACTIVE, ARCHIVE_RETIRED, DOMAIN_TEAM_KB, QA_LIST_FILTERS, QA_UNSATISFIED,
+    TEAM_KB_CATEGORY, QaStore, _UNRESOLVED,
+)
 from .team_kb_questions import strip_prefix
 
 AUDIT_CATEGORIES = frozenset({"gap", "retrieved", "ambiguous", "irrelevant"})
@@ -155,8 +158,9 @@ class AuditError(ValueError):
 class _SourceOwnership:
     """Resolve the originating chat and asker using message IDs, never the cited documents."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, team_kb_only: bool = False) -> None:
         self.conn = conn
+        self.team_kb_only = team_kb_only
         self.tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.group_hints: dict[str, str] = {}
         self.names: dict[str, str] = {}
@@ -211,9 +215,11 @@ class _SourceOwnership:
             ):
                 if table not in self.tables:
                     continue
+                scoped = self.team_kb_only and table == 'qa_records'
+                domain_filter = 'AND domain=? ' if scoped else ''
                 row = self.conn.execute(
                     f"SELECT TRIM({field}) FROM {table} WHERE {uid}=? AND TRIM({field})!='' "
-                    f"ORDER BY {timestamp} DESC LIMIT 1", (user_id,),
+                    f"{domain_filter}ORDER BY {timestamp} DESC LIMIT 1", (user_id, DOMAIN_TEAM_KB) if scoped else (user_id,),
                 ).fetchone()
                 if row:
                     name = row[0]
@@ -236,6 +242,16 @@ class _SourceOwnership:
 
     def by_source_id(self, source_ids: set[str]) -> dict[str, sqlite3.Row]:
         rows: dict[str, sqlite3.Row] = {}
+        if self.team_kb_only and 'qa_records' in self.tables:
+            # A cross-domain source reference must not resolve even via a question or job join.
+            ids = sorted(source_ids)
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ','.join('?' * len(batch))
+                source_ids = source_ids.difference(row[0] for row in self.conn.execute(
+                    f'SELECT message_id FROM qa_records WHERE domain <> ? AND message_id IN ({placeholders})',
+                    (DOMAIN_TEAM_KB, *batch),
+                ))
         for alias, table, key, event_at in (
             ('r', 'qa_records', 'message_id', 'COALESCE(NULLIF(r.feedback_at,0), r.created_at)'),
             ('q', 'team_kb_questions', 'question_id', 'COALESCE(NULLIF(q.answered_at,0), q.asked_at)'),
@@ -1909,6 +1925,91 @@ class TeamKbAuditStore:
             "page": p,
             "page_size": ps,
         }
+
+    def workbench_qa_page(self, *, status: str = 'all', group: str = 'all', q: str = '',
+                          page: int = 1, page_size: int = 15) -> dict[str, Any]:
+        page, page_size = max(1, page), max(1, min(50, page_size))
+        return self._workbench_qa(status, group, q, page, page_size)
+
+    def workbench_qa_export_items(self, *, status: str, group: str, q: str, limit: int) -> dict[str, Any]:
+        return self._workbench_qa(status, group, q, 1, limit)
+
+    def _workbench_qa(self, status: str, group: str, q: str, page: int, page_size: int) -> dict[str, Any]:
+        archive_filters = {'archive': ARCHIVE_ACTIVE, 'retired': ARCHIVE_RETIRED}
+        status_counts = dict.fromkeys(('all', *QA_LIST_FILTERS, *archive_filters), 0)
+        if status not in status_counts:
+            raise ValueError('未知问答状态')
+        group, needle = (group or 'all').strip(), q.strip().casefold()
+        is_archive = status in archive_filters
+        groups: dict[str, int] = {'all': 0}
+        items = []
+        offset = (page - 1) * page_size
+        qa = QaStore(self.database_path)
+        with closing(self._connect()) as conn:
+            conn.execute('BEGIN')  # Keep facets and page rows on one snapshot.
+            ownership = _SourceOwnership(conn, team_kb_only=True)
+            for archive in (False, True):
+                table = 'qa_archive' if archive else 'qa_records'
+                if table not in ownership.tables:
+                    continue
+                keys = ('canonical_question', 'answer', 'keywords', 'scripts') if archive else ('question', 'answer')
+                id_key = 'archive_id' if archive else 'message_id'
+                source_key = 'source_message_id' if archive else id_key
+                order = 'hit_count DESC, updated_at DESC, archive_id DESC' if archive else 'created_at DESC, message_id DESC'
+                columns = [id_key, 'status']
+                columns += ['source_message_id'] if archive else ['feedback']
+                if needle:
+                    columns += keys
+                rows = conn.execute(f'SELECT {", ".join(columns)} FROM {table} WHERE domain = ? ORDER BY {order}',
+                                    (DOMAIN_TEAM_KB,)).fetchall()
+                sources = ownership.by_source_id({row[source_key] for row in rows if row[source_key]})
+                for row in rows:
+                    source = sources.get(row[source_key])
+                    fields = ownership.event_fields(source) if source is not None else {'group': '', 'asker': ''}
+                    owner = fields['group'] or '未分组'
+                    if needle:
+                        search = [row[key] for key in keys]
+                        if not archive:
+                            search.append(fields['asker'])
+                        if not any(needle in str(text or '').casefold() for text in search):
+                            continue
+                    if archive:
+                        states = ['archive' if row['status'] == ARCHIVE_ACTIVE else 'retired']
+                    else:
+                        states = ['all', row['status']]
+                        if row['feedback'] == 'down' and row['status'] in _UNRESOLVED:
+                            states.append(QA_UNSATISFIED)
+                    if group in ('all', owner):
+                        for state in states:
+                            status_counts[state] += 1
+                    if status not in states:
+                        continue
+                    groups['all'] += 1
+                    groups[owner] = groups.get(owner, 0) + 1
+                    if group not in ('all', owner) or not offset < status_counts[status] <= offset + page_size:
+                        continue
+                    full_row = conn.execute(f'SELECT * FROM {table} WHERE {id_key} = ? AND domain = ?',
+                                            (row[id_key], DOMAIN_TEAM_KB)).fetchone()
+                    item = dict(full_row) if archive else qa._record_dict(full_row)
+                    item.update(group=owner, asker=fields['asker'])
+                    if archive and source is None:
+                        item['source_message_id'] = ''
+                    if not archive:
+                        refs = item['sources'].get('archives', [])
+                        if refs and 'qa_archive' in ownership.tables:
+                            item['sources']['archives'] = [ref for ref in refs if conn.execute(
+                                'SELECT 1 FROM qa_archive WHERE archive_id = ? AND domain = ?', (ref, DOMAIN_TEAM_KB),
+                            ).fetchone()]
+                        item['revisions'] = [dict(revision) for revision in conn.execute(
+                            'SELECT round, correction, answer, model, elapsed_ms, operator, created_at '
+                            'FROM qa_revisions WHERE message_id = ? ORDER BY round', (row[id_key],),
+                        )]
+                    items.append(item)
+        if is_archive:
+            qa.annotate_team_kb_stale(items)
+        return {'ok': True, 'mode': 'archive' if is_archive else 'records', 'items': items,
+                'total': status_counts[status], 'page': page, 'page_size': page_size,
+                'status_counts': status_counts, 'group_counts': groups}
 
     def workbench_badge_counts(self, *, now: Optional[int] = None) -> dict[str, int]:
         """Lightweight badge counts for workbench tabs without loading record bodies."""
