@@ -33,7 +33,7 @@ from src.hotfix_thresholds import ThresholdStore
 from src.muliu_firewall import MuliuFirewall
 from src.muliu_intent import MuliuIntentRouter
 from src.muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep
-from src.muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError
+from src.muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner
 from src.muliu_routing import MuliuPlanRouteResolver
 from src.muliu_script_catalog import MuliuScriptCatalog, parse_call_contracts
 from src.team_kb_questions import TeamKbQuestionStore
@@ -309,6 +309,48 @@ def production_route_resolver():
         str(repository_root / "config" / "server_environments.json"),
         catalog.read_call_contracts(),
     )
+
+
+@pytest.mark.asyncio
+async def test_clear_2019_then_start_is_one_confirmed_ordered_plan(tmp_path):
+    config = make_config()
+    store = MessageJobStore(tmp_path / 'jobs.sqlite3')
+    store.initialize()
+    text = '国服2019清档 完成后起服'
+    store.create_if_new('om_plan', 'evt', 'oc_group', 'ou_user', text, chat_type='group')
+    routes = production_route_resolver()
+    catalog = MuliuScriptCatalog(Path(__file__).parents[1] / 'config' / 'muliu_script_catalog.md')
+    contracts = catalog.read_call_contracts()
+    names = ['clear-server', 'start-server']
+    prompts = []
+
+    class AI:
+        async def generate(self, history, prompt):
+            prompts.append(prompt)
+            return json.dumps(dict(kind='operation', summary=text, steps=[
+                dict(contract=name, params={'server_id': '2019'}, description=name) for name in names]))
+
+    planner = MuliuPlanner(AI(), catalog, 10, enable_catalog_folding=True, environment_source=routes.assets)
+    feishu, executor = FakeFeishuClient(), FakeExecutor()
+    processor = MessageJobProcessor(config, store, ConversationStore(4), None, feishu,
+                                    operation_planner=planner, muliu_firewall=production_firewall(config),
+                                    route_resolver=routes, muliu_executor=executor)
+    await processor.process_one('om_plan')
+    job = store.get('om_plan')
+    assert len(prompts) == 2 and all('2019：已登记测试服（cn/weekly，route_region=cn）' in p for p in prompts)
+    assert job.status == 'awaiting_confirmation' and job.route_region == 'cn'
+    assert len(feishu.cards) == 1 and not executor.plans
+    click = dict(action='confirm_operation', request_message_id='om_plan', confirmation_message_id=job.confirmation_message_id,
+                 chat_id='oc_group', user_id='ou_user', confirmation_token=job.confirmation_token)
+    card = await processor.process_card_action(**click)
+    assert card['header']['title']['content'] == '测试服操作已提交'
+    await asyncio.sleep(0)
+    plan, = executor.plans
+    assert [contracts.match_contract_name(s) for s in plan.steps] == names
+    assert [s.args for s in plan.steps] == [['2019'], ['2019']] and plan.route_scope is None
+    await processor.process_card_action(**click)
+    await asyncio.sleep(0)
+    assert len(executor.plans) == 1
 
 
 @pytest.mark.asyncio
@@ -688,7 +730,7 @@ async def test_external_operation_reject_still_shows_contract_rejection(tmp_path
 
     assert store.get("om_reject").status == "done"
     assert script_knowledge.queries == []
-    assert feishu.replies == [("om_reject", "❌ 未执行\n原因：当前未登记列出所有剧本名称的查询能力。")]
+    assert feishu.replies == [("om_reject", "❌ 未执行\n原因：请求中有操作未登记或不符合安全规则。请核对操作内容，或联系管理员确认支持范围。")]
 
 
 @pytest.mark.asyncio

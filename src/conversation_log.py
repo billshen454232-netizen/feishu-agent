@@ -23,6 +23,10 @@ class ConversationLogEntry:
     plan_response_stages: tuple[str, ...] = ()
     plan_repair_attempts: int = 0
     normalized_single_step: bool = False
+    block_code: str = ""
+    template_source: str = ""
+    plan_ai_calls: tuple[tuple[str, int], ...] = ()
+    plan_lookup_summary: str = ""
 
 
 class ConversationLog:
@@ -56,6 +60,12 @@ class ConversationLog:
                 "### 本地资料来源",
                 *["- `{}`".format(path) for path in entry.source_paths],
             ])
+        if entry.block_code:
+            blocks.append(f"- block_code={entry.block_code} template_source={entry.template_source}")
+        if entry.plan_lookup_summary:
+            blocks.append(f"- 本地检索：{entry.plan_lookup_summary}")
+        if entry.plan_ai_calls:
+            blocks.append("- 规划调用：" + "、".join(f"{model} ({ms} ms)" for model, ms in entry.plan_ai_calls))
         if entry.plan_raw_responses:
             blocks.extend(self._plan_trace_blocks(entry))
         processing_notes = self._processing_notes(entry)
@@ -103,6 +113,7 @@ class ConversationLog:
     @staticmethod
     def _display_plan_stage(stage: str, index: int) -> str:
         labels = {
+            "lookup": "（本地只读检索）",
             "initial": "（初始决策）",
             "initial_repair": "（初始决策格式修复）",
             "semantic_review": "（独立语义复核）",

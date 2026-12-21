@@ -27,7 +27,7 @@ _LABELS = {
 _REGIONS = {"cn": "国服", "overseas": "海外"}
 logger = logging.getLogger(__name__)
 
-_STAGES = {"initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden"}
+_STAGES = {"lookup", "initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden"}
 _STAGES |= {"full_fallback_" + stage for stage in _STAGES}
 _TOPOLOGY_STAGE = "topology_fast_path"
 _STAGES.add(_TOPOLOGY_STAGE)
@@ -82,6 +82,7 @@ def _trace(generation: MuliuPlanGeneration | MuliuPlanGenerationError | MuliuPla
     return {
         "stages": [stage if stage in _STAGES else "unknown" for stage in getattr(generation, "response_stages", ())],
         "repair_attempts": getattr(generation, "repair_attempts", 0),
+        "loaded_modes": list(getattr(getattr(generation, "trace", None), "loaded_modes", ())),
         "validation_errors": [
             None if error is None else _validation_reason(error, "模型返回的决策格式或参数未通过校验")
             for error in getattr(generation, "validation_errors", ())

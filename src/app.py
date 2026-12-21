@@ -146,7 +146,12 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
     except (OSError, sqlite3.Error) as exc:
         logger.warning('muliu recall hints disabled (%s)', type(exc).__name__)
         recall_hints = None
+    route_resolver = MuliuPlanRouteResolver(
+        config.execution_interpretation.server_environments_path,
+        executable_contracts, ops_config_drafts,
+    )
     operation_planner = MuliuPlanner(
+        environment_source=route_resolver.assets,
         ai_client=planning_ai_client,
         script_catalog=script_catalog,
         max_steps=config.muliu.max_steps,
@@ -159,10 +164,6 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         call_contracts=executable_contracts,
     )
     muliu_executor = MuliuExecutor(config.muliu) if config.runtime.role == "local" else None
-    route_resolver = MuliuPlanRouteResolver(
-        config.execution_interpretation.server_environments_path,
-        executable_contracts, ops_config_drafts,
-    )
     script_knowledge_base = None
     if config.script_knowledge.enabled:
         script_knowledge_base = ScriptKnowledgeBase(
@@ -205,7 +206,6 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
         conversation_log=conversation_log,
         report_store=report_store,
         interpretation_ai_client=interpretation_ai_client,
-        blocked_guidance_ai_client=interpretation_ai_client,
         clear_notifier=ClearNotifier(config.clear_notification) if config.clear_notification.enabled else None,
         qa_service=qa_service,
         # Only a Gateway has the intranet team-kb service pulling questions.
@@ -269,6 +269,7 @@ def create_app(config_path: str | Path = "config/config.json") -> FastAPI:
                 ai_targets["planning"].append(admin_planning_client)
                 sandbox_thresholds = ThresholdStore(config.job_queue.database_path, read_only=True)
                 admin_planner = MuliuPlanner(
+                    environment_source=route_resolver.assets,
                     ai_client=admin_planning_client,
                     script_catalog=HotfixPlannerCatalog(config.muliu.script_catalog_path, sandbox_thresholds, catalog_reader),
                     max_steps=config.muliu.max_steps,

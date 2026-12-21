@@ -1284,7 +1284,45 @@ def test_default_kb_holds_total_import_until_approved(tmp_path):
     assert (tmp_path / "cases/赛季组/测试员/S6-存盘-测试员.md").is_file()
 
 
-def test_snapshots_daily_retention_preview_restore_and_commit_revert(tmp_path):
+def _in_memory_case_history(kb, monkeypatch):
+    """Exercise snapshot parsing and conflict detection without writing Git history."""
+    from subprocess import CompletedProcess
+
+    history = {}
+    previous = {}
+
+    def record(*args, **kwargs):
+        current = {p.relative_to(kb.root).as_posix(): p.read_bytes() for p in (kb.root / 'cases').rglob('*.md')}
+        changes = {p: 'A' if p not in previous else 'D' if p not in current else 'M'
+                   for p in current.keys() | previous.keys() if current.get(p) != previous.get(p)}
+        if changes:
+            history[f'{len(history) + 1:040x}'] = changes
+        previous.clear()
+        previous.update(current)
+        return next(reversed(history), '')
+
+    def git_read(cmd, *args, **kwargs):
+        if cmd == 'rev-parse':
+            out = next(reversed(history), '') if args[-1] == 'HEAD' else args[-1].split('^')[0]
+        elif cmd == 'show':
+            out = f'{args[-1]}\x1f1\x1ftester\x1fchange'
+        elif cmd == 'diff-tree':
+            out = '\n'.join(f'{status}\t{path}' for path, status in history[args[-3]].items())
+        elif cmd == 'log' and '..HEAD' in args[0]:
+            out = '\n'.join(key for key, changes in history.items() if key > args[0].split('.')[0] and args[-1] in changes)
+        elif cmd == 'log':
+            out = '\n'.join(f'__COMMIT__\n{key}\x1f1\x1ftester\x1fchange' for key in reversed(history))
+        else:
+            raise AssertionError(cmd)
+        return CompletedProcess(args, 0, stdout=out)
+
+    monkeypatch.setattr(kb, '_git_commit', record)
+    monkeypatch.setattr(kb.snapshots, '_git_commit_all', record)
+    monkeypatch.setattr(kb.snapshots, '_git', git_read)
+
+
+def test_snapshots_daily_retention_preview_restore_and_commit_revert(tmp_path, monkeypatch):
+    import os
     import subprocess
 
     kb_dir = tmp_path / "kb"
@@ -1296,6 +1334,8 @@ def test_snapshots_daily_retention_preview_restore_and_commit_revert(tmp_path):
     subprocess.run(["git", "-C", str(kb_dir), "config", "user.email", "test@example.invalid"], check=True)
 
     kb = server.KnowledgeBase(kb_dir, require_review=False, backup_root=backup_dir)
+    if os.environ.get('PYTEST_NO_GIT_WRITES'):
+        _in_memory_case_history(kb, monkeypatch)
     kb.index.load()
     assert kb.upload({"uploader": "沈涛", "group": "赛季组", "owner": "唐黎艳",
                       "files": [{"name": "浮桥.md", "content": _b64(TABLE)}]})["files"][0]["status"] == "added"

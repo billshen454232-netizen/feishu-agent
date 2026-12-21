@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.ai_client import AIGeneration
+from src.blocked_decision import BlockCode, BlockedDecision
 from src.config import (
     AIConfig,
     AppConfig,
@@ -24,7 +24,7 @@ from src.conversation import ConversationStore
 from src.knowledge_base import KnowledgeSearchResult, KnowledgeSource
 from src.message_jobs import MessageJobStore
 from src.execution_report import ExecutionReportStore
-from src.message_worker import MessageJobProcessor, MessageJobQueue, _build_blocked_guidance_catalog
+from src.message_worker import MessageJobProcessor, MessageJobQueue
 from src.muliu_executor import MuliuExecutionResult, MuliuStepResult
 from src.muliu_firewall import MuliuFirewallError
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
@@ -96,12 +96,12 @@ def make_config(fallback_when_miss="answer_with_notice", **overrides):
 
 @pytest.fixture
 def blocked_worker(tmp_path):
-    def build(result, *, chat_type="group", firewall=None, **kwargs):
+    def build(result, *, chat_type="group", firewall=None, text="请清档后起服", **kwargs):
         store = MessageJobStore(tmp_path / "jobs.sqlite3")
         store.initialize()
         store.create_if_new(
             "om_blocked", "evt_blocked", "oc_blocked", "ou_blocked",
-            "关闭国服 Weekly GVG 并将中心服 4 开服时间设为当前时间，重启 2016 服。Bearer user-secret",
+            text + "。Bearer user-secret",
             chat_type=chat_type,
         )
         planner = SimpleNamespace(create_plan_with_trace=AsyncMock())
@@ -136,35 +136,39 @@ def _assert_blocked_done(store, feishu, queue, audit, expected, *, kind="operati
     assert audit[0].reply_text == expected
 
 
-def test_build_blocked_guidance_catalog_keeps_gvg_mapping_and_steps():
-    path = Path(__file__).resolve().parents[1] / "config" / "muliu_script_catalog.md"
-    catalog = path.read_text(encoding="utf-8")
-    slim = _build_blocked_guidance_catalog(
-        catalog,
-        user_text="把国服dev gvg服务器设置当前开服时间 然后拉起服务器",
-        raw_reason="语义复核不合规：国服 GVG 启停与开服时间需分步发送",
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ids,code,expected', [
+    (['9999', '8888'], 'BLOCK_UNKNOWN_SERVER', '9999、8888'),
+    (['2019', '5000'], 'BLOCK_CROSS_REGION', '分开发送'),
+])
+async def test_route_facts_and_lookup_logged_without_exposing_internals(blocked_worker, ids, code, expected):
+    import json
+    from src.muliu_planner import MuliuPlanner
+    from src.muliu_routing import MuliuPlanRouteResolver
+    from src.muliu_firewall import MuliuFirewall
+    from src.config import MuliuConfig
 
-    assert len(slim) <= 4500 < len(catalog)
-    assert re.findall(r"^### 模式 (\w+)", slim, re.MULTILINE) == re.findall(
-        r"^### 模式 (\w+)", catalog, re.MULTILINE,
-    )
-    assert "#### 操作要点：模式 F" in slim
-    assert "#### 操作要点：模式 R" in slim
-    assert "`devgvg`（中心号 260005）→ `2026`" in slim
-    assert "`weeklygvg`（中心号 4）→ `2022`" in slim
-    assert "`qagvg`（中心号 260006）→ `2028`" in slim
-    assert "`starttime`" in slim
-    assert "「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」" in slim
-    assert "MULIU_CALL_CONTRACTS" not in slim
-    assert "/home/serverGeneralScript" not in slim
-
-
-def test_build_blocked_guidance_catalog_truncates_unsectioned_text_verbatim():
-    catalog = "  目录\n要点\n<!-- MULIU_CALL_CONTRACTS\n### 模式 F：机器合同"
-    kwargs = dict(user_text="starttime", raw_reason="拒绝")
-    assert _build_blocked_guidance_catalog(catalog, **kwargs) == "  目录\n要点\n"
-    assert _build_blocked_guidance_catalog(catalog, max_chars=4, **kwargs) == "  目录"
+    config = Path(__file__).resolve().parents[1] / 'config'
+    catalog = MuliuScriptCatalog(config / 'muliu_script_catalog.md')
+    contracts = catalog.read_call_contracts()
+    routes = MuliuPlanRouteResolver(str(config / 'server_environments.json'), contracts)
+    lookup = json.dumps(dict(kind='lookup', summary='核实', requests=[dict(tool='load_modes', mode_ids=['D'])]))
+    operation = json.dumps(dict(kind='operation', summary='清档', steps=[
+        dict(contract='clear-server', params={'server_id': sid}, description='清档') for sid in ids]))
+    model = SimpleNamespace(generate=AsyncMock(side_effect=[lookup, operation, operation]))
+    planner = MuliuPlanner(model, catalog, 10, environment_source=routes.assets, enable_catalog_folding=True)
+    guidance = SimpleNamespace(generate=AsyncMock())
+    processor, store, feishu, _, queue, audit = blocked_worker(
+        await planner.create_plan_with_trace('清档'), route_resolver=routes, text='清档',
+        firewall=MuliuFirewall(MuliuConfig(), contracts), blocked_guidance_ai_client=guidance)
+    await processor.process_one('om_blocked')
+    reply = feishu.replies[0][1]
+    _assert_blocked_done(store, feishu, queue, audit, reply)
+    assert expected in reply and audit[0].block_code == code
+    assert audit[0].plan_response_stages == ('lookup', 'initial', 'semantic_review')
+    assert len(audit[0].plan_ai_calls) == 3 and 'load_modes' in audit[0].plan_lookup_summary
+    assert all(word not in reply for word in ('MULIU_CALL_CONTRACTS', '/home/serverGeneralScript', 'Worker', 'lookup'))
+    guidance.generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -174,7 +178,9 @@ async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker, cap
     ai_probe = FakeAIClient()
     processor, store, feishu, ai, queue, audit = blocked_worker(decision, interpretation_ai_client=ai_probe)
     await processor.process_one("om_blocked")
-    _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
+    expected = BlockedDecision(BlockCode.BLOCK_MISSING_PARAM, missing_fields=('server_id',)).render()
+    _assert_blocked_done(store, feishu, queue, audit, expected)
+    assert '服号' in expected and '分步' not in expected
     assert ai.calls == ai_probe.calls == []
     assert not any(
         record.levelno >= logging.WARNING and record.getMessage().startswith("blocked guidance ")
@@ -206,19 +212,19 @@ async def test_blocked_guidance_preserves_reply_and_audit_contract(blocked_worke
     guidance = SimpleNamespace(generate=AsyncMock(return_value=f"❌ 未执行\n❌ 未执行：\n{body}\nBearer response-secret"))
     processor, store, feishu, ai, queue, audit = blocked_worker(
         result, firewall=firewall, blocked_guidance_ai_client=guidance,
+        text="关闭国服 Weekly GVG 并将中心服 4 开服时间设为当前时间，重启 2016 服",
     )
 
     await processor.process_one("om_blocked")
 
-    expected = f"❌ 未执行\n{body}\nBearer [已脱敏]"
+    expected = BlockedDecision(BlockCode.BLOCK_DISALLOWED_COMBO).render()
     _assert_blocked_done(store, feishu, queue, audit, expected)
-    assert "语义复核不合规" not in feishu.replies[0][1]
-    assert guidance.generate.await_count == 1
-    history, prompt = guidance.generate.await_args.args
-    assert history == []
-    assert "weeklygvg（中心号 4）→ 2022" in prompt
-    assert "语义复核不合规：GVG 组合" in prompt
-    assert all(secret not in prompt for secret in ("machine_only", "MULIU_CALL_CONTRACTS", "user-secret", "reason-secret"))
+    assert audit[0].block_code == 'BLOCK_DISALLOWED_COMBO'
+    assert audit[0].template_source == 'deterministic_template'
+    assert '分步发送' in expected and '例如' in expected and 'GVG' in expected
+    guidance.generate.assert_not_awaited()
+    assert all(secret not in expected for secret in ("machine_only", "MULIU_CALL_CONTRACTS", "user-secret", "reason-secret",
+                                                     "response-secret", "语义复核不合规", "合同校验失败"))
     assert ai.calls == []
     assert audit[0].plan_raw_responses == trace["raw_responses"]
     assert audit[0].plan_validation_errors == trace["validation_errors"]
@@ -227,74 +233,46 @@ async def test_blocked_guidance_preserves_reply_and_audit_contract(blocked_worke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["timeout", "exception", "empty", "too_long", "internal_term", "success", "cancelled"])
-async def test_blocked_guidance_handles_length_failures_and_cancellation(blocked_worker, caplog, outcome):
-    reason = "GVG 启停需与其他操作分步发送"
-    responses = {
-        "too_long": "字" * 1201,
-        "success": "字" * 420,
-        "internal_term": "合同校验失败，建议分开操作",
-        "empty": " ❌ 未执行\n ",
-    }
-
-    async def generate(history, prompt):
-        if outcome == "timeout":
-            await asyncio.Event().wait()
-        if outcome == "exception":
-            raise RuntimeError(f"model unavailable: {reason}\n{prompt}\nBearer client-secret\n" + "字" * 250)
-        if outcome == "cancelled":
-            raise asyncio.CancelledError
-        return AIGeneration(responses[outcome], "MiniMax-M4", False)
-
-    decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.REJECT), ())
-    guidance = SimpleNamespace(generate_with_provenance=AsyncMock(side_effect=generate))
-    processor, store, feishu, _, queue, audit = blocked_worker(
-        decision, blocked_guidance_ai_client=guidance, blocked_guidance_timeout_seconds=0.01,
+@pytest.mark.parametrize('text,kind,detail,code,fragment', [
+    ('国服9999清档', 'clarify', '是否年份', 'UNKNOWN_SERVER', '9999 未登记对应测试服'),
+    ('9999服起服', 'reject', '', 'UNKNOWN_SERVER', '/ops-config'),
+    ('国服2019和海外5000起服', 'reject', '', 'CROSS_REGION', '分开发送'),
+    ('清档后起服', MuliuRoutingError, '同一计划不能同时包含国服和海外服目标', 'CROSS_REGION', '国服和海外服'),
+    ('清档后起服', MuliuRoutingError, '目标服号未在受控环境资产中登记：9999', 'UNKNOWN_SERVER', '9999'),
+    ('关闭国服Weekly GVG再启动2019服', 'reject', '', 'DISALLOWED_COMBO', '分步发送'),
+    ('关闭国服Weekly GVG再修改开服时间', 'reject', '', 'DISALLOWED_COMBO', '分步发送'),
+    ('国服2019清档后起服', 'clarify', '请提供服号', 'CLARIFY', '同一条消息'),
+    ('国服2019清档再设置赛季', 'clarify', '缺少赛季、剧本、时间。', 'MISSING_PARAM', '赛季、剧本、具体日期和时间'),
+    ('修改配置', MuliuPlanError, 'params 键不匹配（缺少：scenario, season；多余：无）', 'MISSING_PARAM', '剧本、赛季'),
+    ('2019清档再起服', 'reject', 'GVG 组合只允许先停服', 'UNSUPPORTED_ACTION', '安全规则'),
+    ('2019清档再起服', MuliuFirewallError, '', 'UNSUPPORTED_ACTION', '安全规则'),
+    ('2019清档再起服', MuliuPlanError, '', 'PLAN_ERROR', '重试'),
+    ('2019清档再起服', 'generation', '', 'PLAN_ERROR', '重试'),
+])
+async def test_blocked_templates_never_call_guidance(blocked_worker, caplog, text, kind, detail, code, fragment):
+    reason = detail + ' 语义复核不合规 /home/bin/foo.py steps route_scope 每步单独一条消息 年份 Bearer client-secret'
+    if kind == 'generation':
+        decision = MuliuPlanGenerationError(reason, raw_responses=(), validation_errors=(), repair_attempts=0)
+    elif isinstance(kind, str):
+        decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind(kind)), ())
+    else:
+        decision = kind(reason)
+    guidance = SimpleNamespace(generate_with_provenance=AsyncMock(side_effect=asyncio.CancelledError))
+    processor, store, feishu, ai, queue, audit = blocked_worker(
+        decision, text=text, blocked_guidance_ai_client=guidance, blocked_guidance_timeout_seconds=0.01,
     )
-    caplog.set_level(logging.INFO, logger="src.message_worker")
-    if outcome == "cancelled":
-        with pytest.raises(asyncio.CancelledError):
-            await processor.process_one("om_blocked")
-        assert not feishu.replies and not audit
-    else:
-        await processor.process_one("om_blocked")
-        expected = "❌ 未执行\n" + responses[outcome] if outcome == "success" else format_rejection(reason)
-        _assert_blocked_done(store, feishu, queue, audit, expected)
-    guidance.generate_with_provenance.assert_awaited_once()
-
-    records = [record for record in caplog.records if record.getMessage().startswith("blocked guidance ")]
-    if outcome == "cancelled":
-        assert not records
-        return
-    record, = records
-    message = record.getMessage()
-    assert "block_kind=reject" in message
-    assert re.search(r"\belapsed_ms=\d+\b", message)
-    _, prompt = guidance.generate_with_provenance.await_args.args
-    assert f"prompt_chars={len(prompt)}" in message
-    assert all(secret not in message for secret in (reason, prompt, "client-secret", "user-secret"))
-    if outcome == "success":
-        assert record.levelno == logging.INFO
-        assert "model=MiniMax-M4" in message
-        assert "body_chars=420" in message
-        assert re.search(r"\bcatalog_chars=[1-9]\d*\b", message)
-    else:
-        assert record.levelno == logging.WARNING
-        assert f"reason={outcome}" in message
-        if outcome == "timeout":
-            assert "timeout_seconds=0.01" in message
-            assert re.search(r"\bcatalog_chars=[1-9]\d*\b", message)
-        elif outcome == "exception":
-            assert "error_type=RuntimeError" in message
-            error = record.args[2]
-            assert len(error) == 200 and "\n" not in error
-            assert "model unavailable" in error and "Bearer [已脱敏]" in error
-        else:
-            assert "model=MiniMax-M4" in message
-            assert f"raw_chars={len(responses[outcome])}" in message
-            assert f"body_chars={0 if outcome == 'empty' else len(responses[outcome])}" in message
-    if outcome in responses:
-        assert responses[outcome] not in message
+    caplog.set_level(logging.INFO, logger='src.message_worker')
+    await processor.process_one('om_blocked')
+    reply = feishu.replies[0][1]
+    _assert_blocked_done(store, feishu, queue, audit, reply)
+    guidance.generate_with_provenance.assert_not_awaited()
+    assert ai.calls == [] and len(reply) < 400 and reply.count('❌ 未执行') == 1
+    assert audit[0].block_code == 'BLOCK_' + code and fragment in reply
+    assert audit[0].template_source == 'deterministic_template' and audit[0].block_code in caplog.text
+    assert all(word not in reply + caplog.text for word in ('语义复核', '合同校验', '已自动纠正', 'foo.py', '/home/',
+               'steps', 'route_scope', '每步单独', '年份', 'client-secret', 'user-secret', 'machine_only'))
+    if code not in ('DISALLOWED_COMBO', 'CROSS_REGION'):
+        assert not re.search('分步|分开|逐条|拆条|两条', reply)
 
 
 @pytest.mark.asyncio
@@ -318,7 +296,7 @@ async def test_blocked_guidance_skips_non_planning_exits(blocked_worker, scenari
                              "📚 以下回答基于当前执行注册表生成。\n\n已登记能力", kind="script_knowledge")
     else:
         reason = ("测试服操作只能在群内发起并确认；请到指定运维群 @机器人重新发送该请求。"
-                  if scenario == "p2p" else "Muliu 防火墙尚未初始化")
+                  if scenario == "p2p" else BlockedDecision(BlockCode.BLOCK_PLAN_ERROR).reason())
         _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
 
 

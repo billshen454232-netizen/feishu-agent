@@ -24,6 +24,11 @@ _ROUTE_DETAILS: dict[str, tuple[str, str]] = {
 class MuliuRoutingError(ValueError):
     """Raised when a confirmed plan cannot safely select one Worker route."""
 
+    def __init__(self, message: str, *, unknown_ids: tuple[str, ...] = (), cross_region: bool = False):
+        super().__init__(message)
+        self.unknown_ids = unknown_ids
+        self.cross_region = cross_region
+
 
 @dataclass(frozen=True)
 class MuliuRouteSnapshot:
@@ -96,7 +101,16 @@ class MuliuPlanRouteResolver:
 
             environments = self.assets()
             server_ids = self._call_contracts.extract_server_ids(plan)
-            region = environments.route_region_for_server_ids(server_ids)
+            try:
+                region = environments.route_region_for_server_ids(server_ids)
+            except ServerEnvironmentsError as exc:
+                unknown = tuple(dict.fromkeys(s for s in server_ids if environments.region_for_server_id(s) is None))
+                raise MuliuRoutingError(
+                    f"无法为已确认计划选择唯一 Worker 路由：{exc}", unknown_ids=unknown,
+                    cross_region=bool(server_ids) and not unknown,
+                ) from exc
+        except MuliuRoutingError:
+            raise
         except (ServerEnvironmentsError, ValueError) as exc:
             raise MuliuRoutingError("无法为已确认计划选择唯一 Worker 路由：{}".format(exc)) from exc
         return MuliuRouteSnapshot.from_region(region)

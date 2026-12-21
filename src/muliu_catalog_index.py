@@ -189,6 +189,16 @@ def _select(scores: dict[str, float], query: str, top_k: int) -> set[str]:
     return set(list(dict.fromkeys(key for key in required + chosen if key in scores))[:6])
 
 
+def expand_modes(full_catalog: str, selected: tuple[str, ...], requested: tuple[str, ...]) -> str:
+    """Rebuild one coherent contract block from the request's immutable catalog text."""
+    sections = parse_catalog_sections(full_catalog)
+    if not set(requested).issubset(m.mode_id for m in sections.modes):
+        raise ValueError('未知模式')
+    if not selected:  # Already using the full snapshot.
+        return full_catalog
+    return _render(sections, set(selected + requested)) or full_catalog
+
+
 def _render(sections: CatalogSections, selected: set[str]) -> str | None:
     visible = [m for m in sections.modes if m.mode_id in selected]
     names = {c['name'] for m in visible for c in m.contracts}

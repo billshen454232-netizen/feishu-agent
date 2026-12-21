@@ -12,6 +12,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Optional
 
 from .ai_client import generate_with_provenance
+from .asset_grounding import AssetGrounding
+from .planner_lookup import LOOKUP_RULE, lookup_object, run_lookup
+from .server_environments import ServerEnvironments, ServerEnvironmentsError
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, parse_plan
 from .muliu_script_catalog import (
     MuliuCallContractError,
@@ -35,6 +38,18 @@ _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`�
 _MERGE_PARAM_RULE = "按用户原话中的中文标签填写命名参数，例如「4001剧本1赛季」必须填 `season` 为 `\"1\"`、`scenario` 为 `\"4001\"`；逐项核对业务含义、数值、顺序与缺项。"
 
 
+@dataclass
+class MuliuPlanTrace:
+    """Request-owned facts shared across folding, lookup, and full fallback."""
+
+    grounding: AssetGrounding | None = None
+    lookup_requests: tuple[dict, ...] = ()
+    lookup_results: tuple[dict, ...] = ()
+    loaded_modes: tuple[str, ...] = ()
+    response_stages: tuple[str, ...] = ()
+    ai_calls: tuple[tuple[str, int], ...] = ()
+
+
 @dataclass(frozen=True)
 class MuliuPlanGeneration:
     plan: MuliuPlan
@@ -46,6 +61,8 @@ class MuliuPlanGeneration:
     repair_attempts: int = 0
     # (model name, elapsed ms) of every AI call made for this decision.
     ai_calls: tuple[tuple[str, int], ...] = ()
+
+    trace: MuliuPlanTrace = field(default_factory=MuliuPlanTrace, compare=False)
 
     @property
     def ai_models(self) -> str:
@@ -110,6 +127,7 @@ class MuliuPlanGenerationError(MuliuPlanError):
         self.normalized_single_step = False
         self.repair_attempts = repair_attempts
         self.ai_calls: tuple[tuple[str, int], ...] = ()
+        self.trace = MuliuPlanTrace()
 
 
 class MuliuPlanner:
@@ -142,6 +160,7 @@ class MuliuPlanner:
         recall_hint_store: CatalogRecallHintStore | None = None,
         *,
         stateless_catalog_folding: bool = False,
+        environment_source: ServerEnvironments | Callable[[], ServerEnvironments] | None = None,
     ) -> None:
         self._ai_client = ai_client
         self._script_catalog = script_catalog
@@ -153,6 +172,7 @@ class MuliuPlanner:
         self._catalog_fold_top_k = max(1, catalog_fold_top_k)
         self._catalog_index = CatalogModeIndex(stateless=stateless_catalog_folding)
         self._recall_hint_store = recall_hint_store
+        self._environment_source = environment_source
 
     async def create_plan(self, user_text: str) -> MuliuPlan:
         return (await self.create_plan_with_trace(user_text)).plan
@@ -161,16 +181,26 @@ class MuliuPlanner:
         progress = _PLANNING_PROGRESS.get()
         calls = progress.ai_calls if progress is not None else []
         token = _PLANNING_CALLS.set(calls)
+        trace = MuliuPlanTrace()
         try:
-            generation = await self._create_plan_with_trace(user_text)
+            source = self._environment_source
+            if source is not None:
+                trace.grounding = AssetGrounding.build(source() if callable(source) else source, user_text)
+            generation = await self._create_plan_with_trace(user_text, trace)
+        except ServerEnvironmentsError as error:
+            raise MuliuPlanError('当前环境资产不可用') from error
         except MuliuPlanGenerationError as error:
+            trace.response_stages = error.response_stages
+            error.trace = trace
             error.ai_calls = tuple(calls)
             raise
         finally:
+            trace.ai_calls = tuple(calls)
             _PLANNING_CALLS.reset(token)
+        trace.response_stages = generation.response_stages
         if self._plan_expander is not None and generation.plan.kind is MuliuPlanKind.OPERATION:
             generation = replace(generation, plan=self._plan_expander(generation.plan))
-        return replace(generation, ai_calls=tuple(calls))
+        return replace(generation, ai_calls=trace.ai_calls, trace=trace)
 
     async def _generate(self, prompt: str) -> str:
         """Call the planning model and record which model answered and how long it took."""
@@ -181,12 +211,15 @@ class MuliuPlanner:
             calls.append((str(generation.model or ""), int((time.perf_counter() - started) * 1000)))
         return generation.text
 
-    async def _create_plan_with_trace(self, user_text: str) -> MuliuPlanGeneration:
-        if not self._enable_catalog_folding:
-            catalog = self._script_catalog.read()
-            return await self._run_plan_pass(user_text, catalog, self._script_catalog.read_call_contracts())
+    async def _create_plan_with_trace(self, user_text: str, trace: MuliuPlanTrace) -> MuliuPlanGeneration:
         full_catalog = self._script_catalog.read()
         call_contracts = parse_call_contracts(full_catalog)
+
+        async def run(catalog: str, selected: tuple[str, ...] = (), *, fallback: bool = False):
+            return await self._run_plan_pass(user_text, catalog, call_contracts, full_catalog, selected, trace, fallback)
+
+        if not self._enable_catalog_folding:
+            return await run(full_catalog)
         store = self._recall_hint_store
         boosts = {}
         if store is not None:
@@ -202,15 +235,17 @@ class MuliuPlanner:
                     "original_chars=%s folded_chars=%s ratio=%.3f", folded.folded, folded.selected_modes,
                     folded.hint_boosted_modes, folded.original_chars, folded.folded_chars, ratio)
         if not folded.folded:
-            return await self._run_plan_pass(user_text, full_catalog, call_contracts)
+            return await run(full_catalog)
 
         first: MuliuPlanGeneration | MuliuPlanGenerationError
         try:
-            first = await self._run_plan_pass(user_text, folded.catalog_text, call_contracts)
+            first = await run(folded.catalog_text, folded.selected_modes)
             if first.plan.kind is not MuliuPlanKind.REJECT:
                 return first
             reason = "reject"
         except MuliuPlanGenerationError as error:
+            if 'lookup' in error.response_stages:
+                raise
             first = error
             reason = "plan_generation_error"
 
@@ -219,7 +254,7 @@ class MuliuPlanner:
         if progress is not None:
             progress.full_fallback = True
         try:
-            second = await self._run_plan_pass(user_text, full_catalog, call_contracts)
+            second = await run(full_catalog, fallback=True)
         except MuliuPlanGenerationError as error:
             raise MuliuPlanGenerationError(str(error), **self._fallback_trace(first, error)) from error
         if store is not None and second.plan.kind is MuliuPlanKind.OPERATION:
@@ -234,8 +269,50 @@ class MuliuPlanner:
 
     async def _run_plan_pass(
         self, user_text: str, prompt_catalog: str, call_contracts: MuliuCallContracts,
+        full_catalog: str, selected: tuple[str, ...], trace: MuliuPlanTrace, fallback: bool,
     ) -> MuliuPlanGeneration:
-        raw_plan = await self._generate(self._build_prompt(user_text, prompt_catalog))
+        facts = '清档后起服等合法顺序多步必须保留在同一计划，整单一次确认。禁止因清档具有破坏性拒绝或要求分两条发送。'
+        if trace.grounding:
+            facts += '\n' + trace.grounding.prompt()
+        final_only = '\n只返回终态决策，禁止再次返回 lookup。\n'
+        context = facts + final_only + prompt_catalog
+        initial = context if fallback else facts + '\n' + LOOKUP_RULE + '\n' + prompt_catalog
+        raw = await self._generate(self._build_prompt(user_text, initial))
+        request = lookup_object(raw)
+        if request is None:
+            return await self._finish_pass(raw, user_text, context, call_contracts)
+        try:
+            if fallback:
+                raise ValueError('全量回退禁止检索')
+            result = run_lookup(request, full_catalog, selected, prompt_catalog, trace.grounding)
+        except ValueError as exc:
+            _record_stage('lookup', str(exc))
+            raise MuliuPlanGenerationError('检索请求无效', raw_responses=(raw,), validation_errors=(str(exc),),
+                                           response_stages=('lookup',), repair_attempts=0) from exc
+        _record_stage('lookup')
+        trace.lookup_requests, trace.lookup_results = result.requests, result.results
+        trace.loaded_modes = result.loaded_modes
+        context = (facts + '\n本轮本地只读检索结果（所选模式已在下方展开）：'
+                   + json.dumps(result.results, ensure_ascii=False, separators=(',', ':')) + final_only + result.catalog)
+        response = await self._generate(self._build_prompt(user_text, context))
+        if lookup_object(response) is not None:
+            error = '禁止重复检索'
+            _record_stage('lookup', error)
+            raise MuliuPlanGenerationError(error, raw_responses=(raw, response), validation_errors=(None, error),
+                                           response_stages=('lookup', 'lookup'), repair_attempts=0)
+        try:
+            terminal = await self._finish_pass(response, user_text, context, call_contracts)
+        except MuliuPlanGenerationError as exc:
+            exc.raw_responses = (raw,) + exc.raw_responses
+            exc.response_stages = ('lookup',) + exc.response_stages
+            exc.validation_errors = (None,) + exc.validation_errors
+            raise
+        return replace(terminal, raw_responses=(raw,) + terminal.raw_responses,
+                       response_stages=('lookup',) + terminal.response_stages,
+                       validation_errors=(None,) + terminal.validation_errors)
+
+    async def _finish_pass(self, raw_plan: str, user_text: str, prompt_catalog: str,
+                           call_contracts: MuliuCallContracts) -> MuliuPlanGeneration:
         try:
             plan, normalized_single_step = self._parse_and_validate_contract(raw_plan, call_contracts)
         except MuliuPlanError as first_error:
@@ -566,7 +643,7 @@ class MuliuPlanner:
 
 “执行调用合同”是闭合白名单：它明确登记了每个允许模式的自然语言、唯一脚本路径、唯一参数数组模板、变量格式、runner 和风险。你只能精确使用其中一个允许模式，且只能替换模板中声明的变量；绝不能依据相近词义、脚本名称、历史经验或原始脚本可能存在的其他分支自创脚本、参数、别名、位置参数或额外步骤。
 
-你必须为所有请求先判断是否已存在可执行能力，不能因为“为什么”“能否”“如何”“关”“开”“清”“重置”等词直接放弃匹配。输出只有五种受限结果：
+你必须为所有请求先判断是否已存在可执行能力，不能因为“为什么”“能否”“如何”“关”“开”“清”“重置”等词直接放弃匹配。终态输出只有五种受限结果（若下方允许中间检索，lookup 使用其独立结构，不受终态字段规则约束）：
 - `kind:"operation"`：用户请求的每个动作都能精确匹配一个已登记合同。可拆成多个顺序步骤，但步骤总数不能超过注册表上限；每一步必须独立完整匹配一个合同。不得编造脚本、参数或额外动作，也不得省略用户明确要求的动作。
 - `kind:"knowledge"`：用户在询问当前能力、用途、风险、参数或是否可执行，而不是请求现在执行。summary 应简洁、准确说明已登记能力或缺少的能力；`steps` 必须是空数组。
 - `kind:"team_kb"`：用户在问**游戏功能本身或测试用例**（组内测试用例知识库），例如某功能有什么规则、之前谁测过、测某功能要注意什么、有没有类似功能可参考、某个用例的预期结果。summary 写一句简短的检索问题；`steps` 必须是空数组。它与 knowledge 的区别：knowledge 只回答机器人 / 脚本 / 测试服操作的能力、用途、参数和风险。
@@ -593,7 +670,7 @@ class MuliuPlanner:
 - 单独请求修改国服 Weekly、DEV、QA GVG 中心服的 Debug 开服时间时，按 `weeklygvg`（中心服 4）→ `2022`、`devgvg`（中心服 260005）→ `2026`、`qagvg`（中心服 260006）→ `2028` 使用主节点服号走模式 F `starttime`，不得把中心服 4 当成缺少普通服号而追问 3-8 位编号。若同一消息把 GVG 启停和修改开服时间或普通服启停混在一起，必须整单 `reject`，`steps` 为空，`summary` 说明需按顺序分步发送，不得混排或丢弃动作。
 - 其他未声明范围路由的调用不能输出 `route_scope`，必须从合同声明的服务器编号推导 Worker。
 
-成功时只能返回一个 JSON 对象，禁止 Markdown、代码围栏、解释文字、shell、command 字段或其他字段：
+终态决策只能返回一个 JSON 对象，禁止 Markdown、代码围栏、解释文字、shell、command 字段或其他字段：
 {
   "kind":"operation",
   "summary":"不超过 120 个字符的操作概述",

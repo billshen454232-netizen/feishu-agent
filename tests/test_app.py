@@ -28,7 +28,7 @@ def write_config(tmp_path):
     return config_path
 
 
-def test_blocked_guidance_reuses_interpretation_proxy(monkeypatch, tmp_path):
+def test_planner_uses_current_route_assets_without_blocked_guidance(monkeypatch, tmp_path):
     import importlib
 
     from src.ai_client import SwitchableAIClient
@@ -48,7 +48,9 @@ def test_blocked_guidance_reuses_interpretation_proxy(monkeypatch, tmp_path):
     assert isinstance(captured['operation_planner']._recall_hint_store, CatalogRecallHintStore)
     assert (tmp_path / 'catalog_recall_hints.db').is_file()
     assert isinstance(captured["interpretation_ai_client"], SwitchableAIClient)
-    assert captured["blocked_guidance_ai_client"] is captured["interpretation_ai_client"]
+    assert 'blocked_guidance_ai_client' not in captured
+    assert captured['operation_planner']._environment_source == captured['route_resolver'].assets
+    assert captured['operation_planner']._environment_source().region_for_server_id('2019')[0] == 'cn'
 
 
 def test_admin_sandbox_folds_catalog_without_writes(monkeypatch, tmp_path):
@@ -97,6 +99,7 @@ def test_admin_sandbox_folds_catalog_without_writes(monkeypatch, tmp_path):
         prompts = [call.args[1] for call in generate.await_args_list]
         assert len(prompts) == 4
         assert all('全部已登记模式总览' in prompt for prompt in prompts[:2])
+        assert all('2010：已登记测试服（cn/weekly，route_region=cn）' in prompt for prompt in prompts)
         assert all(len(folded) < len(full) for folded, full in zip(prompts[:2], prompts[2:]))
         assert {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before
 

@@ -29,7 +29,7 @@ ROOT = '/home/serverGeneralScript'
 def sandbox(tmp_path, monkeypatch, request):
     catalog = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md')
     contracts = catalog.read_call_contracts()
-    planner = MuliuPlanner(None, catalog, 10, plan_repair_attempts=0)
+    planner = MuliuPlanner(None, catalog, 10, plan_repair_attempts=0, environment_source=lambda: drafts.current().assets)
     answer = AsyncMock()
     monkeypatch.setattr(planner, '_generate', answer)
     firewall = MuliuFirewall(MuliuConfig(script_root=ROOT), contracts)
@@ -135,6 +135,18 @@ async def test_downstream_timeout_during_review_repair_is_sanitized(error_cls, c
     assert len(trace['ai_calls']) == 2
     assert 'source=downstream' in caplog.text and 'ai_calls=2' in caplog.text
     assert secret not in caplog.text and secret not in str(result)
+
+
+def test_lookup_uses_published_sandbox_assets(sandbox):
+    client, answer, _ = sandbox
+    answer.side_effect = [json.dumps(dict(kind='lookup', summary='核对', requests=[
+        dict(tool='lookup_servers', server_ids=['2019', '9999']), dict(tool='load_modes', mode_ids=['D']),
+    ])), json.dumps(dict(kind='clarify', summary='补充', steps=[]))]
+    result = client.post(URL, json={'text': '国服2019清档'}, headers=_headers('viewer')).json()
+    assert result['trace']['stages'] == ['lookup', 'initial'] and result['trace']['loaded_modes'] == ['D']
+    assert all('2019：已登记测试服（cn/weekly，route_region=cn）' in call.args[0] for call in answer.await_args_list)
+    assert '"server_id":"9999","registered":false' in answer.await_args_list[1].args[0]
+    assert 'requests' not in str(result) and 'MULIU_CALL_CONTRACTS' not in str(result)
 
 
 def test_read_operation(sandbox):

@@ -198,6 +198,9 @@ def test_live_sandbox_after_publish(gateway, monkeypatch):
     before = admin.get(ROOT).json()
     result = admin.post(ROOT + '/simulate', headers=CSRF, json={'text': '查询75201服基础信息'}).json()
     assert result['kind'] == 'operation' and result['route']['region'] == 'overseas'
+    assert answer.await_count == 2
+    assert all('75201：已登记测试服（global/lqa，route_region=overseas）' in call.args[1]
+               for call in answer.await_args_list)
     assert '75202' in planner._script_catalog.read()
     assert '75202' in services['qa_service']._capability_context()
     assert admin.get(ROOT).json() == before
