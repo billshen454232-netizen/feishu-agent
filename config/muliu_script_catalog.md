@@ -6,14 +6,18 @@
 
 ## 全局生成规则
 
+GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当前赛季（season）和剧本（scenario）决定。资产表中的国服 weekly/QA、海外越南服 LQA 等是区域/环境分组，用于资产说明和路由。
+
+查询某服在哪个页签使用只读 `query-gmt-server-tab`，仅传服号。同一句同时查基础信息与页签时，必须保留 `basic-server-info` → `query-gmt-server-tab` 两步只读操作，不得省略或因该组合整单拒绝。仅在用户明确要求修改/切换页签且给出目标赛季和剧本时才生成单步 `preview-gmt-server-tab`，缺参则澄清。`apply-gmt-server-tab` 仅由系统确认链路生成。
+
 1. 将用户请求拆为按顺序执行的一个或多个“允许调用模式”。每个步骤都必须使用一个模式给出的精确 `path` 和 `args` 模板；不得编造脚本、参数或步骤。
 2. `path` 必须逐字使用资料中的绝对路径；`args` 必须是 JSON 字符串数组，模板里的每个元素都要独立保存，不能拼成 Shell 命令。
 3. 一个计划最多 10 步。AI 可以拆分用户明确提出且每一步都已登记的顺序动作；不得省略用户动作、补充用户未要求的动作，或把一个步骤的参数混入另一个步骤。步骤按数组顺序执行：任一步出现明确失败或结果未知时，后续步骤一律不执行。
 4. `<server_id>` 必须是 3 至 8 位 ASCII 数字，正则为 `[0-9]{3,8}`；在 JSON `args` 中必须作为字符串单独传入，例如 `"6001"`。用户若把环境标签和服号连写，例如 `HMT5000`，其中 `HMT` 是环境描述、`5000` 才是 `<server_id>`；计划只能把 `"5000"` 传给脚本，环境标签仅可写入摘要或描述。其他变量也必须符合对应调用模式的精确格式。
 5. 不得把未登记参数、`bash`/`python` 命令、工作目录或环境变量加入计划。Linux 原始脚本支持但本文件未登记的调用形状，仍视为不可调用。
-6. 每个请求必须输出受限 JSON 决策：`kind:"operation"` 只在用户请求的每个动作都能精确匹配已登记合同、且步骤总数不超过上限时使用；咨询当前能力、用途、风险、参数或“能否执行”时使用 `kind:"knowledge"` 和空步骤；有执行意图但缺少必要信息时使用 `kind:"clarify"` 和空步骤；任一必要动作未登记时使用 `kind:"reject"` 和空步骤。所有非 `operation` 决策都不得进入确认或执行。
+6. 每个请求必须输出受限 JSON 决策：`kind:"operation"` 只在用户请求的每个动作都能精确匹配已登记合同、且步骤总数不超过上限时使用；咨询当前能力、用途、风险、参数或“能否执行”时使用 `kind:"knowledge"` 和空步骤；已登记动作缺少必要信息或存在歧义时使用 `kind:"clarify"` 和空步骤；任一必要动作未登记或组合不受支持时使用 `kind:"reject"` 和空步骤。所有非 `operation` 决策都不得进入确认或执行。
 7. 对明确登记范围路由的只读模式和海外 DEV GVG 4 的模式 F 专用合同，用户明确指定国服或海外时，计划根字段使用 `route_scope:"cn"` 或 `route_scope:"overseas"`。它只决定受控 Worker 路由，绝不是脚本参数，不能加入 `args`，也不包含 URL、账号、任务 ID、IP 或其他私有配置。
-8. 请求缺少合法服务器编号，或范围查询缺少国服/海外范围，或意图不明确、要求未登记功能、任一必要动作无法精确匹配模式时，应返回 `kind:"clarify"` 并说明缺少的信息，例如：
+8. 已登记动作缺少合法服号、范围查询缺少国服/海外范围，或需在已登记意图之间消歧时，应返回 `kind:"clarify"` 并说明需要补充的信息，例如：
 
    ```json
    {"kind":"clarify","summary":"需要补充查询国服还是海外范围","steps":[]}
@@ -410,11 +414,14 @@
 - **分步发送**：GVG 启停不可和模式 F `starttime` 修改开服时间或普通服启停（如重启 2016）混在同一条消息。按顺序逐条发送，按提示确认并等待当前操作完成后再发下一条。例如「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」→ 另发「启动 2016 服」。
 - **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」「恢复 GVG 变更单 <单号>」「海外 DEV GVG 只保留 5000 的连接配置」「恢复海外 DEV GVG 变更单 <单号>」。两区也支持单服「海外 DEV GVG 连接 5000」「海外 DEV GVG 断开 5000」，仅限 nil 与本区 4 互换。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型仅能规划连接配置的 `list` 查询。`preview-connect`、`preview-disconnect`、`preview-keep`、`preview-restore` 和 `apply` 都由系统生成。配置改动检测 game 停服状态，不自动启停进程。
 
-### 模式 S：修改测试服的 GMT 选服页签
+### 模式 S：查询或修改测试服的 GMT 选服页签
 
-- 例「把 2003 服的选服页签改为赛季 10、剧本 16」。服号、赛季和剧本由用户指定。缺任一项时澄清。只有明确请求修改 GMT 选服列表或页签时才匹配本能力。
-- AI 只生成单步 `/home/serverGeneralScript/_bot/gmt_server_tab`，参数 `["preview", "<server_id>", "<season>", "<scenario>"]`。按资产表中的服号选择国服或海外 GMT。
-- Worker 读取现值后，Gateway 向原请求人展示修改前后的赛季和剧本。`apply` 参数由 Gateway 从预检回执生成。Worker 通过 GMT 接口提交并回读。此入口由 Worker 直接处理。
+- **用途**：按服号只读查询 GMT 当前页签归属，或预检明确请求的页签变更。
+- **精确路径**：`/home/serverGeneralScript/_bot/gmt_server_tab`，由分区 Worker 直接处理。根据已登记服号选择国服或海外 GMT。此模式的服号必须符合 `[1-9][0-9]{2,7}`。
+- **只读查询 `query-gmt-server-tab`**：示例「5201 服在哪个页签」→ `args:["query", "5201"]`。具名 `params` 仅含 `server_id`，不接收赛季、剧本、签名或账号。按标准群内确认卡执行，展示服号、服名、GMT ServerId、当前赛季和剧本。GMT ServerId 是服务器记录 ID，不用它或服名推断独立页签名。
+- **A1+S 组合**：示例「查询海外5201服务器信息，并且告诉我他在哪个页签」→ 第一步 `basic-server-info`（`params:{"server_id":"5201"}`），第二步 `query-gmt-server-tab`（`params:{"server_id":"5201"}`）。不声明 `route_scope`。同单只允许同一区域的只读查询。
+- **修改预检 `preview-gmt-server-tab`**：示例「把 2003 服的选服页签改为赛季 10、剧本 16」。服号、目标赛季和目标剧本由用户明确指定，缺任一项时澄清。模型只生成独立一步 `args:["preview", "<server_id>", "<season>", "<scenario>"]`。
+- **确认变更 `apply-gmt-server-tab`**：Worker 读取现值后，Gateway 向原请求人展示变更前后的赛季和剧本。系统从预检回执生成独立 apply 步骤，经确认后由 Worker 提交并回读。
 
 ## 维护要求
 
@@ -1181,6 +1188,15 @@
       "runner": "bash",
       "risk": "write",
       "backend": "gvg_change"
+    },
+    {
+      "name": "query-gmt-server-tab",
+      "path": "/home/serverGeneralScript/_bot/gmt_server_tab",
+      "args": ["query", "{server_id}"],
+      "variables": {"server_id": "[1-9][0-9]{2,7}"},
+      "runner": "bash",
+      "risk": "read",
+      "backend": "gmt_tab"
     },
     {
       "name": "preview-gmt-server-tab",

@@ -375,7 +375,13 @@ class MuliuCallContracts:
         matched_contracts: list[MuliuCallContract],
         steps: list[MuliuStep],
     ) -> None:
-        """Validate constraints that shape matching cannot express (such as distinct merge servers)."""
+        """Validate constraints that shape matching cannot express."""
+        if len(matched_contracts) > 1 and any(c.backend == BACKEND_GMT_TAB for c in matched_contracts):
+            if any(c.backend == BACKEND_GMT_TAB and c.name != "query-gmt-server-tab"
+                   for c in matched_contracts):
+                raise MuliuCallContractError("GMT 页签修改必须单独发起")
+            if any(c.risk != "read" for c in matched_contracts):
+                raise MuliuCallContractError("GMT 页签查询仅可与只读查询同单")
         for contract, step in zip(matched_contracts, steps):
             if contract.name != "merge-single-source-two-targets":
                 continue

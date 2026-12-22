@@ -10,7 +10,9 @@ import httpx
 from pathlib import PurePosixPath
 from typing import Any
 
-from .gvg_topology import build_topology_plan, topology_request
+from .gmt_server_tab import GMT_TAB_PATH, is_gmt_preview
+from .gvg_connection import GVG_QUERY_PATH
+from .gvg_topology import GVG_TOPOLOGY_PATH, build_topology_plan, topology_request
 from .muliu_firewall import MuliuFirewall, MuliuFirewallError
 from .muliu_plan import MuliuPlanError, MuliuPlanKind, MuliuStep
 from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner, MuliuPlanningProgress
@@ -191,8 +193,18 @@ class OpsConfigSimulator:
             mark(3, "pass", f"目标区域为{_REGIONS[region]}")
 
             phase = 4
+            if any(step.path == GMT_TAB_PATH and step.args[:1] == ["apply"] for step in plan.steps):
+                fail(phase, "GMT 页签修改必须由系统预检后确认。")
+                return
             read_only = self._contracts.is_read_only(plan)
-            mode = "只读自动执行" if read_only else "写操作需群内确认"
+            if is_gmt_preview(plan):
+                mode = "自动预检，修改需群内确认"
+            elif all(step.path == GVG_TOPOLOGY_PATH for step in plan.steps):
+                mode = "只读自动执行" if plan.steps[0].args[0] == "list" else "自动预检，启停需群内确认"
+            elif len(plan.steps) == 1 and plan.steps[0].path == GVG_QUERY_PATH and plan.steps[0].args[0] == "list":
+                mode = "只读自动执行"
+            else:
+                mode = "只读查询需群内确认" if read_only else "写操作需群内确认"
             mark(4, "pass", mode)
             result.update(kind="operation", kind_label=_LABELS["operation"], summary=_public_text(plan.summary),
                           read_only=read_only, execution_mode_label=mode)

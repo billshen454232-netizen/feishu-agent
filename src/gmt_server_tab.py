@@ -10,11 +10,18 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .muliu_plan import MuliuPlan
+
 GMT_TAB_PATH = "/home/serverGeneralScript/_bot/gmt_server_tab"
 
 PAGE = "/server_version/ServerListHome"
 QUERY = "/server_version/query_one_server"
 UPDATE = "/server_version/modify_mul_server"
+
+
+def is_gmt_preview(plan: MuliuPlan) -> bool:
+    return (len(plan.steps) == 1 and plan.steps[0].path == GMT_TAB_PATH
+            and len(plan.steps[0].args) == 4 and plan.steps[0].args[0] == "preview")
 
 
 class GmtError(ValueError):

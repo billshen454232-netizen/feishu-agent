@@ -89,9 +89,7 @@ class MuliuPlanRouteResolver:
                     if len(set(targets)) != len(targets) or not set(targets).issubset(scope.game_servers):
                         raise ValueError(f"仅允许操作{scope.label} 普通游戏服")
                 return MuliuRouteSnapshot.from_region(scope.route_region)
-            if BACKEND_GMT_TAB in backends and len(plan.steps) != 1:
-                raise ValueError("GMT 页签修改必须单独发起")
-            if backends not in ({""}, {BACKEND_GMT_TAB}):
+            if backends - {"", BACKEND_GMT_TAB}:
                 if len(plan.steps) != 1:
                     raise ValueError("开服配置检查需要单独发起，不能和其他操作放在同一个计划里")
                 # Executed by the intranet Worker itself (UI-automation API), not by a regional Muliu task.

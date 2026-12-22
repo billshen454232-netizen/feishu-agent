@@ -186,7 +186,7 @@ class RecordingExecutor:
         self.plans = []
         self.__class__.instances.append(self)
 
-    async def execute_plan(self, plan):
+    async def execute_plan(self, plan, **_options):
         self.plans.append(plan)
         return success_result(plan)
 
@@ -360,7 +360,7 @@ async def test_worker_parallel_lanes_heartbeat_and_drain_independently(tmp_path,
         def __init__(self, config):
             self.region = config.username
 
-        async def execute_plan(self, plan):
+        async def execute_plan(self, plan, **_options):
             started[self.region].set()
             await release[self.region].wait()
             if self.region == "cn":
@@ -431,7 +431,7 @@ async def test_cancel_worker_drains_thread_before_clients_close(tmp_path, monkey
         def __init__(self, config):
             pass
 
-        async def execute_plan(self, plan):
+        async def execute_plan(self, plan, **_options):
             loop.call_soon(started.set)
             assert await asyncio.to_thread(release.wait, 5)
             order.append("executed")
@@ -694,7 +694,7 @@ async def test_worker_retries_read_only_plan_once_on_transient_failure(tmp_path,
         def __init__(self, config):
             pass
 
-        async def execute_plan(self, plan):
+        async def execute_plan(self, plan, **_options):
             runs.append(plan)
             if len(runs) == 1:
                 return MuliuExecutionResult(
@@ -725,7 +725,7 @@ async def test_worker_never_retries_write_plans(tmp_path, monkeypatch):
         def __init__(self, config):
             pass
 
-        async def execute_plan(self, plan):
+        async def execute_plan(self, plan, **_options):
             runs.append(plan)
             return MuliuExecutionResult(summary=plan.summary, step_results=[], result_unknown_reason="未知", transient_error=True)
 

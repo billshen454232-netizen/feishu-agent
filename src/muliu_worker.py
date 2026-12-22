@@ -6,10 +6,11 @@ import asyncio
 import logging
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -17,15 +18,17 @@ from .config import AppConfig, ConfigError, muliu_config_for_route
 from .environment_snapshot import EnvironmentSnapshot, EnvironmentSource
 from .ops_config_drafts import MAX_DRAFT_BYTES, decode_json, validate_environment_fields
 from .message_jobs import WORKER_REGIONS
-from .muliu_executor import MuliuExecutionError, MuliuExecutionResult, MuliuExecutor, MuliuSubmittedError
+from .muliu_executor import (
+    MuliuExecutionError, MuliuExecutionResult, MuliuExecutor, MuliuStepResult, MuliuSubmittedError, MuliuTransportError,
+)
 from .muliu_firewall import MuliuFirewall
-from .muliu_plan import MuliuPlanError, parse_plan
+from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep, parse_plan
+from .operation_message import mask_sensitive_operation_data
 from .muliu_routing import MuliuPlanRouteResolver, MuliuRouteSnapshot, MuliuRoutingError
 from .server_manager import ROUTE_API, ROUTES, ServerManagerClient, ServerManagerStepRunner, translate
 from .baye_check import BayeCheckCoordinator, BayeCheckError, BayeCheckSubmitUnknown
-from .muliu_executor import MuliuStepResult
 from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
-from .gmt_server_tab import GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
+from .gmt_server_tab import GMT_TAB_PATH, GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
 from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope, list_weekly_gvg
 from .worker_protocol import serialize_execution_result
 
@@ -352,7 +355,7 @@ class MuliuWorker:
         return True
 
     async def _execute_claimed_job(self, job: ClaimedWorkerJob, region: str | None = None) -> None:
-        lost = asyncio.Event()
+        lost = threading.Event()
         heartbeat = asyncio.create_task(self._heartbeat_until_done(job.message_id, lost))
         try:
             await self._execute_and_report(job, region, lost)
@@ -360,7 +363,7 @@ class MuliuWorker:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
 
-    async def _execute_and_report(self, job: ClaimedWorkerJob, region: str | None, lost: asyncio.Event) -> None:
+    async def _execute_and_report(self, job: ClaimedWorkerJob, region: str | None, lost: threading.Event) -> None:
         try:
             if region is not None and job.route_region != region:
                 raise MuliuRoutingError("Gateway 返回的执行区与领取通道不一致")
@@ -370,13 +373,17 @@ class MuliuWorker:
             local_snapshot = self._route_resolver.resolve(plan)
             if local_snapshot != gateway_snapshot:
                 raise MuliuRoutingError("Gateway 路由分类与 Worker 本地服号归属不一致")
-            backend = self._call_contracts.backend_for(plan.steps[0]) if self._call_contracts is not None else ""
-            routed_config = None if backend in {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE, BACKEND_GMT_TAB} else muliu_config_for_route(
-                self._config.muliu,
-                local_snapshot.region,
-                local_snapshot.identifier,
-            )
+            backends = [self._call_contracts.backend_for(step) if self._call_contracts is not None else ""
+                        for step in plan.steps]
+            if any(step.path == GMT_TAB_PATH and backend != BACKEND_GMT_TAB
+                   for step, backend in zip(plan.steps, backends)):
+                raise MuliuPlanError("GMT 页签缺少受控 Worker 后端")
+            # GVG and Baye plans are independently enforced as single-step by the resolver.
+            routed_config = (muliu_config_for_route(self._config.muliu, local_snapshot.region, local_snapshot.identifier)
+                             if "" in backends or BACKEND_BAYE_CHECK in backends else None)
         except (ConfigError, MuliuPlanError, MuliuRoutingError, ValueError) as exc:
+            if lost.is_set():
+                return
             result = MuliuExecutionResult(
                 summary=_plan_summary_or_request_text(job.plan_json),
                 step_results=[],
@@ -388,21 +395,29 @@ class MuliuWorker:
                 logger.error("gateway no longer accepts invalid-plan result message_id=%s", job.message_id)
             return
 
-        if backend == BACKEND_BAYE_CHECK:
+        if lost.is_set():
+            return
+        if backends == [BACKEND_BAYE_CHECK]:
             await self._submit_baye_check(job, plan)
             return
 
         try:
-            if backend in {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:
+            if backends in ([BACKEND_GVG_QUERY], [BACKEND_GVG_CHANGE]):
                 result = await asyncio.to_thread(self._execute_gvg, plan, job.message_id)
-            elif backend == BACKEND_GMT_TAB:
-                result = await asyncio.to_thread(self._execute_gmt_tab, plan, local_snapshot.region)
             else:
-                api_steps, api_runner = await self._api_route(plan, job, local_snapshot.region)
+                api_steps, api_runner = (await self._api_route(plan, job, local_snapshot.region)
+                                         if "" in backends else (None, None))
                 if lost.is_set():
                     return  # Lease revoked during inventory lookup. Never start a new operation.
+
+                def run_gmt(step: MuliuStep) -> str:
+                    return self._execute_gmt_tab(step, local_snapshot.region)
+
+                worker_steps = {index: run_gmt for index, backend in enumerate(backends, 1)
+                                if backend == BACKEND_GMT_TAB}
                 result = await self._execute_with_read_only_retry(
-                    MuliuExecutor(routed_config), plan, job.message_id, api_steps, api_runner
+                    MuliuExecutor(routed_config), plan, job.message_id, api_steps, api_runner,
+                    lost=lost, worker_steps=worker_steps,
                 )
         except MuliuSubmittedError as exc:
             if exc.submitted:
@@ -433,13 +448,17 @@ class MuliuWorker:
                 result_unknown_reason="内网 Worker 执行时发生异常：{}；请勿重复确认或重试".format(exc),
             )
 
+        if lost.is_set():
+            return
         accepted = await self._gateway_client.submit_result(job.message_id, result)
         if not accepted:
             logger.error("gateway no longer accepts result message_id=%s", job.message_id)
 
-    def _execute_gmt_tab(self, plan: Any, region: str) -> MuliuExecutionResult:
-        step = plan.steps[0]
-        mode, host, season, scenario, *signature = step.args
+    def _execute_gmt_tab(self, step: MuliuStep, region: str) -> str:
+        mode = step.args[0] if step.args else ""
+        if len(step.args) != {"query": 2, "preview": 4, "apply": 5}.get(mode):
+            raise MuliuExecutionError("GMT 页签调用参数不符合合同。")
+        host = step.args[1]
         try:
             origin = self._config.gmt_origins.get(region)
             route = self._config.muliu.routes.get(region)
@@ -452,18 +471,21 @@ class MuliuWorker:
             gmt = self._gmt_clients[region]
             gmt.ensure_session(route.username, route.password)
             snapshot = gmt.read_tab(int(host))
-            new_season, new_scenario = int(season), int(scenario)
+            if mode == "query":
+                name = " ".join(mask_sensitive_operation_data(snapshot.name).split())[:200]
+                return (f"服号：{snapshot.host_num}\n服名：{name}\nGMT ServerId：{snapshot.server_id}\n"
+                        f"当前赛季：{snapshot.season}\n当前剧本：{snapshot.scenario}")
+            new_season, new_scenario = map(int, step.args[2:4])
             if mode == "preview":
-                log = gmt.preview(snapshot, new_season, new_scenario)
-            else:
-                if gmt.signature(snapshot, new_season, new_scenario) != signature[0]:
-                    raise GmtError("预检后的 GMT 记录已变化，请重新发起。")
-                updated = gmt.update_tab(snapshot, new_season, new_scenario)
-                log = f"{host} 服 GMT 回读成功。赛季 {updated.season}，剧本 {updated.scenario}。"
+                return gmt.preview(snapshot, new_season, new_scenario)
+            if gmt.signature(snapshot, new_season, new_scenario) != step.args[4]:
+                raise GmtError("预检后的 GMT 记录已变化，请重新发起。")
+            updated = gmt.update_tab(snapshot, new_season, new_scenario)
+            return f"{host} 服 GMT 回读成功。赛季 {updated.season}，剧本 {updated.scenario}。"
         except GmtResultUnknown as exc:
-            return MuliuExecutionResult(summary=plan.summary, step_results=[], result_unknown_reason=str(exc))
+            raise MuliuSubmittedError(MuliuExecutionError(str(exc)), submitted=True) from exc
         except GmtError as exc:
-            reason = str(exc)
+            raise MuliuExecutionError(str(exc)) from exc
         except httpx.HTTPError as exc:
             request = exc.response.request if isinstance(exc, httpx.HTTPStatusError) else exc.request
             stage = {
@@ -478,11 +500,10 @@ class MuliuWorker:
                 reason = f"GMT {stage}超时。"
             else:
                 reason = f"GMT {stage}失败（{type(exc).__name__}）。"
-        else:
-            return MuliuExecutionResult(summary=plan.summary, step_results=[
-                MuliuStepResult(1, step.description, step.path, step.args, True, log),
-            ])
-        return MuliuExecutionResult(summary=plan.summary, step_results=[], failed_step_number=1, failure_reason=reason)
+            if mode == "query" and (isinstance(exc, httpx.TransportError)
+                                    or isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500):
+                raise MuliuTransportError(reason) from exc
+            raise MuliuExecutionError(reason) from exc
 
     def _execute_gvg(self, plan: Any, message_id: str) -> MuliuExecutionResult:
         step = plan.steps[0]
@@ -604,18 +625,28 @@ class MuliuWorker:
     async def _execute_with_read_only_retry(
         self,
         executor: MuliuExecutor,
-        plan: Any,
+        plan: MuliuPlan,
         message_id: str,
         api_steps: Optional[list[Any]] = None,
         api_runner: Optional[ServerManagerStepRunner] = None,
+        *,
+        lost: threading.Event,
+        worker_steps: dict[int, Callable[[MuliuStep], str]],
     ) -> MuliuExecutionResult:
-        """Read-only plans that failed on Muliu transport trouble are re-run once (no side effects)."""
+        """Retry transient failures once for read-only plans while the lease is active."""
+        options: dict[str, Any] = {"can_start_step": lambda: not lost.is_set()}
+        if worker_steps:
+            options["worker_steps"] = worker_steps
         if api_steps:
-            # API-routed plans are never re-run here: phase-1 API capabilities are all writes.
-            return await executor.execute_plan(plan, api_steps=api_steps, api_runner=api_runner)
-        result = await executor.execute_plan(plan)
+            options.update(api_steps=api_steps, api_runner=api_runner)
+        result = await executor.execute_plan(plan, **options)
+        next_step = result.step_results[-1].step_number + 1 if result.step_results else 1
+        # A mixed read can retry a Worker-handled step without replaying completed API tasks.
+        if api_steps and next_step not in worker_steps:
+            return result
         if (
-            not result.succeeded
+            not lost.is_set()
+            and not result.succeeded
             and result.transient_error
             and self._call_contracts is not None
             and self._call_contracts.is_read_only(plan)
@@ -625,10 +656,12 @@ class MuliuWorker:
                 message_id,
                 result.failure_reason or result.result_unknown_reason,
             )
-            result = await executor.execute_plan(plan)
+            if worker_steps and result.step_results:
+                options["completed_steps"] = result.step_results
+            result = await executor.execute_plan(plan, **options)
         return result
 
-    async def _heartbeat_until_done(self, message_id: str, lost: asyncio.Event) -> None:
+    async def _heartbeat_until_done(self, message_id: str, lost: threading.Event) -> None:
         while True:
             await asyncio.sleep(self._config.runtime.heartbeat_interval_seconds)
             try:

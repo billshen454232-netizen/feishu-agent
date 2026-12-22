@@ -19,7 +19,7 @@ from .blocked_decision import BlockedDecision, classify_block
 from .config import AppConfig
 from .conversation_log import ConversationLogEntry
 from .conversation import ConversationStore
-from .gmt_server_tab import GMT_TAB_PATH, GmtError, parse_preview as parse_gmt_preview
+from .gmt_server_tab import GMT_TAB_PATH, GmtError, is_gmt_preview, parse_preview as parse_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH, GvgQueryError, WeeklyGvgScope, change_request, parse_preview
 from .gvg_topology import (
     GVG_TOPOLOGY_LABELS, GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH,
@@ -343,9 +343,10 @@ class MessageJobProcessor:
                                 )], route_scope=plan.route_scope)
                             await self._queue_worker_preview(job, plan)
                             return
-                        if any(step.path == GMT_TAB_PATH for step in plan.steps):
-                            if len(plan.steps) != 1 or plan.steps[0].args[0] != "preview":
-                                raise MuliuPlanError("GMT 页签修改必须单独预检。")
+                        if any(step.path == GMT_TAB_PATH and step.args[:1] == ["apply"] for step in plan.steps):
+                            raise MuliuPlanError("GMT 页签修改必须由系统预检后确认。")
+                        if is_gmt_preview(plan):
+                            self._check_execution_mode(plan)
                             await self._queue_worker_preview(job, plan)
                             return
                         route_snapshot = self._resolve_route_snapshot(plan)
@@ -639,6 +640,8 @@ class MessageJobProcessor:
     async def _execute_confirmed_plan(self, pending_job: Any, plan: MuliuPlan, reply_message_id: str) -> None:
         """Wait for one Muliu operation without blocking unrelated Feishu messages."""
         try:
+            if any(step.path == GMT_TAB_PATH for step in plan.steps):
+                raise MuliuExecutionError("GMT 页签操作需要分区 Worker。")
             if self._muliu_executor is None:
                 raise MuliuExecutionError("Muliu 执行器尚未初始化")
             execution_result = await self._muliu_executor.execute_plan(plan)
@@ -864,9 +867,19 @@ class MessageJobProcessor:
         fallback_reply = mask_sensitive_operation_data(format_execution_result(result, show_muliu_hint=not is_gmt))
         if plan is not None and any(step.path in {GMT_TAB_PATH, GVG_QUERY_PATH, GVG_TOPOLOGY_PATH} for step in plan.steps):
             # Use verified per-server outcomes even when the requester chose a summary-only card.
-            details = [clean_muliu_execution_log(step.log, failed=not step.succeeded) for step in result.step_results]
+            is_gmt_query = any(step.path == GMT_TAB_PATH and step.args[:1] == ["query"] for step in plan.steps)
+            details = []
+            for step in result.step_results:
+                log = clean_muliu_execution_log(mask_sensitive_operation_data(step.log) if is_gmt_query else step.log,
+                                                failed=not step.succeeded)
+                if is_gmt_query:
+                    log = f"第 {step.step_number}/{len(plan.steps)} 步 · {step.description}\n{log}"
+                details.append(log)
             reason = result.result_unknown_reason or result.failure_reason
             if reason:
+                if is_gmt_query and result.failed_step_number and not any(not step.succeeded for step in result.step_results):
+                    number = result.failed_step_number
+                    reason = f"第 {number}/{len(plan.steps)} 步 · {plan.steps[number - 1].description}\n{reason}"
                 details.append(reason)
             detail = "\n".join(details)
             await self.deliver_execution_result(
@@ -1393,6 +1406,8 @@ class MessageJobProcessor:
             logger.warning("qa record not stored message_id=%s", job.message_id, exc_info=True)
 
     def _check_execution_mode(self, plan: MuliuPlan) -> None:
+        if self._config.runtime.role != "gateway" and any(step.path == GMT_TAB_PATH for step in plan.steps):
+            raise MuliuRoutingError("GMT 页签操作需要分区 Worker。")
         # The legacy local executor has one profile and cannot bind a same-number center to its region.
         if self._config.runtime.role == "local" and any(
             (step.path in {"/home/serverGeneralScript/starttime", "/home/serverGeneralScript/basic_info.sh"}

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from .config import MuliuConfig
+from .gmt_server_tab import GMT_TAB_PATH
 from .muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep
 from .muliu_script_catalog import MuliuCallContractError, MuliuCallContracts
 
@@ -52,9 +53,11 @@ class MuliuFirewall:
         if len(plan.steps) > self._config.max_steps:
             raise MuliuFirewallError("执行步骤超过配置上限")
 
-        if self._call_contracts is None and any(
-                step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"] for step in plan.steps):
-            raise MuliuFirewallError("starttime 4 缺少受控海外调用合同")
+        if self._call_contracts is None:
+            if any(step.path == GMT_TAB_PATH for step in plan.steps):
+                raise MuliuFirewallError("GMT 页签缺少受控调用合同")
+            if any(step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"] for step in plan.steps):
+                raise MuliuFirewallError("starttime 4 缺少受控海外调用合同")
         if self._call_contracts is not None:
             try:
                 self._call_contracts.validate(plan)

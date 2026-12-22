@@ -97,7 +97,8 @@ _DISPLAY = {
     "preview-weekly-gvg-keep": ("R", "预检国服 Weekly GVG 保留连接", r"只保留"),
     "preview-weekly-gvg-restore": ("R", "预检恢复国服 GVG 连接配置", r"恢复 GVG"),
     "apply-weekly-gvg-config": ("R", "应用国服 Weekly GVG 连接变更", ""),
-    "preview-gmt-server-tab": ("S", "预检 GMT 选服页签修改", None),
+    "query-gmt-server-tab": ("S", "查询 GMT 选服页签", r"在哪个页签"),
+    "preview-gmt-server-tab": ("S", "预检 GMT 选服页签修改", r"改为"),
     "apply-gmt-server-tab": ("S", "应用 GMT 选服页签修改", ""),
 }
 _CATEGORY = {
@@ -188,7 +189,9 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         examples = _examples(section, pattern)
         if name == "basic-overseas-cluster-4-ctime" and "海外集群 `4` 的查时" in section:
             examples = ["查询海外集群 4 当前时间", "查海外 DEV GVG 时间", "海外 GVG 4 当前时间"]
-        if name.startswith("apply-"):
+        if name == "query-gmt-server-tab":
+            summary = "按服号只读查询 GMT 当前赛季和剧本，支持与同区基础信息同单查询，需群内确认。"
+        elif name.startswith("apply-"):
             summary = f"{title}，由系统根据群内确认结果生成。"
         elif summary == title:
             summary = f"{title}。"

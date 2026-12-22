@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from .config import MuliuConfig
+from .gmt_server_tab import GMT_TAB_PATH
 from .muliu_plan import MuliuPlan, MuliuStep
 
 
@@ -106,7 +107,7 @@ class MuliuExecutionResult:
     # Set only when the failed step was proven never submitted: steps from here
     # can be offered to the requester as "continue remaining steps".
     resumable_from_step: int | None = None
-    # Worker-local: the failure came from Muliu transport/HTTP trouble, not from
+    # Worker-local: the failure came from backend transport/HTTP trouble, not from
     # the script's own terminal marker. Never serialized.
     transient_error: bool = False
 
@@ -431,7 +432,7 @@ class MuliuHttpClient:
 class MuliuExecutor:
     """Run plans one at a time so selected-task parameters cannot overwrite each other."""
 
-    def __init__(self, config: MuliuConfig) -> None:
+    def __init__(self, config: MuliuConfig | None) -> None:
         self._config = config
         self._lock = asyncio.Lock()
 
@@ -441,29 +442,64 @@ class MuliuExecutor:
         *,
         api_steps: Optional[list[Any]] = None,
         api_runner: Any = None,
+        worker_steps: dict[int, Callable[[MuliuStep], str]] | None = None,
+        can_start_step: Callable[[], bool] | None = None,
+        completed_steps: list[MuliuStepResult] | None = None,
     ) -> MuliuExecutionResult:
-        """``api_steps[i]`` holds the Server Manager task list for step i+1, or None to use Muliu."""
-        if not self._config.enabled:
-            raise MuliuExecutionError("Muliu 执行功能未启用")
-
+        """Run Worker handlers, Server Manager tasks, or Muliu, in original step order."""
         async with self._lock:
-            return await asyncio.to_thread(self._execute_plan_blocking, plan, api_steps, api_runner)
+            return await asyncio.to_thread(
+                self._execute_plan_blocking, plan, api_steps, api_runner,
+                worker_steps=worker_steps, can_start_step=can_start_step, completed_steps=completed_steps,
+            )
 
     def _execute_plan_blocking(
-        self, plan: MuliuPlan, api_steps: Optional[list[Any]] = None, api_runner: Any = None
+        self, plan: MuliuPlan, api_steps: Optional[list[Any]] = None, api_runner: Any = None,
+        *, worker_steps: dict[int, Callable[[MuliuStep], str]] | None = None,
+        can_start_step: Callable[[], bool] | None = None,
+        completed_steps: list[MuliuStepResult] | None = None,
     ) -> MuliuExecutionResult:
-        client = MuliuHttpClient(self._config)
-        logged_in = False
-        results: list[MuliuStepResult] = []
+        worker_steps = worker_steps or {}
+        if any(step.path == GMT_TAB_PATH and number not in worker_steps
+               for number, step in enumerate(plan.steps, start=1)):
+            raise MuliuExecutionError("GMT 页签操作需要分区 Worker")
+        config = self._config
+        if len(worker_steps) != len(plan.steps) and (config is None or not config.enabled):
+            raise MuliuExecutionError("Muliu 执行功能未启用")
+        client = None
+        # A mixed read retry retains the successful prefix and retries only the remainder.
+        results = list(completed_steps or ())
+        first_step = results[-1].step_number + 1 if results else 1
         total = len(plan.steps)
 
-        for step_number, step in enumerate(plan.steps, start=1):
+        for step_number, step in enumerate(plan.steps[first_step - 1:], start=first_step):
             label = "第 {}/{} 步「{}」".format(step_number, total, step.description)
-            api_tasks = api_steps[step_number - 1] if api_steps and api_runner is not None else None
-            if not api_tasks and not logged_in:
-                # Muliu login happens only once a Muliu step is reached; nothing of this step ran yet.
+            if can_start_step is not None and not can_start_step():
+                return MuliuExecutionResult(plan.summary, results, step_number, f"{label}未执行：Worker 租约已失效")
+            handler = worker_steps.get(step_number)
+            if handler is not None:
                 try:
-                    retry_before_submit(client.login, "登录", delay_seconds=self._config.log_wait_seconds)
+                    log = handler(step)
+                except MuliuSubmittedError as exc:
+                    if exc.submitted:
+                        return MuliuExecutionResult(plan.summary, results, result_unknown_reason=str(exc))
+                    return MuliuExecutionResult(plan.summary, results, step_number, str(exc))
+                except MuliuExecutionError as exc:
+                    return MuliuExecutionResult(plan.summary, results, step_number, str(exc),
+                                                transient_error=isinstance(exc, MuliuTransportError))
+                except Exception:  # A Worker handler may already have contacted its backend.
+                    logger.error("worker step crashed step=%s/%s", step_number, total)
+                    return MuliuExecutionResult(plan.summary, results, result_unknown_reason=f"{label}执行时发生异常")
+                results.append(MuliuStepResult(step_number, step.description, step.path, step.args, True, log))
+                continue
+
+            assert config is not None
+            api_tasks = api_steps[step_number - 1] if api_steps and api_runner is not None else None
+            if not api_tasks and client is None:
+                # Open a Muliu session only when a step actually needs one.
+                client = MuliuHttpClient(config)
+                try:
+                    retry_before_submit(client.login, "登录", delay_seconds=config.log_wait_seconds)
                 except MuliuExecutionError as exc:
                     if not results:
                         raise
@@ -475,11 +511,13 @@ class MuliuExecutor:
                         resumable_from_step=step_number,
                         transient_error=True,
                     )
-                logged_in = True
+                if can_start_step is not None and not can_start_step():
+                    return MuliuExecutionResult(plan.summary, results, step_number, f"{label}未执行：Worker 租约已失效")
             try:
                 if api_tasks:
                     log = api_runner.execute_step(step, step_number, api_tasks)
                 else:
+                    assert client is not None
                     log = client.execute_step(step)
             except MuliuSubmittedError as exc:
                 if exc.submitted:
@@ -541,7 +579,8 @@ class MuliuExecutor:
                     )
                 )
             elif step.path == START_SCRIPT_PATH:
-                time.sleep(self._config.start_verification_wait_seconds)
+                assert client is not None
+                time.sleep(config.start_verification_wait_seconds)
                 verification_step = _build_start_verification_step(step)
                 try:
                     verification_log = client.execute_step(verification_step)

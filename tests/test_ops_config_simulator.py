@@ -153,7 +153,28 @@ def test_read_operation(sandbox):
     result = run(sandbox, 'operation', [step('basic_info.sh', '2010')])
     assert result['kind'] == 'operation' and result['read_only'] is True
     assert result['route']['region'] == 'cn'
+    assert result['execution_mode_label'] == '只读查询需群内确认'
     assert [c['status'] for c in result['checks']] == ['pass'] * 5
+
+
+@pytest.mark.parametrize('host,region', [('5201', 'overseas'), ('2003', 'cn')])
+@pytest.mark.parametrize('combined', [False, True])
+def test_gmt_query_requires_standard_confirmation(sandbox, host, region, combined):
+    steps = [step('basic_info.sh', host)] if combined else []
+    steps.append(step('_bot/gmt_server_tab', 'query', host))
+    result = run(sandbox, 'operation', steps)
+    assert result['kind'] == 'operation' and result['read_only'] is True
+    assert result['execution_mode_label'] == '只读查询需群内确认'
+    assert result['route']['region'] == region
+    assert result['steps'][-1]['contract_name'] == 'query-gmt-server-tab'
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+
+
+def test_gmt_preview_and_direct_apply_have_distinct_policies(sandbox):
+    preview = run(sandbox, 'operation', [step('_bot/gmt_server_tab', 'preview', '5201', '10', '16')])
+    assert preview['execution_mode_label'] == '自动预检，修改需群内确认'
+    apply = run(sandbox, 'operation', [step('_bot/gmt_server_tab', 'apply', '5201', '10', '16', 'a' * 64)])
+    assert apply['kind'] == 'error' and 'a' * 64 not in str(apply)
 
 
 @pytest.mark.parametrize('text,scope,region', [

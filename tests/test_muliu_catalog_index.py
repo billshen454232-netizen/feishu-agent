@@ -94,7 +94,7 @@ def test_sections_and_unique_ownership():
     assert '#### ' in next(m.text for m in sections.modes if m.mode_id == 'O')
     assert not sections.unassigned_contracts
     names = [c['name'] for m in sections.modes for c in m.contracts]
-    assert len(names) == len(set(names)) == 62
+    assert len(names) == len(set(names)) == 63
     assert set(names) == {c.name for c in parse_call_contracts(FULL).contracts}
     for mode in sections.modes:
         assert mode.contracts and all(c['path'] in mode.paths for c in mode.contracts)
@@ -164,6 +164,23 @@ def test_recall_order_compression_and_contracts(query, expected):
     assert {c.name for c in parse_call_contracts(result.catalog_text).contracts} == {
         c['name'] for m in selected for c in m.contracts
     }
+
+
+@pytest.mark.parametrize('stateless', [False, True])
+@pytest.mark.parametrize('query,expected', [
+    ('5201服在哪个页签', ('S',)), ('查询海外5201的GMT页签', ('S',)), ('2003的GMT', ('S',)),
+    ('查询海外5201服务器信息，并且告诉我他在哪个页签', ('A', 'S')),
+    ('查国服2003服基础信息和GMT页签', ('A', 'S')),
+])
+def test_gmt_recall_keeps_required_modes_at_top_one(stateless, query, expected):
+    index = CatalogModeIndex(stateless=stateless)
+    result = index.build_folded_catalog(FULL, query, top_k=1)
+    assert result.selected_modes == expected
+    contracts = parse_call_contracts(result.catalog_text)
+    assert contracts.contract_by_name('query-gmt-server-tab').risk == 'read'
+    assert 'GMT 是游戏服管理后台' in result.catalog_text
+    if expected == ('S',):
+        assert index.build_folded_catalog(FULL, query, top_k=5).selected_modes == ('S',)
 
 
 def test_passthrough_and_limit():

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from src.muliu_catalog_index import CatalogRecallHintStore
-from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind
+from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, MuliuStep
 from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner, convert_time_arguments
 from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
 from src.utils import time_text
@@ -793,6 +793,36 @@ async def test_semantic_review_cannot_downgrade_explicit_basic_info_query_to_cla
     assert generation.plan.steps[0].args == ["2003"]
     assert generation.response_stages == ("initial", "semantic_review_overridden")
     assert "不得改成 clarify" in ai.prompts[1][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('host', ['5201', '2003'])
+@pytest.mark.parametrize('review_steps', ['basic', 'query', 'reverse', 'complete'])
+async def test_gmt_combo_reviewer_cannot_drop_or_reverse_steps(host, review_steps):
+    catalog = MuliuScriptCatalog(Path(__file__).resolve().parents[1] / 'config' / 'muliu_script_catalog.md')
+    basic = dict(contract='basic-server-info', params={'server_id': host}, description='查基础信息')
+    query = dict(contract='query-gmt-server-tab', params={'server_id': host}, description='查 GMT 页签')
+
+    def operation(steps):
+        return json.dumps(dict(kind='operation', summary='查询', steps=steps), ensure_ascii=False)
+
+    initial = operation([basic, query])
+    review = operation({'basic': [basic], 'query': [query], 'reverse': [query, basic], 'complete': [basic, query]}[review_steps])
+    ai = FakeAIClient([initial, review, initial])
+    planner = MuliuPlanner(ai, catalog, max_steps=10, enable_catalog_folding=True, catalog_fold_top_k=1)
+    region = '海外' if host == '5201' else '国服'
+    result = await planner.create_plan_with_trace(f'查询{region}{host}服务器信息，并且告诉我他在哪个页签')
+    assert [step.args for step in result.plan.steps] == [[host], ['query', host]]
+    assert result.repair_attempts == (review_steps != 'complete')
+    assert all('GMT 是游戏服管理后台' in prompt for _, prompt in ai.prompts[:2])
+
+
+def test_direct_basic_info_protection_excludes_additional_gmt_request():
+    basic = MuliuPlan('查基础信息', [MuliuStep('/home/serverGeneralScript/basic_info.sh', ['5201'], '读信息')])
+    for kind in (MuliuPlanKind.CLARIFY, MuliuPlanKind.REJECT):
+        reviewed = MuliuPlan('复核请求', [], kind=kind)
+        assert MuliuPlanner._must_keep_direct_basic_info('查询海外5201服务器信息', basic, reviewed)
+        assert not MuliuPlanner._must_keep_direct_basic_info('查询海外5201服务器信息，他在哪个页签', basic, reviewed)
 
 
 @pytest.mark.asyncio
