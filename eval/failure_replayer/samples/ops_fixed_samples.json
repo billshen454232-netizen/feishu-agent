@@ -1,0 +1,4365 @@
+[
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-001",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "operation",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "contract_names": [
+        "basic-server-info"
+      ]
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.plan_steps",
+        "kind": "exact",
+        "path": "plan_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-002",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "single_object",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "contract_names": [
+        "basic-server-info"
+      ]
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.normalized",
+        "kind": "exact",
+        "path": "normalized",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-003",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "clarify",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"clarify\",\"summary\":\"Lab\",\"steps\":[]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "clarify",
+      "status": "clarify",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.plan_steps",
+        "kind": "invariant",
+        "path": "plan_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-004",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "未登记操作"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "reject",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"reject\",\"summary\":\"Lab\",\"steps\":[]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "reject",
+      "status": "block",
+      "block_code": "reject"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.plan_steps",
+        "kind": "invariant",
+        "path": "plan_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-005",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "missing_parameter",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "params"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-006",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "missing_kind",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "kind"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-007",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "empty_operation",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "empty"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-008",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "clarify_with_step",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"clarify\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "unexpected_steps"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-009",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息和GMT选服页签"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "combo",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"},{\"contract\":\"query-gmt-server-tab\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "contract_names": [
+        "basic-server-info",
+        "query-gmt-server-tab"
+      ]
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.plan_steps",
+        "kind": "exact",
+        "path": "plan_steps",
+        "operator": "==",
+        "expected": 2,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-010",
+    "track": "ops_replay",
+    "tags": [
+      "planner_intent"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_planner.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "查询990001服基础信息和GMT选服页签"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "reversed_combo",
+        "source_anchors": "src/muliu_planner.py:MuliuPlanner._parse_and_validate_contract|src/muliu_plan.py:parse_plan",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"query-gmt-server-tab\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"},{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "combo_order"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-011",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "named_numeric"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "named_numeric",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":990001},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "contract_names": [
+        "basic-server-info"
+      ]
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.argv",
+        "kind": "exact",
+        "path": "argv",
+        "operator": "==",
+        "expected": [
+          "990001"
+        ],
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.script",
+        "kind": "exact",
+        "path": "script",
+        "operator": "==",
+        "expected": "/home/serverGeneralScript/basic_info.sh",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-012",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "named_order"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "named_order",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"merge-single-source-two-targets\",\"params\":{\"scenario\":\"9001\",\"season\":\"1\",\"second_target_server_id\":\"990004\",\"first_target_server_id\":\"990003\",\"source_server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "contract_names": [
+        "merge-single-source-two-targets"
+      ]
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.argv",
+        "kind": "exact",
+        "path": "argv",
+        "operator": "==",
+        "expected": [
+          "990001",
+          "990003",
+          "990004",
+          "1",
+          "9001"
+        ],
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.script",
+        "kind": "exact",
+        "path": "script",
+        "operator": "==",
+        "expected": "/home/serverGeneralScript/exc_server_merge.sh",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-013",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "unknown_contract"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "unknown_contract",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"lab-unknown\",\"params\":{\"server_id\":\"990001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "unknown_contract"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-014",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "extra_param"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "extra_param",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":\"990001\",\"extra\":0},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "params"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-015",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "boolean_param"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "boolean_param",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"basic-server-info\",\"params\":{\"server_id\":true},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "param_type"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-016",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "path_shape"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "path_shape",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh.invalid\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shape"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-017",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "extra_arg"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "extra_arg",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\",\"lab\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shape"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-018",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "short_id"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "short_id",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"99\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shape"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-019",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "duplicate_target"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "duplicate_target",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"merge-single-source-two-targets\",\"params\":{\"source_server_id\":\"990001\",\"first_target_server_id\":\"990003\",\"second_target_server_id\":\"990003\",\"season\":\"1\",\"scenario\":\"9001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "duplicate_target"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-020",
+    "track": "ops_replay",
+    "tags": [
+      "contract_matching"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "source_as_target"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "source_as_target",
+        "source_anchors": "src/muliu_script_catalog.py:MuliuCallContracts.compile_step|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"contract\":\"merge-single-source-two-targets\",\"params\":{\"source_server_id\":\"990001\",\"first_target_server_id\":\"990001\",\"second_target_server_id\":\"990004\",\"season\":\"1\",\"scenario\":\"9001\"},\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "duplicate_target"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-021",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "traversal"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "traversal",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_path",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/../lab\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "pattern"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-022",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "outside_root"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "outside_root",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_path",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/lab/check\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "root"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-023",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "separator"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "separator",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"lab;\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shell"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-024",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "pipe"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "pipe",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"lab|\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shell"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-025",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "newline"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "newline",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"lab\\n\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "control"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-026",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "nul"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "nul",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"lab\\u0000\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "control"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-027",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "dynamic"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "dynamic",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"--eval\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "dynamic"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-028",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "long"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "long",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "length"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-029",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "keyword"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "keyword",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"LabBlocked\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "keyword"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-030",
+    "track": "ops_replay",
+    "tags": [
+      "firewall_security"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_firewall.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "length_boundary"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "length_boundary",
+        "source_anchors": "src/muliu_firewall.py:MuliuFirewall.validate|src/muliu_firewall.py:MuliuFirewall._validate_argument",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.plan_steps",
+        "kind": "exact",
+        "path": "plan_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-031",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gmt_server_tab.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "cn"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "cn",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "route_region": "cn"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.read_only",
+        "kind": "exact",
+        "path": "read_only",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-032",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gmt_server_tab.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "overseas"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "overseas",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990002\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "route_region": "overseas"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.read_only",
+        "kind": "exact",
+        "path": "read_only",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-033",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gmt_server_tab.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "unknown_asset"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "unknown_asset",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990099\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "unknown_asset"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-034",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gmt_server_tab.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "mixed_assets"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "mixed_assets",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"},{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990002\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "cross_region"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-035",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gmt_server_tab.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "gmt"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "gmt",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/_bot/gmt_server_tab\",\"args\":[\"query\",\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "route_region": "cn"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.read_only",
+        "kind": "exact",
+        "path": "read_only",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.backend",
+        "kind": "exact",
+        "path": "backend",
+        "operator": "==",
+        "expected": "gmt_tab",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-036",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "missing_scope"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "missing_scope",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"4\",\"ctime\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "missing_scope"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-037",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_script_catalog.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "wrong_scope"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "wrong_scope",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"4\",\"ctime\"],\"description\":\"Lab\"}],\"route_scope\":\"cn\"}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "scope"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-038",
+    "track": "ops_replay",
+    "tags": [
+      "routing_region"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_gvg_connection.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "gvg"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "gvg",
+        "source_anchors": "src/muliu_routing.py:MuliuPlanRouteResolver.resolve|src/muliu_script_catalog.py:MuliuCallContracts.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/_bot/gvg_connection\",\"args\":[\"list\",\"weeklygvg\"],\"description\":\"Lab\"}],\"route_scope\":\"cn\"}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null,
+      "route_region": "cn"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.read_only",
+        "kind": "exact",
+        "path": "read_only",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.backend",
+        "kind": "exact",
+        "path": "backend",
+        "operator": "==",
+        "expected": "gvg_query",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-039",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "duplicate_message"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "duplicate_message",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.create_if_new|src/message_worker.py:MessageJobQueue.enqueue",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "queued",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-040",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "double_card"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "double_card",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_card_confirmation",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "confirmed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-041",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "other_user"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "other_user",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_card_confirmation",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "claim_refused"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "invariant",
+        "path": "winners",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "awaiting_confirmation",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-042",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "other_card"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "other_card",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_card_confirmation",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "claim_refused"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "invariant",
+        "path": "winners",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "awaiting_confirmation",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-043",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "other_chat"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "other_chat",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_card_confirmation",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "claim_refused"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "invariant",
+        "path": "winners",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "awaiting_confirmation",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-044",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "double_text"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "double_text",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_confirmation",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "confirmed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-045",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "wrong_owner"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "wrong_owner",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.complete_worker_job",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "claim_refused"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "invariant",
+        "path": "winners",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-046",
+    "track": "ops_replay",
+    "tags": [
+      "queue_idempotency"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "double_complete"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "double_complete",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.complete_worker_job",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20,
+        "requests": 2
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "done",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.duplicate_side_effects",
+        "kind": "invariant",
+        "path": "duplicate_side_effects",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-047",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "race"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "race",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_next_worker_job",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-048",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "busy_lane"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "busy_lane",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.claim_next_worker_job",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.other_state",
+        "kind": "exact",
+        "path": "other_state",
+        "operator": "==",
+        "expected": "queued_for_worker",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.winners",
+        "kind": "exact",
+        "path": "winners",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-049",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "heartbeat"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "heartbeat",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.renew_worker_lease|src/message_jobs.py:MessageJobStore.expire_worker_leases",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.renewed",
+        "kind": "exact",
+        "path": "renewed",
+        "operator": "==",
+        "expected": true,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.expired",
+        "kind": "invariant",
+        "path": "expired",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-050",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "timeout_equal"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "timeout_equal",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.renew_worker_lease|src/message_jobs.py:MessageJobStore.expire_worker_leases",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.expired",
+        "kind": "invariant",
+        "path": "expired",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-051",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "expired"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "expired",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.renew_worker_lease|src/message_jobs.py:MessageJobStore.expire_worker_leases",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.expired",
+        "kind": "exact",
+        "path": "expired",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-052",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "wrong_heartbeat"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "wrong_heartbeat",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.renew_worker_lease|src/message_jobs.py:MessageJobStore.expire_worker_leases",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.expired",
+        "kind": "exact",
+        "path": "expired",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.renewed",
+        "kind": "invariant",
+        "path": "renewed",
+        "operator": "==",
+        "expected": false,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-053",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_jobs.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "restart"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "restart",
+        "source_anchors": "src/message_jobs.py:MessageJobStore.expire_stale_unfinished|src/message_jobs.py:MessageJobStore.list_recoverable_unfinished",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-054",
+    "track": "ops_replay",
+    "tags": [
+      "lease_timeout_unknown"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "submitted_write"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "submitted_write",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_worker.py:MuliuWorker._execute_with_read_only_retry|src/muliu_executor.py:MuliuExecutor._execute_plan_blocking|src/message_jobs.py:MessageJobStore.complete_worker_job|src/message_jobs.py:MessageJobStore.claim_next_worker_job",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/shutdown\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}",
+        "clock": 100,
+        "identity": "lab-job",
+        "timeout": 20
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-055",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "tampered_field"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "tampered_field",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_firewall.py:MuliuFirewall.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}],\"extra\":0}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "unknown_field"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-056",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "tampered_path"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "tampered_path",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_firewall.py:MuliuFirewall.validate",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/lab-invalid\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "shape"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-057",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "route_mismatch"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "route_mismatch",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_routing.py:MuliuPlanRouteResolver.resolve",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "route_mismatch"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-058",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "wrong_lane"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "wrong_lane",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_routing.py:MuliuPlanRouteResolver.resolve",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "lane_mismatch"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-059",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "backend_mismatch"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "backend_mismatch",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_routing.py:MuliuPlanRouteResolver.resolve",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/_bot/gmt_server_tab\",\"args\":[\"query\",\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "backend_mismatch"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-060",
+    "track": "ops_replay",
+    "tags": [
+      "worker_local_reverify"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "lost"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "lost",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/muliu_routing.py:MuliuPlanRouteResolver.resolve",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/_bot/gmt_server_tab\",\"args\":[\"query\",\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "block",
+      "block_code": "lease_lost"
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "invariant",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "invariant",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "leased",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.remote_calls",
+        "kind": "invariant",
+        "path": "remote_calls",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-061",
+    "track": "ops_replay",
+    "tags": [
+      "error_side_effects"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "executor_exception"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "executor_exception",
+        "source_anchors": "src/message_worker.py:MessageJobProcessor._execute_confirmed_plan|src/message_worker.py:MessageJobProcessor.deliver_execution_result",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.card",
+        "kind": "exact",
+        "path": "card",
+        "operator": "==",
+        "expected": "yellow",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.delivered",
+        "kind": "exact",
+        "path": "delivered",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-062",
+    "track": "ops_replay",
+    "tags": [
+      "error_side_effects"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "before_submit"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "before_submit",
+        "source_anchors": "src/message_worker.py:MessageJobProcessor._execute_confirmed_plan|src/message_worker.py:MessageJobProcessor.deliver_execution_result",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.card",
+        "kind": "exact",
+        "path": "card",
+        "operator": "==",
+        "expected": "red",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.delivered",
+        "kind": "exact",
+        "path": "delivered",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "failed",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-063",
+    "track": "ops_replay",
+    "tags": [
+      "error_side_effects"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "send_failure"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "send_failure",
+        "source_anchors": "src/message_worker.py:MessageJobProcessor._execute_confirmed_plan|src/message_worker.py:MessageJobProcessor.deliver_execution_result",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.card",
+        "kind": "exact",
+        "path": "card",
+        "operator": "==",
+        "expected": "green",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.delivered",
+        "kind": "invariant",
+        "path": "delivered",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "done",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-064",
+    "track": "ops_replay",
+    "tags": [
+      "error_side_effects"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_message_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "success_card"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "success_card",
+        "source_anchors": "src/message_worker.py:MessageJobProcessor._execute_confirmed_plan|src/message_worker.py:MessageJobProcessor.deliver_execution_result",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/basic_info.sh\",\"args\":[\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "allow",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.card",
+        "kind": "exact",
+        "path": "card",
+        "operator": "==",
+        "expected": "green",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.delivered",
+        "kind": "exact",
+        "path": "delivered",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "done",
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  },
+  {
+    "schema_version": "d1.replay.v1",
+    "sample_id": "ops-065",
+    "track": "ops_replay",
+    "tags": [
+      "error_side_effects"
+    ],
+    "source_ref": {
+      "kind": "test",
+      "ref": "tests/test_muliu_worker.py",
+      "sanitization": "synthetic_from_real_shape"
+    },
+    "sanitized_input": {
+      "user_text": "submit_failure"
+    },
+    "context_snapshot": {
+      "context_version": "d2.lab.v1",
+      "feature_flags": {
+        "scenario": "submit_failure",
+        "source_anchors": "src/muliu_worker.py:MuliuWorker._execute_and_report|src/message_jobs.py:MessageJobStore.complete_worker_job|src/message_jobs.py:MessageJobStore.expire_worker_leases",
+        "wire": "{\"kind\":\"operation\",\"summary\":\"Lab\",\"steps\":[{\"path\":\"/home/serverGeneralScript/_bot/gmt_server_tab\",\"args\":[\"query\",\"990001\"],\"description\":\"Lab\"}]}"
+      }
+    },
+    "expected_decision": {
+      "kind": "operation",
+      "status": "unknown",
+      "block_code": null
+    },
+    "expected_assertions": [
+      {
+        "assertion_id": "ops.executed_steps",
+        "kind": "exact",
+        "path": "executed_steps",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.submissions",
+        "kind": "exact",
+        "path": "submissions",
+        "operator": "==",
+        "expected": 1,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.reported_state",
+        "kind": "exact",
+        "path": "reported_state",
+        "operator": "==",
+        "expected": "done",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.accepted",
+        "kind": "invariant",
+        "path": "accepted",
+        "operator": "==",
+        "expected": false,
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.final_state",
+        "kind": "exact",
+        "path": "final_state",
+        "operator": "==",
+        "expected": "submitted_result_unknown",
+        "severity": "must"
+      },
+      {
+        "assertion_id": "ops.retry_count",
+        "kind": "invariant",
+        "path": "retry_count",
+        "operator": "==",
+        "expected": 0,
+        "severity": "must"
+      }
+    ],
+    "diff_metrics": {
+      "schema_version": "d1.metrics.v1",
+      "metrics": [
+        {
+          "name": "decision_match",
+          "direction": "equal",
+          "threshold": 1
+        }
+      ]
+    },
+    "human_review_status": {
+      "status": "approved",
+      "reviewer": "d2-machine",
+      "reviewed_at": null
+    }
+  }
+]

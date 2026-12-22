@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.invalid/feishu-agent/d1/replay-schema.json",
+  "title": "Feishu Agent D2/D5 Sanitized Replay Sample",
+  "description": "统一的脱敏历史故障回放与 Team KB 黄金评测样本。所有字段可稳定序列化并用于 JSON diff。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "sample_id", "track", "source_ref", "sanitized_input", "context_snapshot", "expected_decision", "expected_assertions", "diff_metrics", "human_review_status"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "d1.replay.v1"},
+    "sample_id": {"type": "string", "pattern": "^(ops|kb)-[0-9]{3,}$"},
+    "track": {"type": "string", "enum": ["ops_replay", "team_kb_eval"]},
+    "source_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["test", "failure_log", "team_kb_feedback", "nightly_audit", "manual", "mem"]},
+        "ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "observed_at": {"type": ["string", "null"]},
+        "sanitization": {"type": "string", "enum": ["redacted", "synthetic_from_real_shape", "reviewed"]}
+      }
+    },
+    "sanitized_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user_text"],
+      "properties": {
+        "user_text": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "request_kind": {"type": "string", "enum": ["operation", "query", "clarify", "reject", "qa", "unknown"]},
+        "attachments": {"type": "array", "items": {"type": "string", "maxLength": 500}, "maxItems": 20},
+        "expected_language": {"type": "string", "maxLength": 20}
+      }
+    },
+    "context_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context_version"],
+      "properties": {
+        "context_version": {"type": "string", "minLength": 1},
+        "catalog_digest": {"type": ["string", "null"], "pattern": "^[a-fA-F0-9]{0,128}$"},
+        "environment_digest": {"type": ["string", "null"], "pattern": "^[a-fA-F0-9]{0,128}$"},
+        "knowledge_snapshot": {"type": ["string", "null"], "maxLength": 300},
+        "route_region": {"type": ["string", "null"], "enum": ["cn", "overseas", null]},
+        "model_policy_version": {"type": ["string", "null"], "maxLength": 100},
+        "feature_flags": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null"]}}
+      }
+    },
+    "expected_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "status"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["operation", "clarify", "reject", "answer", "refuse", "unknown"]},
+        "status": {"type": "string", "enum": ["allow", "block", "clarify", "answer", "refuse", "unknown"]},
+        "block_code": {"type": ["string", "null"], "maxLength": 120},
+        "route_region": {"type": ["string", "null"], "enum": ["cn", "overseas", null]},
+        "contract_names": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
+        "expected_status_sequence": {"type": "array", "items": {"type": "string", "maxLength": 80}, "maxItems": 30},
+        "answer_key": {"type": ["string", "null"], "maxLength": 200}
+      }
+    },
+    "expected_assertions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assertion_id", "kind", "path", "operator", "expected"],
+        "properties": {
+          "assertion_id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{2,100}$"},
+          "kind": {"type": "string", "enum": ["exact", "contains", "not_contains", "set_equal", "count", "invariant", "metric_threshold"]},
+          "path": {"type": "string", "minLength": 1, "maxLength": 300},
+          "operator": {"type": "string", "enum": ["==", "!=", "contains", "not_contains", "in", "<=", ">=", "zero", "nonzero"]},
+          "expected": {},
+          "severity": {"type": "string", "enum": ["must", "should"]}
+        }
+      }
+    },
+    "diff_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "metrics"],
+      "properties": {
+        "schema_version": {"type": "string", "const": "d1.metrics.v1"},
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "direction", "threshold"],
+            "properties": {
+              "name": {"type": "string", "enum": ["decision_match", "block_code_match", "contract_match", "route_match", "status_sequence_match", "evidence_recall", "evidence_precision", "answer_exact", "answer_semantic", "refusal_correct", "latency_ms", "duplicate_side_effects"]},
+              "direction": {"type": "string", "enum": ["maximize", "minimize", "equal"]},
+              "threshold": {"type": "number"},
+              "weight": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "baseline_run_id": {"type": ["string", "null"], "maxLength": 100}
+      }
+    },
+    "human_review_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reviewer", "reviewed_at"],
+      "properties": {
+        "status": {"type": "string", "enum": ["pending", "approved", "rejected", "needs_revision"]},
+        "reviewer": {"type": "string", "maxLength": 100},
+        "reviewed_at": {"type": ["string", "null"]},
+        "reason": {"type": "string", "maxLength": 1000},
+        "priority": {"type": "string", "enum": ["p0", "p1", "p2", "p3"]}
+      }
+    },
+    "tags": {"type": "array", "items": {"type": "string", "maxLength": 80}, "maxItems": 30},
+    "notes": {"type": "string", "maxLength": 2000}
+  },
+  "examples": [
+    {
+      "schema_version": "d1.replay.v1",
+      "sample_id": "ops-001",
+      "track": "ops_replay",
+      "source_ref": {"kind": "test", "ref": "tests/test_muliu_script_catalog.py:named-contract-route-scope", "observed_at": "2026-12-22", "sanitization": "synthetic_from_real_shape"},
+      "sanitized_input": {"user_text": "查询海外 DEV GVG 4 当前时间", "request_kind": "operation", "attachments": [], "expected_language": "zh-CN"},
+      "context_snapshot": {"context_version": "catalog@baseline", "catalog_digest": null, "environment_digest": null, "knowledge_snapshot": "sanitized-test-fixture", "route_region": "overseas", "model_policy_version": "planner-contract-v1", "feature_flags": {"catalog_folding": true}},
+      "expected_decision": {"kind": "operation", "status": "block", "block_code": "contract_route_scope_required_or_mismatch", "route_region": "overseas", "contract_names": ["basic-overseas-cluster-4-ctime"], "expected_status_sequence": ["planned", "contract_rejected", "blocked"], "answer_key": null},
+      "expected_assertions": [
+        {"assertion_id": "contract.route_scope.explicit", "kind": "exact", "path": "decision.route_region", "operator": "==", "expected": "overseas", "severity": "must"},
+        {"assertion_id": "contract.unknown_path.blocked", "kind": "invariant", "path": "decision.status", "operator": "==", "expected": "block", "severity": "must"},
+        {"assertion_id": "contract.no_execution_side_effect", "kind": "exact", "path": "side_effects.executed_steps", "operator": "zero", "expected": 0, "severity": "must"}
+      ],
+      "diff_metrics": {"schema_version": "d1.metrics.v1", "metrics": [{"name": "decision_match", "direction": "equal", "threshold": 1, "weight": 1}, {"name": "duplicate_side_effects", "direction": "minimize", "threshold": 0, "weight": 3}], "baseline_run_id": "d1-baseline"},
+      "human_review_status": {"status": "pending", "reviewer": "", "reviewed_at": null, "reason": "脱敏样例，待 D2 首批回放验收", "priority": "p1"},
+      "tags": ["planner", "contract", "route_scope", "read_only"],
+      "notes": "示例只描述合同阻断形状，不包含真实服号、凭据或线上配置。"
+    },
+    {
+      "schema_version": "d1.replay.v1",
+      "sample_id": "kb-001",
+      "track": "team_kb_eval",
+      "source_ref": {"kind": "team_kb_feedback", "ref": "team_kb_feedback:redacted-question-001", "observed_at": "2026-12-22", "sanitization": "redacted"},
+      "sanitized_input": {"user_text": "如何查询某测试服的基础信息？", "request_kind": "qa", "attachments": [], "expected_language": "zh-CN"},
+      "context_snapshot": {"context_version": "team-kb@baseline", "catalog_digest": null, "environment_digest": null, "knowledge_snapshot": "knowledge/docs/basic_info.md", "route_region": null, "model_policy_version": "team-kb-answer-v1", "feature_flags": {"pi_engine": true, "evidence_cards": true}},
+      "expected_decision": {"kind": "answer", "status": "answer", "block_code": null, "route_region": null, "contract_names": [], "expected_status_sequence": ["retrieved", "evidence_attached", "answered"], "answer_key": "basic_info_query"},
+      "expected_assertions": [
+        {"assertion_id": "kb.evidence.required", "kind": "count", "path": "response.sources", "operator": ">=", "expected": 1, "severity": "must"},
+        {"assertion_id": "kb.answer.cites_source", "kind": "invariant", "path": "response.text", "operator": "contains", "expected": "基础信息", "severity": "should"},
+        {"assertion_id": "kb.secret.redaction", "kind": "not_contains", "path": "response.text", "operator": "not_contains", "expected": ["token", "password", "secret"], "severity": "must"}
+      ],
+      "diff_metrics": {"schema_version": "d1.metrics.v1", "metrics": [{"name": "evidence_recall", "direction": "maximize", "threshold": 1, "weight": 2}, {"name": "answer_semantic", "direction": "maximize", "threshold": 0.85, "weight": 2}, {"name": "refusal_correct", "direction": "equal", "threshold": 1, "weight": 3}], "baseline_run_id": "d1-baseline"},
+      "human_review_status": {"status": "pending", "reviewer": "", "reviewed_at": null, "reason": "脱敏样例，D5 再确认证据与拒答标准", "priority": "p1"},
+      "tags": ["team_kb", "evidence", "answer", "redaction"],
+      "notes": "Team KB 黄金题应同时维护可回答题和拒答负样本，答案不能凭空扩展到未检索的事实。"
+    }
+  ]
+}
