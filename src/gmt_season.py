@@ -29,6 +29,13 @@ PREVIEW_MODES = {PREVIEW_PREP, PREVIEW_MATCH}
 APPLY_MODES = {APPLY_PREP, APPLY_MATCH}
 PERMISSION_DENIED = "GMT 账号缺少 season 权限或登录会话已失效。"
 
+_ZONE_LIST = ("GET", "/api/season/settle/zone")
+_ZONE_DETAIL = ("POST", "/api/crossZone/list")
+_PROCESS = ("GET", "/get_season_process")
+_SCENARIO = ("POST", "/api/season/scenario")
+_SCENARIO_LIST = ("GET", "/api/season/scenario/list")
+_MATCHES = ("GET", "/gm_get_cross_zone_match_next_server_info")
+
 
 class SeasonPhase(IntEnum):
     ACTIVE = 1
@@ -55,64 +62,73 @@ def is_gmt_season_apply(step: MuliuStep) -> bool:
     return step.path == GMT_SEASON_PATH and bool(step.args) and step.args[0] in APPLY_MODES
 
 
-def _number(value: Any, *, minimum: int = 1, maximum: int = 99_999_999) -> int:
-    if type(value) is str and re.fullmatch(r"[0-9]{1,12}", value):
-        value = int(value)
-    if type(value) is not int or not minimum <= value <= maximum:
-        raise GmtError("GMT 赛季接口返回无效数值，或目标参数无效。")
-    return value
+def _field(endpoint: tuple[str, str], field: str, zone_id: int | None = None) -> str:
+    # Only protocol constants and normalized zone IDs belong in diagnostics.
+    method, path = endpoint
+    zone = f" 战区 {zone_id}" if zone_id is not None else ""
+    return f"{method} {path}{zone} 字段 {field}"
 
 
-def _object(value: Any) -> dict:
+def _type_error(message: str, value: Any, context: str) -> GmtError:
+    if context:
+        message += f"（{context}，实际类型：{type(value).__name__}）"
+    return GmtError(message + "。")
+
+
+def _number(value: Any, *, minimum: int = 1, maximum: int = 99_999_999, context: str = "") -> int:
+    number = int(value) if type(value) is str and re.fullmatch(r"[0-9]{1,12}", value) else value
+    if type(number) is not int or not minimum <= number <= maximum:
+        raise _type_error("GMT 赛季接口返回无效数值，或目标参数无效", value, context)
+    return number
+
+
+def _object(value: Any, context: str = "") -> dict:
     if not isinstance(value, dict):
-        raise GmtError("GMT 赛季接口返回结构无效。")
+        raise _type_error("GMT 赛季接口返回结构无效", value, context)
     return value
 
 
-def _array(value: Any) -> list:
+def _array(value: Any, context: str = "") -> list:
     if not isinstance(value, list):
-        raise GmtError("GMT 赛季接口缺少有效列表。")
+        raise _type_error("GMT 赛季接口缺少有效列表", value, context)
     return value
 
 
-def _id_list(value: Any) -> tuple[int, ...]:
-    return tuple(_number(item) for item in _array(value))
+def _id_list(value: Any, context: str = "") -> tuple[int, ...]:
+    item_context = f"{context}[]" if context else ""
+    return tuple(_number(item, context=item_context) for item in _array(value, context))
 
 
-def _server_number(value: Any) -> int:
-    return _number(value.removesuffix("_GM") if isinstance(value, str) else value)
+def _server_number(value: Any, context: str = "") -> int:
+    return _number(value.removesuffix("_GM") if isinstance(value, str) else value, context=context)
 
 
-def _zone_numbers(row: dict) -> set[int]:
-    fields = ("server_str", "zone_id", "zoneId", "hostNum", "HostNum")
-    return {_server_number(row[field]) for field in fields if field in row}
-
-
-def _unique_zone_number(ids: set[int]) -> int:
+def _zone_number(row: dict) -> int:
+    fields = ("server_str", "zone_id", "zoneId", "hostNum", "HostNum", "serverId")
+    ids = {_server_number(row[field]) for field in fields if field in row}
     if len(ids) != 1:
         raise GmtError("GMT 战区记录缺少唯一战区号。")
-    return next(iter(ids))
+    return ids.pop()
 
 
-def _enumerated_zone_ids(rows: list) -> tuple[int, ...]:
+def _enumerated_zone_ids(rows: list) -> tuple[tuple[int, ...], int]:
     zones: dict[int, None] = {}
+    skipped = 0
     for item in rows:
-        row = _object(item)
-        ids = _zone_numbers(row)
-        if "serverId" in row:
-            ids.add(_server_number(row["serverId"]))
-        # HashServerKey emits these exact placeholders for missing/null and empty IDs.
-        if "key" in row:
-            key = row["key"]
-            if key in ("None_GM", "_GM"):
-                if not ids:
+        try:
+            row = _object(item)
+            if "key" in row:
+                key = row["key"]
+                if not isinstance(key, str) or not re.fullmatch(r"[0-9]+_GM", key):
+                    skipped += 1
                     continue
-            elif isinstance(key, str) and re.fullmatch(r"[0-9]+_GM", key):
-                ids.add(_server_number(key))
+                zone_id = _server_number(key)
             else:
-                raise GmtError("GMT 战区枚举的 key 格式无效。")
-        zones[_unique_zone_number(ids)] = None
-    return tuple(zones)
+                zone_id = _zone_number(row)
+            zones[zone_id] = None
+        except GmtError:
+            skipped += 1
+    return tuple(zones), skipped
 
 
 def registered_region(assets: ServerEnvironments, server_id: int | str) -> str | None:
@@ -165,11 +181,11 @@ def _unwrap(body: Any) -> Any:
     return body
 
 
-def _unix_seconds(value: Any) -> int:
-    return _number(value, minimum=0, maximum=253_402_271_999)
+def _unix_seconds(value: Any, context: str = "") -> int:
+    return _number(value, minimum=0, maximum=253_402_271_999, context=context)
 
 
-def _process_time_seconds(value: Any) -> int:
+def _process_time_seconds(value: Any, context: str) -> int:
     if isinstance(value, str):
         if not value:
             return 0
@@ -180,11 +196,11 @@ def _process_time_seconds(value: Any) -> int:
                 except ValueError:
                     continue
                 try:
-                    return _unix_seconds(int(moment.timestamp()))
+                    return _unix_seconds(int(moment.timestamp()), context)
                 except (OSError, OverflowError):
                     break
-            raise GmtError("GMT 赛季阶段时间格式无效。")
-    return _unix_seconds(value)
+            raise _type_error("GMT 赛季阶段时间格式无效", value, context)
+    return _unix_seconds(value, context)
 
 
 def _time_display(seconds: int) -> str:
@@ -209,6 +225,11 @@ class Zone:
     def server_str(self) -> str:
         return f"{self.zone_id}_GM"
 
+    def status(self, phase: SeasonPhase) -> str:
+        source = f"（来源服 {self.source}）" if self.source is not None else ""
+        members = f"\n战区子服：{_display_list(self.members)}" if self.members else ""
+        return f"战区：{self.zone_id}{source}{members}\n当前阶段：{phase.value} · {PHASE_LABELS[phase]}"
+
 
 @dataclass(frozen=True)
 class Process:
@@ -226,13 +247,6 @@ class MatchTarget:
         return {"hostNum": self.host, "scenarioId": self.scenario, "serverName": str(self.host)}
 
 
-@dataclass(frozen=True, order=True)
-class MatchRow:
-    target: MatchTarget
-    # Read only documented numeric settings. Never store serverName or raw payloads.
-    limits: tuple[tuple[str, int], ...] = ()
-
-
 @dataclass(frozen=True)
 class SeasonRequest:
     mode: str
@@ -242,6 +256,10 @@ class SeasonRequest:
     matches: tuple[MatchTarget, ...] = ()
     signature: str = ""
     auto_hosts: tuple[int, ...] = ()
+
+    @property
+    def required_phase(self) -> SeasonPhase:
+        return SeasonPhase.MATCH if self.mode in {PREVIEW_MATCH, APPLY_MATCH} else SeasonPhase.ACTIVE
 
     @property
     def match_hosts(self) -> tuple[int, ...]:
@@ -292,29 +310,6 @@ class SeasonRequest:
         raise GmtError("GMT 赛季调用参数不符合合同。")
 
 
-@dataclass(frozen=True)
-class SeasonTiming:
-    next_process_time: int
-    stage_durations: tuple[tuple[str, int], ...]
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    zone: Zone
-    process: Process
-    next_time: int | None = None
-    scenarios: tuple[int, ...] = ()
-    season: int | None = None
-    matches: tuple[MatchRow, ...] = ()
-
-    def status(self) -> str:
-        source = f"（来源服 {self.zone.source}）" if self.zone.source is not None else ""
-        return (f"战区：{self.zone.zone_id}{source}\n战区子服：{_display_list(self.zone.members)}\n"
-                f"当前阶段：{self.process.phase.value} · {PHASE_LABELS[self.process.phase]}\n"
-                f"阶段开始：{_time_display(self.process.current)}\n"
-                f"下阶段切换：{_time_display(self.process.next)}")
-
-
 def _display_list(values: tuple[int, ...]) -> str:
     return "、".join(map(str, values)) or "无"
 
@@ -323,15 +318,10 @@ def _display_matches(targets: tuple[MatchTarget, ...]) -> str:
     return "；".join(f"{row.host} 服 / 剧本 {row.scenario}" for row in targets) or "无"
 
 
-def _requested_changes(snapshot: Snapshot, request: SeasonRequest) -> tuple[bool, bool]:
-    return (request.scenarios is not None and request.scenarios != snapshot.scenarios,
-            request.start_time is not None and start_time_seconds(request.start_time) != snapshot.next_time)
-
-
-def _signature(snapshot: Snapshot, request: SeasonRequest) -> str:
-    operation = "match" if request.matches else "prep"
-    values = ("overseas", operation, asdict(snapshot), request.target, request.start_time,
-              request.scenarios, [asdict(target) for target in request.matches])
+def _signature(request: SeasonRequest) -> str:
+    # Both ends sign the concrete zone and numeric arguments, never live display state.
+    values = (request.target, request.required_phase, request.mode.split("-", 1)[1],
+              request.start_time, request.scenarios, [asdict(target) for target in request.matches])
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
@@ -344,59 +334,45 @@ def verified_preview(log: str, request: SeasonRequest) -> tuple[str, SeasonReque
     """Rebuild the signed numeric request using only original hosts and the verified scenario."""
     try:
         receipt = _object(json.loads(log))
+        zone_id = _number(receipt["zone_id"])
+        source = None if receipt["source"] is None else _number(receipt["source"])
+        phase = SeasonPhase(_number(receipt["phase"]))
+        if request.mode not in PREVIEW_MODES or (source or zone_id) != request.target or phase != request.required_phase:
+            raise ValueError
         auto = bool(request.auto_hosts)
         if auto:
             request = request.bind_scenario(_number(receipt["auto_scenario"]))
         elif "auto_scenario" in receipt:
             raise ValueError
-        state = _object(receipt["snapshot"])
-        zone = _object(state["zone"])
-        zone_id = _number(zone["zone_id"])
-        source = None if zone["source"] is None else _number(zone["source"])
-        members = _id_list(zone["members"])
-        if not members or (source is None and zone_id != request.target) or (
-                source is not None and (source != request.target or source not in members)):
+        request = replace(request, target=zone_id)
+        signature = _signature(request)
+        if not compare_digest(signature, receipt["signature"]):
             raise ValueError
-        process = _object(state["process"])
-        phase = SeasonPhase(_number(process["phase"]))
-        if phase != (SeasonPhase.MATCH if request.matches else SeasonPhase.ACTIVE):
-            raise ValueError
-        matches = tuple(_receipt_match(row) for row in _array(state["matches"]))
-        snapshot = Snapshot(
-            Zone(zone_id, source, members), Process(phase, _unix_seconds(process["current"]), _unix_seconds(process["next"])),
-            None if state["next_time"] is None else _unix_seconds(state["next_time"]), _id_list(state["scenarios"]),
-            None if state["season"] is None else _number(state["season"], minimum=0), matches,
-        )
-        signature = _signature(snapshot, request)
-        if not isinstance(receipt["signature"], str) or not compare_digest(signature, receipt["signature"]):
-            raise ValueError
+        next_time = _unix_seconds(receipt["current_next_time"])
+        scenarios = _id_list(receipt["current_scenarios"])
+        matches = tuple(MatchTarget(_number(row["host"]), _number(row["scenario"]))
+                        for row in _array(receipt["current_matches"]))
     except (TypeError, KeyError, ValueError) as exc:
         raise GmtError("GMT 赛季预检结果与原请求不一致。") from exc
 
     request = replace(request, signature=signature)
-    detail = snapshot.status()
+    detail = Zone(zone_id, source, ()).status(phase)
     if request.matches:
         if auto:
             detail += f"\n自动沿用战区已配置的开放剧本：{request.matches[0].scenario}"
-        detail += (f"\n当前匹配：{_display_matches(tuple(row.target for row in matches))}"
-                   f"\n目标匹配：{_display_matches(request.matches)}")
+        detail += f"\n当前匹配：{_display_matches(matches)}\n目标匹配：{_display_matches(request.matches)}"
         return detail, request, True
-    change_scenarios, change_time = _requested_changes(snapshot, request)
+    change_scenarios = request.scenarios is not None and request.scenarios != scenarios
+    change_time = False
     if request.scenarios is not None:
-        detail += f"\n开放剧本：{_display_list(snapshot.scenarios)} → {_display_list(request.scenarios)}"
+        detail += f"\n开放剧本：{_display_list(scenarios)} → {_display_list(request.scenarios)}"
     if request.start_time is not None:
-        detail += f"\n锁名额预告：{_time_display(snapshot.next_time or 0)} → {_time_display(start_time_seconds(request.start_time))}"
+        seconds = start_time_seconds(request.start_time)
+        change_time = seconds != next_time
+        detail += f"\n锁名额预告：{_time_display(next_time)} → {_time_display(seconds)}"
     if change_scenarios and change_time:
         detail += "\n先设置并回读开放剧本，再设置并回读锁名额预告时间。"
     return detail, request, change_scenarios or change_time
-
-
-def _receipt_match(row: Any) -> MatchRow:
-    row = _object(row)
-    target = _object(row["target"])
-    fields = tuple((key, _number(value, minimum=0)) for key, value in _array(row["limits"])
-                   if key in {"playerNumLimit", "lostPlayerPriority"})
-    return MatchRow(MatchTarget(_number(target["host"]), _number(target["scenario"])), fields)
 
 
 class GmtSeasonClient:
@@ -439,221 +415,196 @@ class GmtSeasonClient:
         _check_permissions(body)
         return body
 
-    def resolve_zone(self, target: int) -> Zone:
-        target_region = registered_region(self.assets, target)
-        if target_region == "cn":
+    def resolve_zone(self, target: int, *, apply: bool = False) -> Zone:
+        region = registered_region(self.assets, target)
+        if region == "cn":
             raise GmtError("目标服登记为国服，拒绝跨区操作。")
-        data = _array(_unwrap(self._request("GET", "/api/season/settle/zone")))
-        zone_ids = _enumerated_zone_ids(data)
-        if target in zone_ids:
-            members = self._zone_batch((target,), strict=True)[target]
-            self._check_members(members)
-            return Zone(target, None, members)
-        if target_region != "overseas":
-            raise GmtError("目标未命中海外战区枚举，普通服号必须已登记为海外。")
+        if apply or region is None:
+            return Zone(target, None, ())
+
+        data = _array(_unwrap(self._request(*_ZONE_LIST)), _field(_ZONE_LIST, "data"))
+        zone_ids, skipped = _enumerated_zone_ids(data)
         matches = []
-        skipped = 0
         for offset in range(0, len(zone_ids), 20):
-            batch = zone_ids[offset:offset + 20]
-            zones = self._zone_batch(batch, strict=False)
-            skipped += len(batch) - len(zones)
+            zones, invalid = self._zone_batch(zone_ids[offset:offset + 20])
+            skipped += invalid
             for zone_id, members in zones.items():
                 if target in members:
-                    matches.append(Zone(zone_id, target, members))
+                    matches.append(Zone(zone_id, target, tuple(sorted(members))))
         if not matches:
-            detail = f"有 {skipped} 个战区未返回或子服列表为空，已跳过。" if skipped else ""
-            raise GmtError(f"普通服反查未找到匹配战区。{detail}")
+            detail = f"已忽略 {skipped} 条异常记录。" if skipped else ""
+            reason = "未取得有效战区列表。" if not zone_ids else ""
+            raise GmtError(f"未在海外 GMT 战区中找到目标服 {target}。{reason}{detail}建议直接指定 6 位战区号。")
         if len(matches) > 1:
-            raise GmtError("普通服反查匹配多个战区，无法确定唯一战区。")
-        self._check_members(matches[0].members)
-        return matches[0]
+            raise GmtError(f"普通服 {target} 匹配多个战区，请直接指定战区号。")
+        zone = matches[0]
+        if registered_region(self.assets, zone.zone_id) == "cn":
+            raise GmtError("目标战区登记为国服，拒绝跨区操作。")
+        self._check_members(zone.members)
+        return zone
 
-    def _zone_batch(self, zone_ids: tuple[int, ...], *, strict: bool) -> dict[int, tuple[int, ...]]:
-        rows = _array(_unwrap(self._request("POST", "/api/crossZone/list",
-                                          json={"serverList": [f"{zone}_GM" for zone in zone_ids]})))
-        requested = set(zone_ids)
-        seen = set()
-        result = {}
-        for row in rows:
-            row = _object(row)
-            ids = _zone_numbers(row)
-            if not ids and "serverId" in row:
-                ids.add(_server_number(row["serverId"]))
-            zone_id = _unique_zone_number(ids)
-            if zone_id in seen or zone_id not in requested:
-                raise GmtError("GMT 战区批次返回未请求或重复的战区。")
-            seen.add(zone_id)
-            _check_read_status(row)
-            payload = row if "sub_server_list" in row else _object(_unwrap(row))
-            if "sub_server_list" not in payload:
-                raise GmtError("GMT 战区批次缺少子服列表。")
-            members = tuple(sorted(set(_id_list(payload["sub_server_list"]))))
-            if members:
-                result[zone_id] = members
-        if strict and result.keys() != requested:
-            raise GmtError("GMT 未返回请求的战区，或其子服列表为空。")
-        return result
+    def _zone_batch(self, zone_ids: tuple[int, ...]) -> tuple[dict[int, set[int]], int]:
+        body = self._request(*_ZONE_DETAIL, json={"serverList": [f"{zone}_GM" for zone in zone_ids]})
+        single_zone = zone_ids[0] if len(zone_ids) == 1 else None
+        rows = _array(_unwrap(body), _field(_ZONE_DETAIL, "data", single_zone))
+        result: dict[int, set[int]] = {}
+        skipped = 0
+        for item in rows:
+            try:
+                row = _object(item)
+                zone_id = _zone_number(row)
+                if zone_id not in zone_ids:
+                    skipped += 1
+                    continue
+                _check_read_status(row)
+                payload = row if "sub_server_list" in row else _object(_unwrap(row))
+                members = _id_list(payload.get("sub_server_list"))
+            except GmtError:
+                skipped += 1
+                continue
+            # Merge repeated rows so a later record cannot hide a registered CN member.
+            result.setdefault(zone_id, set()).update(members)
+        return result, skipped
 
     def _check_members(self, members: tuple[int, ...]) -> None:
         if any(registered_region(self.assets, member) == "cn" for member in members):
             raise GmtError("战区子服列表含已登记国服，拒绝操作。")
 
     def read_process(self, zone: Zone) -> Process:
-        body = _unwrap(self._request("GET", "/get_season_process", params={"select_server": zone.server_str}))
-        if isinstance(body, list):
-            if len(body) != 1:
-                raise GmtError("GMT 未返回唯一战区赛季阶段。")
-            body = body[0]
-        body = _object(body)
-        _check_permissions(body)
-        _check_read_status(body)
-        if "hostNum" in body and _number(body["hostNum"]) != zone.zone_id:
-            raise GmtError("GMT 赛季阶段回执的战区与请求不一致。")
+        def context(field: str) -> str:
+            return _field(_PROCESS, field, zone.zone_id)
+
         try:
-            phase = SeasonPhase(_number(body.get("nowSeasonProcessId")))
+            body = _unwrap(self._request(*_PROCESS, params={"select_server": zone.server_str}))
+            field = "ret"
+            if isinstance(body, list):
+                if len(body) != 1:
+                    raise GmtError("GMT 未返回唯一战区赛季阶段。")
+                body = body[0]
+                field = "ret[]"
+            body = _object(body, context(field))
+            _check_permissions(body)
+            _check_read_status(body)
+            if (("hostNum" in body and _number(body["hostNum"], context=context("hostNum")) != zone.zone_id)
+                    or ("server_str" in body and _server_number(body["server_str"], context("server_str")) != zone.zone_id)):
+                raise GmtError("GMT 赛季阶段回执的战区与请求不一致。")
+            phase_id = _number(body.get("nowSeasonProcessId"), context=context("nowSeasonProcessId"))
+        except (GmtError, httpx.HTTPError) as exc:
+            reason = str(exc) if isinstance(exc, GmtError) else "GMT 阶段查询失败。"
+            raise GmtError(f"未找到海外战区 {zone.zone_id} 或战区未在线。{reason}") from None
+        try:
+            phase = SeasonPhase(phase_id)
         except ValueError:
             raise GmtError("GMT 返回了未知赛季阶段。") from None
-        return Process(phase, _process_time_seconds(body.get("nowProcessTime")),
-                       _process_time_seconds(body.get("nextProcessTime")))
-
-    def read_time(self, zone: Zone) -> SeasonTiming:
-        body = _object(_unwrap(self._request("GET", "/api/season/time", params={"select_server": zone.server_str})))
-        durations = sorted((key, _number(value, minimum=0)) for key, value in body.items()
-                           if re.fullmatch(r"[a-zA-Z0-9_]{1,48}Duration(?:Seconds)?", key)
-                           and type(value) in {int, str})
-        phase_durations = body.get("seasonProcessDuration")
-        if isinstance(phase_durations, list):
-            for index, entry in enumerate(phase_durations):
-                value = entry.get("duration") if isinstance(entry, dict) else entry
-                durations.append((f"seasonProcessDuration[{index}]", _number(value, minimum=0)))
-        return SeasonTiming(_unix_seconds(body.get("nextProcessTime")), tuple(durations))
+        return Process(phase, _process_time_seconds(body.get("nowProcessTime"), context("nowProcessTime")),
+                       _process_time_seconds(body.get("nextProcessTime"), context("nextProcessTime")))
 
     def read_scenarios(self, zone: Zone) -> tuple[int, tuple[int, ...]]:
-        rows = _array(_unwrap(self._request("POST", "/api/season/scenario", json={"serverList": [zone.server_str]})))
+        body = _unwrap(self._request(*_SCENARIO, json={"serverList": [zone.server_str]}))
+        rows = _array(body, _field(_SCENARIO, "data", zone.zone_id))
         if len(rows) != 1:
             raise GmtError("GMT 未返回唯一的战区开放剧本配置。")
-        row = _object(rows[0])
-        payload = _object(_unwrap(row))
-        if "server_str" not in row or _server_number(row["server_str"]) != zone.zone_id:
+        row = _object(rows[0], _field(_SCENARIO, "data[]", zone.zone_id))
+        field = "ret" if "ret" in row else "data"
+        payload = _object(_unwrap(row), _field(_SCENARIO, field, zone.zone_id))
+        server_field = _field(_SCENARIO, "server_str", zone.zone_id)
+        if "server_str" not in row or _server_number(row["server_str"], server_field) != zone.zone_id:
             raise GmtError("GMT 开放剧本回执缺少正确战区号。")
-        season = _number(row.get("season"), minimum=0)
+        season = _number(row.get("season"), minimum=0, context=_field(_SCENARIO, "season", zone.zone_id))
         if "scenarioIdList" not in payload:
             raise GmtError("GMT 开放剧本回执缺少 scenarioIdList。")
         scenarios = payload["scenarioIdList"]
-        return season, () if scenarios is None else _id_list(scenarios)
+        context = _field(_SCENARIO, "scenarioIdList", zone.zone_id)
+        return season, () if scenarios is None else _id_list(scenarios, context)
 
     def _validate_scenarios(self, zone: Zone, required: set[int]) -> None:
-        body = _unwrap(self._request("GET", "/api/season/scenario/list", params={"select_server": zone.server_str}))
+        body = _unwrap(self._request(*_SCENARIO_LIST, params={"select_server": zone.server_str}))
+        field = "data"
         if isinstance(body, dict):
-            body = body.get("scenarioList", body.get("scenarioIdList"))
-        allowed = {_number(item.get("scenarioId", item.get("id")) if isinstance(item, dict) else item)
-                   for item in _array(body)}
+            field = "scenarioList" if "scenarioList" in body else "scenarioIdList"
+            body = body.get(field)
+        context = _field(_SCENARIO_LIST, field, zone.zone_id)
+        allowed = {_number(item.get("scenarioId", item.get("id")) if isinstance(item, dict) else item,
+                           context=context + "[]") for item in _array(body, context)}
         if not required.issubset(allowed):
             raise GmtError("目标剧本不在 GMT 可选剧本白名单内。")
 
-    def read_matches(self, zone: Zone, scenario: int) -> tuple[MatchRow, ...]:
-        body = _unwrap(self._request("GET", "/gm_get_cross_zone_match_next_server_info",
-                                     params={"server_str": zone.server_str, "scenarioId": scenario}))
+    def read_matches(self, zone: Zone, scenario: int) -> tuple[MatchTarget, ...]:
+        body = _unwrap(self._request(*_MATCHES, params={"server_str": zone.server_str, "scenarioId": scenario}))
         rows = []
-        for item in _match_items(body):
-            row = _object(item)
-            if _number(row.get("scenarioId", scenario)) != scenario:
+        for item in _match_items(body, zone.zone_id):
+            row = _object(item, _field(_MATCHES, "ret[]", zone.zone_id))
+            if _number(row.get("scenarioId", scenario), context=_field(_MATCHES, "scenarioId", zone.zone_id)) != scenario:
                 raise GmtError("GMT 匹配回执的剧本与请求不一致。")
-            target = MatchTarget(_number(row.get("hostNum")), scenario)
-            limits = tuple((key, _number(row[key], minimum=0)) for key in ("playerNumLimit", "lostPlayerPriority")
-                           if row.get(key) is not None)
-            rows.append(MatchRow(target, limits))
-        if len({row.target for row in rows}) != len(rows):
+            host = _number(row.get("hostNum"), context=_field(_MATCHES, "hostNum", zone.zone_id))
+            rows.append(MatchTarget(host, scenario))
+        if len(set(rows)) != len(rows):
             raise GmtError("GMT 匹配回执包含重复的目标服。")
         return tuple(sorted(rows))
 
-    def _snapshot(self, request: SeasonRequest) -> tuple[Snapshot, SeasonRequest]:
+    def execute(self, request: SeasonRequest) -> str:
         if any(registered_region(self.assets, host) != "overseas" for host in request.match_hosts):
             raise GmtError("匹配目标服必须已在资产表登记为海外。")
-        zone = self.resolve_zone(request.target)
+        zone = self.resolve_zone(request.target, apply=request.mode in APPLY_MODES)
         process = self.read_process(zone)
-        if request.match_hosts:
-            _require_phase(process, SeasonPhase.MATCH)
+        if request.mode == QUERY_STATUS:
+            season, scenarios = self.read_scenarios(zone)
+            return (f"{zone.status(process.phase)}\n阶段开始：{_time_display(process.current)}"
+                    f"\n下阶段切换：{_time_display(process.next)}\n赛季：{season}\n开放剧本：{_display_list(scenarios)}")
+
+        _require_phase(process, request.required_phase)
+        if request.mode in PREVIEW_MODES:
+            return self._preview(zone, process, replace(request, target=zone.zone_id))
+        if not compare_digest(_signature(request), request.signature):
+            raise GmtError("GMT 预检签名不一致，战区或目标参数已变化，请重新发起。")
+        if request.mode == APPLY_MATCH:
+            return self._apply_match(zone, request.matches)
+        return self._apply_prep(zone, process, request)
+
+    def _preview(self, zone: Zone, process: Process, request: SeasonRequest) -> str:
+        receipt = {"zone_id": zone.zone_id, "source": zone.source, "phase": process.phase,
+                   "current_next_time": process.next, "current_scenarios": (), "current_matches": ()}
+        if request.scenarios is not None or request.auto_hosts:
+            _, opened = self.read_scenarios(zone)
+            receipt["current_scenarios"] = opened
             if request.auto_hosts:
-                _, opened = self.read_scenarios(zone)
                 if not opened:
                     raise GmtError(f"战区 {zone.zone_id} 尚未配置开放剧本，无法自动推导剧本号，请先配置开放剧本或明确指定剧本号。")
                 if len(opened) != 1:
                     raise GmtError(f"战区 {zone.zone_id} 配置了多个开放剧本（{_display_list(opened)}），"
                                    "请明确指定每个目标服对应的剧本号。")
                 request = request.bind_scenario(opened[0])
-            scenarios = {row.scenario for row in request.matches}
+                receipt["auto_scenario"] = opened[0]
+        scenarios = set(request.scenarios) if request.scenarios else {row.scenario for row in request.matches}
+        if scenarios:
             self._validate_scenarios(zone, scenarios)
-            matches = tuple(row for scenario in sorted(scenarios) for row in self.read_matches(zone, scenario))
-            return Snapshot(zone, process, matches=matches), request
-        if request.mode != QUERY_STATUS:
-            _require_phase(process, SeasonPhase.ACTIVE)
-        next_time = self.read_time(zone).next_process_time
-        if request.mode != QUERY_STATUS and next_time != process.next:
-            raise GmtError("GMT 两个接口的锁名额预告时间不一致，请重新发起预检。")
-        season, scenarios = self.read_scenarios(zone)
-        if request.scenarios is not None:
-            self._validate_scenarios(zone, set(request.scenarios))
-        return Snapshot(zone, process, next_time, scenarios, season), request
-
-    def execute(self, request: SeasonRequest) -> str:
-        auto = bool(request.auto_hosts)
-        snapshot, request = self._snapshot(request)
-        if request.mode == QUERY_STATUS:
-            extra_time = (f"\n赛季时间接口：{_time_display(snapshot.next_time)}"
-                          if snapshot.next_time is not None and snapshot.next_time != snapshot.process.next else "")
-            return f"{snapshot.status()}{extra_time}\n赛季：{snapshot.season}\n开放剧本：{_display_list(snapshot.scenarios)}"
-        signature = _signature(snapshot, request)
-        if request.mode in PREVIEW_MODES:
-            receipt = {"snapshot": asdict(snapshot), "signature": signature}
-            if auto:
-                receipt["auto_scenario"] = request.matches[0].scenario
-            return json.dumps(receipt, separators=(",", ":"))
-        if not compare_digest(signature, request.signature):
-            raise GmtError("GMT 预检后的战区或赛季状态已变化，请重新发起。")
-        # Check phase as close to the first write as possible, after all other reads.
-        if self.read_process(snapshot.zone) != snapshot.process:
-            raise GmtError("GMT 复验时阶段或时间已变化，请重新发起。")
         if request.matches:
-            return self._apply_match(snapshot.zone, request.matches)
-        return self._apply_prep(snapshot, request)
+            receipt["current_matches"] = [asdict(row) for scenario in sorted(scenarios)
+                                          for row in self.read_matches(zone, scenario)]
+        receipt["signature"] = _signature(request)
+        return json.dumps(receipt, separators=(",", ":"))
 
-    def _apply_prep(self, snapshot: Snapshot, request: SeasonRequest) -> str:
-        zone = snapshot.zone
-        change_scenarios, change_time = _requested_changes(snapshot, request)
+    def _apply_prep(self, zone: Zone, process: Process, request: SeasonRequest) -> str:
         confirmed = []
-        if change_scenarios:
-            scenarios = request.scenarios
+        scenarios = request.scenarios
+        if scenarios is not None:
             _write_and_verify("开放剧本", confirmed, lambda: self._set_scenarios(zone, scenarios),
-                              lambda: self.read_scenarios(zone) == (snapshot.season, scenarios))
+                              lambda: self.read_scenarios(zone)[1] == scenarios)
             confirmed.append(f"开放剧本已生效（回读确认）：{_display_list(scenarios)}。")
-        if change_time:
-            if confirmed:
-                try:
-                    timing = self.read_time(zone)
-                    if timing.next_process_time != snapshot.next_time or self.read_process(zone) != snapshot.process:
-                        raise GmtError("阶段或时间已漂移。")
-                except Exception:
-                    raise GmtError(f"{confirmed[0]} 锁名额预告时间未提交，提交前复验未通过。") from None
-            seconds = start_time_seconds(request.start_time)
+        seconds = start_time_seconds(request.start_time) if request.start_time is not None else None
+        if seconds is not None and seconds != process.next:
             _write_and_verify("锁名额预告时间", confirmed, lambda: self._set_time(zone, request.start_time),
-                              lambda: self._verify_time(zone, seconds))
+                              lambda: self.read_process(zone).next == seconds)
             confirmed.append(f"锁名额预告时间已生效（回读确认）：{_time_display(seconds)}。")
         return f"战区 {zone.zone_id}\n" + ("\n".join(confirmed) if confirmed else "当前配置无需修改。")
-
-    def _verify_time(self, zone: Zone, seconds: int) -> bool:
-        next_time = self.read_time(zone).next_process_time
-        process = self.read_process(zone)
-        return next_time == process.next == seconds
 
     def _set_scenarios(self, zone: Zone, scenarios: tuple[int, ...]) -> None:
         body = self._request("POST", "/api/season/scenario/set", write=True, files={
             "select_server": (None, zone.server_str), "nextServerScenarioIdList": (None, ",".join(map(str, scenarios))),
         })
         _require_write_success(body)
-        inner = body.get("ret")
-        if isinstance(inner, dict) and ("code" in inner or "result" in inner):
-            _require_write_success(inner)
+        if "ret" in body:
+            _require_write_success(body["ret"])
 
     def _set_time(self, zone: Zone, start_time: str) -> None:
         body = self._request("GET", "/set_season_settle_start", write=True, params={"select_server": zone.server_str, "startTime": start_time})
@@ -684,29 +635,29 @@ class GmtSeasonClient:
 
         def verify() -> bool:
             for scenario in sorted({row.scenario for row in matches}):
-                readback.extend(row.target for row in self.read_matches(zone, scenario))
+                readback.extend(self.read_matches(zone, scenario))
             return set(readback) == set(matches)
 
         _write_and_verify("匹配下赛季服务器", [], submit, verify)
         return f"战区 {zone.zone_id}\n匹配已生效（回读确认）：{_display_matches(tuple(readback))}。"
 
 
-def _match_items(body: Any) -> list:
+def _match_items(body: Any, zone_id: int, field: str = "ret") -> list:
     if body is None or body == "":
         return []
     if isinstance(body, list):
         return body
-    body = _object(body)
+    body = _object(body, _field(_MATCHES, field, zone_id))
     if not body or body == {"msg": "SUCCESS"}:
         return []
     if "hostNum" in body:
         return [body]
     for key in ("nextServerInfoList", "nextServerInfo", "nextServerList", "serverList", "matchNextServerInfo", "list"):
         if key in body:
-            return _match_items(body[key])
+            return _match_items(body[key], zone_id, key)
     # Some GM versions return a mapping keyed by host number.
     if all(re.fullmatch(r"[0-9]{1,8}", key) for key in body):
-        return [{"hostNum": key, **_object(value)} for key, value in body.items()]
+        return [{"hostNum": key, **_object(value, _field(_MATCHES, field, zone_id))} for key, value in body.items()]
     raise GmtError("GMT 匹配回读结构无法识别。")
 
 

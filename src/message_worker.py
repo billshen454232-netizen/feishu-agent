@@ -857,7 +857,8 @@ class MessageJobProcessor:
                     args.extend((str(row.host), str(row.scenario)))
             else:
                 title = "修改战区赛季前置配置"
-                args = [APPLY_PREP, *step.args[1:]]
+                scenarios = ",".join(map(str, resolved.scenarios)) if resolved.scenarios else "none"
+                args = [APPLY_PREP, str(resolved.target), resolved.start_time or "none", scenarios]
             write = MuliuPlan(title, [MuliuStep(
                 GMT_SEASON_PATH, [*args, resolved.signature], "按预检结果提交并回读",
             )], route_scope="overseas")
