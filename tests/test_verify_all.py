@@ -139,7 +139,12 @@ def test_d6_reference_is_narrow_and_read_only(tmp_path):
     before, after = json.loads(raw), json.loads(reference.read_bytes())
     assert path.read_bytes() == raw
     if reference != path:
-        assert after['checks'][:-2] == before['checks']
+        for actual, original in zip(after['checks'][:-2], before['checks'], strict=True):
+            if actual['id'] in {f'folding_index_contract.{mode}.ownership' for mode in ('static', 'active', 'empty')}:
+                for key in ('expected', 'actual'):
+                    assert actual[key]['contracts'] == original[key]['contracts'] + 5
+                    actual[key]['contracts'] -= 5
+            assert actual == original
         assert [row['id'] for row in after['checks'][-2:]] == ['repo_hygiene.verify_all.entry',
                                                                'repo_hygiene.verify_all.credentials']
         assert after['summary']['passed'] == before['summary']['passed'] + 2

@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from .config import MuliuConfig
+from .gmt_season import GMT_SEASON_PATH
 from .gmt_server_tab import GMT_TAB_PATH
 from .muliu_plan import MuliuPlan, MuliuStep
 
@@ -460,6 +461,8 @@ class MuliuExecutor:
         completed_steps: list[MuliuStepResult] | None = None,
     ) -> MuliuExecutionResult:
         worker_steps = worker_steps or {}
+        if any(step.path == GMT_SEASON_PATH for step in plan.steps):
+            raise MuliuExecutionError("GMT 战区赛季操作需要海外分区 Worker")
         if any(step.path == GMT_TAB_PATH and number not in worker_steps
                for number, step in enumerate(plan.steps, start=1)):
             raise MuliuExecutionError("GMT 页签操作需要分区 Worker")

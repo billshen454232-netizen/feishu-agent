@@ -27,7 +27,8 @@ from .operation_message import mask_sensitive_operation_data
 from .muliu_routing import MuliuPlanRouteResolver, MuliuRouteSnapshot, MuliuRoutingError
 from .server_manager import ROUTE_API, ROUTES, ServerManagerClient, ServerManagerStepRunner, translate
 from .baye_check import BayeCheckCoordinator, BayeCheckError, BayeCheckSubmitUnknown
-from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
+from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
+from .gmt_season import GMT_SEASON_PATH, GmtSeasonClient, SeasonRequest, is_gmt_season_apply
 from .gmt_server_tab import GMT_TAB_PATH, GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
 from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope, list_weekly_gvg
 from .worker_protocol import serialize_execution_result
@@ -276,6 +277,7 @@ class MuliuWorker:
         route_resolver: MuliuPlanRouteResolver,
         call_contracts: Any | None = None,
         baye_checks: Optional[BayeCheckCoordinator] = None,
+        *, gmt_transport: httpx.BaseTransport | None = None,
     ) -> None:
         if config.runtime.role != "worker":
             raise ValueError("MuliuWorker 只能在 runtime.role=worker 时运行")
@@ -290,6 +292,7 @@ class MuliuWorker:
         self._sm_clients: dict[str, ServerManagerClient] = {}
         self._sm_inventory: dict[str, tuple[float, set[str]]] = {}
         self._gmt_clients: dict[str, GmtClient] = {}
+        self._gmt_transport = gmt_transport
 
     async def run_forever(self) -> None:
         logger.warning(
@@ -378,7 +381,10 @@ class MuliuWorker:
             if any(step.path == GMT_TAB_PATH and backend != BACKEND_GMT_TAB
                    for step, backend in zip(plan.steps, backends)):
                 raise MuliuPlanError("GMT 页签缺少受控 Worker 后端")
-            # GVG and Baye plans are independently enforced as single-step by the resolver.
+            if any((step.path == GMT_SEASON_PATH) != (backend == BACKEND_GMT_SEASON)
+                   for step, backend in zip(plan.steps, backends)):
+                raise MuliuPlanError("GMT 战区赛季缺少受控 Worker 后端")
+            # Dedicated backends are independently validated by the resolver.
             routed_config = (muliu_config_for_route(self._config.muliu, local_snapshot.region, local_snapshot.identifier)
                              if "" in backends or BACKEND_BAYE_CHECK in backends else None)
         except (ConfigError, MuliuPlanError, MuliuRoutingError, ValueError) as exc:
@@ -402,7 +408,9 @@ class MuliuWorker:
             return
 
         try:
-            if backends in ([BACKEND_GVG_QUERY], [BACKEND_GVG_CHANGE]):
+            if backends == [BACKEND_GMT_SEASON]:
+                result = await asyncio.to_thread(self._execute_gmt_season, plan, local_snapshot.region, lost)
+            elif backends in ([BACKEND_GVG_QUERY], [BACKEND_GVG_CHANGE]):
                 result = await asyncio.to_thread(self._execute_gvg, plan, job.message_id)
             else:
                 api_steps, api_runner = (await self._api_route(plan, job, local_snapshot.region)
@@ -454,22 +462,52 @@ class MuliuWorker:
         if not accepted:
             logger.error("gateway no longer accepts result message_id=%s", job.message_id)
 
+    def _gmt_session(self, region: str) -> tuple[GmtClient, str, str]:
+        origin = self._config.gmt_origins.get(region)
+        route = self._config.muliu.routes.get(region)
+        if not origin or route is None or not route.enabled:
+            raise GmtError(f"Worker 尚未配置该服的 GMT，请检查 gmt.origins.{region} 和对应运维账号。")
+        if region not in self._gmt_clients:
+            self._gmt_clients[region] = GmtClient(httpx.Client(
+                base_url=origin, timeout=15, follow_redirects=False, transport=self._gmt_transport,
+                headers={"X-Requested-With": "XMLHttpRequest", "Origin": origin, "Referer": origin + GMT_PAGE},
+            ))
+        return self._gmt_clients[region], route.username, route.password
+
+    def _execute_gmt_season(self, plan: Any, region: str, lost: threading.Event) -> MuliuExecutionResult:
+        step = plan.steps[0]
+        try:
+            if region != "overseas" or plan.route_scope != "overseas" or len(plan.steps) != 1:
+                raise GmtError("GMT 战区赛季只允许在海外分区单步执行。")
+            request = SeasonRequest.from_args(step.args)
+            gmt, username, password = self._gmt_session(region)
+            season = GmtSeasonClient(gmt, self._route_resolver.assets(), can_write=lambda: not lost.is_set())
+            season.ensure_session(username, password)
+            log = season.execute(request)
+        except GmtResultUnknown as exc:
+            if is_gmt_season_apply(step):
+                return MuliuExecutionResult(summary=plan.summary, step_results=[], result_unknown_reason=str(exc))
+            return MuliuExecutionResult(summary=plan.summary, step_results=[], failed_step_number=1, failure_reason=str(exc))
+        except GmtError as exc:
+            return MuliuExecutionResult(summary=plan.summary, step_results=[], failed_step_number=1, failure_reason=str(exc))
+        except Exception as exc:
+            # Write and readback exceptions are already classified by the protocol client.
+            # Keep exception text, URLs, HTTP data and credentials out of logs and replies.
+            logger.warning("GMT season preflight failed (%s)", type(exc).__name__)
+            return MuliuExecutionResult(summary=plan.summary, step_results=[], failed_step_number=1,
+                                        failure_reason="GMT 赛季提交前读取失败，未提交修改。")
+        return MuliuExecutionResult(summary=plan.summary, step_results=[MuliuStepResult(
+            step_number=1, description=step.description, path=step.path, args=list(step.args), succeeded=True, log=log,
+        )])
+
     def _execute_gmt_tab(self, step: MuliuStep, region: str) -> str:
         mode = step.args[0] if step.args else ""
         if len(step.args) != {"query": 2, "preview": 4, "apply": 5}.get(mode):
             raise MuliuExecutionError("GMT 页签调用参数不符合合同。")
         host = step.args[1]
         try:
-            origin = self._config.gmt_origins.get(region)
-            route = self._config.muliu.routes.get(region)
-            if not origin or route is None or not route.enabled:
-                raise GmtError(f"Worker 尚未配置该服的 GMT，请检查 gmt.origins.{region} 和对应运维账号。")
-            if region not in self._gmt_clients:
-                self._gmt_clients[region] = GmtClient(httpx.Client(base_url=origin, timeout=15, follow_redirects=False, headers={
-                    "X-Requested-With": "XMLHttpRequest", "Origin": origin, "Referer": origin + GMT_PAGE,
-                }))
-            gmt = self._gmt_clients[region]
-            gmt.ensure_session(route.username, route.password)
+            gmt, username, password = self._gmt_session(region)
+            gmt.ensure_session(username, password)
             snapshot = gmt.read_tab(int(host))
             if mode == "query":
                 name = " ".join(mask_sensitive_operation_data(snapshot.name).split())[:200]

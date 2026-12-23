@@ -130,6 +130,14 @@ def safe_read(contract, mode):
         return name in {'single-server-patch-list-check', 'two-server-patch-list-compare'} and args[-1:] == ['-ck']
     if mode == 'S':
         return (name, args[0]) in {('query-gmt-server-tab', 'query'), ('preview-gmt-server-tab', 'preview')}
+    if mode == 'T':
+        return contract.get('backend') == 'gmt_season' and contract.get('route_scopes') == ['overseas'] and (
+            (name, args[0]) in {
+                ('query-overseas-season-status', 'query-status'),
+                ('preview-overseas-season-prep', 'preview-prep'),
+                ('preview-overseas-season-match', 'preview-match'),
+            }
+        )
     if mode == 'R':
         if name.startswith('list-'):
             return args[0] == 'list'

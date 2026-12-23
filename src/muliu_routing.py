@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .muliu_plan import MuliuPlan
-from .muliu_script_catalog import BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, MuliuCallContracts
+from .gmt_season import SeasonRequest, registered_region
+from .muliu_script_catalog import BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, MuliuCallContracts
 from .environment_snapshot import EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .gvg_topology import GVG_TOPOLOGY_PATH
@@ -76,6 +77,16 @@ class MuliuPlanRouteResolver:
                     raise ValueError("GVG 拓扑与路由不一致")
                 return MuliuRouteSnapshot.from_region(region)
             backends = {self._call_contracts.backend_for(step) for step in plan.steps}
+            if BACKEND_GMT_SEASON in backends:
+                if plan.route_scope != "overseas" or len(plan.steps) != 1:
+                    raise ValueError("GMT 战区赛季操作必须单步指定海外路由")
+                request = SeasonRequest.from_args(plan.steps[0].args)
+                assets = self.assets()
+                if registered_region(assets, request.target) == "cn":
+                    raise MuliuRoutingError("目标服登记为国服，拒绝跨区操作。", cross_region=True)
+                if any(registered_region(assets, target.host) != "overseas" for target in request.matches):
+                    raise ValueError("匹配目标服必须已在资产表登记为海外")
+                return MuliuRouteSnapshot.from_region("overseas")
             if backends & {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:
                 if len(plan.steps) != 1:
                     raise ValueError("GVG 配置操作必须单独发起")

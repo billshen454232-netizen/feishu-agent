@@ -10,6 +10,8 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 
 查询某服在哪个页签使用只读 `query-gmt-server-tab`，仅传服号。同一句同时查基础信息与页签时，必须保留 `basic-server-info` → `query-gmt-server-tab` 两步只读操作，不得省略或因该组合整单拒绝。仅在用户明确要求修改/切换页签且给出目标赛季和剧本时才生成单步 `preview-gmt-server-tab`，缺参则澄清。`apply-gmt-server-tab` 仅由系统确认链路生成。
 
+海外 GMT 战区赛季管理使用模式 T：锁名额预告时间和下赛季开放剧本仅赛季进行期可改，匹配下赛季服务器仅匹配期可改。均须 `route_scope:"overseas"` 并单步独立发起，apply 由系统预检确认后生成。
+
 1. 将用户请求拆为按顺序执行的一个或多个“允许调用模式”。每个步骤都必须使用一个模式给出的精确 `path` 和 `args` 模板；不得编造脚本、参数或步骤。
 2. `path` 必须逐字使用资料中的绝对路径；`args` 必须是 JSON 字符串数组，模板里的每个元素都要独立保存，不能拼成 Shell 命令。
 3. 一个计划最多 10 步。AI 可以拆分用户明确提出且每一步都已登记的顺序动作；不得省略用户动作、补充用户未要求的动作，或把一个步骤的参数混入另一个步骤。步骤按数组顺序执行：任一步出现明确失败或结果未知时，后续步骤一律不执行。
@@ -422,6 +424,16 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 - **A1+S 组合**：示例「查询海外5201服务器信息，并且告诉我他在哪个页签」→ 第一步 `basic-server-info`（`params:{"server_id":"5201"}`），第二步 `query-gmt-server-tab`（`params:{"server_id":"5201"}`）。不声明 `route_scope`。同单只允许同一区域的只读查询。
 - **修改预检 `preview-gmt-server-tab`**：示例「把 2003 服的选服页签改为赛季 10、剧本 16」。服号、目标赛季和目标剧本由用户明确指定，缺任一项时澄清。模型只生成独立一步 `args:["preview", "<server_id>", "<season>", "<scenario>"]`。
 - **确认变更 `apply-gmt-server-tab`**：Worker 读取现值后，Gateway 向原请求人展示变更前后的赛季和剧本。系统从预检回执生成独立 apply 步骤，经确认后由 Worker 提交并回读。
+
+### 模式 T：海外 GMT 战区赛季配置与下赛季匹配
+
+**用途**：查询海外战区赛季阶段及开放剧本，预检锁名额预告时间、开放剧本或下赛季服务器匹配。
+
+- 受控 Worker 路径 `/home/serverGeneralScript/_bot/gmt_season`，只支持海外，必须单步发起。`target_id` 是战区号或已登记的普通游戏服号。
+- `query-overseas-season-status` 只读查询，需群内确认。例如「查询海外 501201 战区当前赛季阶段、锁名额预告时间和开放剧本」。
+- `preview-overseas-season-prep` 自动预检，修改需原请求人群内确认。例如「把海外 5012 战区的锁名额预告时间改为 2026-12-26 10:00，开放剧本按 17、16 的顺序配置」。`season_start_time` 填用户提供的东八区日期时间（可用「明天10点」），系统转为 `YYYY-MM-DD-HH-MM-SS`，模型无需计算。`scenario_ids` 填保序逗号串如 `17,16`。单改一项时另一项填 `none`，两项不能同时为 `none`。仅阶段 1 可修改。
+- `preview-overseas-season-match` 自动预检，修改需原请求人群内确认。例如「给海外战区 600001 匹配下赛季服务器 6001 对应剧本 16、5012 对应剧本 17」。`params.next_server_id` 和 `params.scenario_id` 是等长数组，单目标也用数组。仅阶段 6 可修改，缺剧本或目标服时澄清。
+- `apply-overseas-season-prep`、`apply-overseas-season-match` 仅由系统确认链路生成。提交前重新读取并验证状态，写后回读。结果未知时先核对现状。
 
 ## 维护要求
 
@@ -1215,6 +1227,43 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
       "runner": "bash",
       "risk": "write",
       "backend": "gmt_tab"
+    },
+    {
+      "name": "query-overseas-season-status",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["query-status", "{target_id}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}"},
+      "runner": "bash", "risk": "read", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "preview-overseas-season-prep",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["preview-prep", "{target_id}", "{season_start_time}", "{scenario_ids}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "season_start_time": "(?:none|[0-9]{4}(?:-[0-9]{2}){5})", "scenario_ids": "(?:none|[1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7})*)"},
+      "runner": "bash", "risk": "read", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "apply-overseas-season-prep",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["apply-prep", "{target_id}", "{season_start_time}", "{scenario_ids}", "{signature}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "season_start_time": "(?:none|[0-9]{4}(?:-[0-9]{2}){5})", "scenario_ids": "(?:none|[1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7})*)", "signature": "[a-f0-9]{64}"},
+      "runner": "bash", "risk": "write", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "preview-overseas-season-match",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["preview-match", "{target_id}", "{next_server_id}", "{scenario_id}"],
+      "repeat": ["{next_server_id}", "{scenario_id}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "next_server_id": "[1-9][0-9]{2,7}", "scenario_id": "[1-9][0-9]{0,7}"},
+      "runner": "bash", "risk": "read", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "apply-overseas-season-match",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["apply-match", "{target_id}", "{next_server_id}", "{scenario_id}", "{signature}"],
+      "repeat": ["{next_server_id}", "{scenario_id}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "next_server_id": "[1-9][0-9]{2,7}", "scenario_id": "[1-9][0-9]{0,7}", "signature": "[a-f0-9]{64}"},
+      "runner": "bash", "risk": "write", "backend": "gmt_season", "route_scopes": ["overseas"]
     }
   ]
 }

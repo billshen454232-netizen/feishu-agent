@@ -19,6 +19,8 @@ _VARIABLE_LABELS = {
     "patch_recovery_mode": "备份或恢复方式", "field": "配置字段", "table": "配置表", "table2": "第二张配置表",
     "value": "设置值", "scope": "环境范围", "operation": "操作类型", "preview_mode": "预检类型",
     "change_id": "变更单号", "signature": "确认凭据",
+    "target_id": "战区号或普通服号", "next_server_id": "目标下赛季服号", "scenario_id": "目标剧本",
+    "season_start_time": "锁名额预告时间（东八区）", "scenario_ids": "开放剧本（按顺序）",
 }
 _LITERAL_LABELS = {
     "--formal-open-time": "正式开服时间", "--also": "追加来源服", "--backup": "备份原配置", "yes": "是",
@@ -100,11 +102,16 @@ _DISPLAY = {
     "query-gmt-server-tab": ("S", "查询 GMT 选服页签", r"在哪个页签"),
     "preview-gmt-server-tab": ("S", "预检 GMT 选服页签修改", r"改为"),
     "apply-gmt-server-tab": ("S", "应用 GMT 选服页签修改", ""),
+    "query-overseas-season-status": ("T", "查询海外 GMT 战区赛季状态", r"查询海外"),
+    "preview-overseas-season-prep": ("T", "预检海外战区赛季前置配置", r"把海外"),
+    "apply-overseas-season-prep": ("T", "应用海外战区赛季前置配置", ""),
+    "preview-overseas-season-match": ("T", "预检海外战区下赛季匹配", r"给海外战区"),
+    "apply-overseas-season-match": ("T", "应用海外战区下赛季匹配", ""),
 }
 _CATEGORY = {
     **dict.fromkeys(("A", "G", "I", "Q"), "查询诊断"),
     **dict.fromkeys(("B", "C", "D", "J", "K"), "启停清档"),
-    **dict.fromkeys(("E", "F", "M", "S"), "配置与时间"),
+    **dict.fromkeys(("E", "F", "M", "S", "T"), "配置与时间"),
     **dict.fromkeys(("L", "N", "N2"), "合服管理"),
     **dict.fromkeys(("H", "O", "R"), "GVG与热更"),
 }
@@ -191,6 +198,10 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
             examples = ["查询海外集群 4 当前时间", "查海外 DEV GVG 时间", "海外 GVG 4 当前时间"]
         if name == "query-gmt-server-tab":
             summary = "按服号只读查询 GMT 当前赛季和剧本，支持与同区基础信息同单查询，需群内确认。"
+        elif name == "query-overseas-season-status":
+            summary = "只读查询需群内确认。"
+        elif mode == "T" and name.startswith("preview-"):
+            summary = "自动预检，修改需群内确认。"
         elif name.startswith("apply-"):
             summary = f"{title}，由系统根据群内确认结果生成。"
         elif summary == title:

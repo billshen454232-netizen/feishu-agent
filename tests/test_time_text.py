@@ -38,6 +38,8 @@ def test_equivalent_texts_convert_to_same_beijing_timestamp(text):
     ("2026.11.7 10点半", "2026-11-07 10:30"),
     ("2026年11月7日10点15分", "2026-11-07 10:15"),
     ("2026-10-28T10:00", "2026-10-28 10:00"),
+    ("明天10点", "2026-11-04 10:00"),
+    ("后天10点", "2026-11-05 10:00"),
 ])
 def test_periods_halves_and_minutes(text, expected):
     assert parse_time_text(text, now=NOW).display == expected + " 北京时间"
@@ -46,7 +48,7 @@ def test_periods_halves_and_minutes(text, expected):
 @pytest.mark.parametrize("text", [
     "2026.11.4号",          # 没有具体时刻：不猜 00:00
     "2026-10-27",
-    "明天10点",             # 相对日期：交给 AI 澄清
+    "明天",                # 相对日期也必须给出时刻
     "2026-02-30 10:00",     # 不存在的日期
     "2026-11-07 25:00",
     "2026-11-07 10:00 左右",

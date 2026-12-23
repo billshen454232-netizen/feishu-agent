@@ -44,6 +44,12 @@ def d6_reference(source, scratch):
     for group in (data['summary'], data['by_dimension']['repo_hygiene']):
         group['total'] += 2
         group['passed'] += 2
+    # The signed-off snapshot predates the five mode T contracts. Keep all other
+    # ownership invariants and the exact count check against this known baseline.
+    for row in data['checks']:
+        if row['id'] in {f'folding_index_contract.{mode}.ownership' for mode in ('static', 'active', 'empty')}:
+            for key in ('expected', 'actual'):
+                row[key]['contracts'] += 5
     path = scratch / source.name
     path.write_text(json.dumps(data), encoding='utf-8')
     return path

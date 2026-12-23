@@ -32,6 +32,21 @@ class GmtResultUnknown(GmtError):
     pass
 
 
+class GmtCsrfMissingError(GmtError):
+    """The requested HTML page is missing a CSRF meta tag."""
+
+
+class GmtPermissionError(GmtError):
+    """GMT returned a login or permission notice."""
+
+
+def gmt_permission_text(text: object) -> bool:
+    return isinstance(text, str) and bool(re.search(
+        r"无权限|没有权限|权限不足|未登录|请先登录|登录失败|登录未成功|permission denied|access denied|unauthorized|forbidden"
+        r"|login required|/api/login|action\s*=\s*['\"]/login", text, re.I,
+    ))
+
+
 def parse_preview(log: str, requested: list[str]) -> dict:
     try:
         preview = json.loads(log)
@@ -96,13 +111,18 @@ class GmtClient:
         if not isinstance(data, dict) or data.get("code") != 0:
             raise GmtError("GMT 登录未成功。")
 
-    def load_csrf(self) -> str:
-        response = self.http.get(PAGE, follow_redirects=False)
+    def csrf_headers(self) -> dict[str, str]:
+        return {"X-CSRFToken": self._csrf}
+
+    def load_csrf(self, page_path: str = PAGE) -> str:
+        response = self.http.get(page_path, follow_redirects=False)
         response.raise_for_status()
         page = ListPage()
         page.feed(response.text)
         if not page.csrf:
-            raise GmtError("GMT 选服列表页缺少提交校验字段。")
+            if gmt_permission_text(response.text):
+                raise GmtPermissionError("GMT 页面要求登录或缺少访问权限。")
+            raise GmtCsrfMissingError("GMT 选服列表页缺少提交校验字段。")
         self._csrf = page.csrf
         return page.csrf
 
@@ -128,10 +148,10 @@ class GmtClient:
         except (ValueError, KeyError, TypeError) as exc:
             raise GmtError(f"无法读取 {host_num} 服的 GMT 页签记录。") from exc
 
-    def ensure_session(self, username: str, password: str) -> None:
+    def ensure_session(self, username: str, password: str, *, page_path: str = PAGE) -> None:
         if self._csrf:
             try:
-                self.load_csrf()
+                self.load_csrf(page_path)
                 return
             except httpx.HTTPStatusError as exc:
                 # The GMT proxy may advertise an absolute HTTP redirect for an expired session.
@@ -144,7 +164,7 @@ class GmtClient:
             self.http.cookies.clear()
             self._csrf = ""
         self.login(username, password)
-        self.load_csrf()
+        self.load_csrf(page_path)
 
     def signature(self, snapshot: ServerTab, season: int, scenario: int) -> str:
         values = [str(self.http.base_url), asdict(snapshot), season, scenario]

@@ -54,6 +54,7 @@ from .qa_library import (
 )
 from .duty_queries import DutyQueries
 from .event_handler import FeishuEventHandler
+from .gmt_season import is_gmt_season_preview
 from .gmt_server_tab import GMT_TAB_PATH
 from .gvg_connection import GVG_CHANGE_PREVIEWS, GVG_QUERY_PATH
 from .gvg_topology import GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH
@@ -956,6 +957,9 @@ def _add_gateway_worker_routes(
         )
         if pending_job is None:
             raise HTTPException(status_code=404, detail="worker lease not found")
+        if result.succeeded and is_gmt_season_preview(plan):
+            await job_processor.present_gmt_season_preview(pending_job, plan, result.step_results[0].log)
+            return {"status": "accepted"}
         if (result.succeeded and len(plan.steps) == 1 and plan.steps[0].path == GMT_TAB_PATH
                 and plan.steps[0].args[0] == "preview"):
             await job_processor.present_gmt_preview(pending_job, plan, result.step_results[0].log)

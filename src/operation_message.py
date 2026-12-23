@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .gmt_season import is_gmt_season_apply
 from .muliu_executor import MuliuExecutionResult, MuliuStepResult
 from .muliu_plan import MuliuPlan
 
@@ -59,6 +60,11 @@ _EXECUTION_WRAPPER_PREFIXES = (
 )
 
 
+def _display_arguments(step) -> str:
+    args = [*step.args[:-1], "[已隐藏]"] if is_gmt_season_apply(step) else step.args
+    return " ".join(args) if args else "（无）"
+
+
 def format_plan_for_confirmation(plan: MuliuPlan, confirmation_text: str) -> str:
     """Format the legacy text confirmation instruction.
 
@@ -73,7 +79,7 @@ def format_plan_for_confirmation(plan: MuliuPlan, confirmation_text: str) -> str
         lines.extend([
             "{}/{} {}".format(step_number, len(plan.steps), step.description),
             "脚本：{}".format(_display_script_path(step.path)),
-            "参数：{}".format(" ".join(step.args) if step.args else "（无）"),
+            "参数：{}".format(_display_arguments(step)),
             "",
         ])
     lines.extend([
@@ -128,7 +134,7 @@ def build_plan_confirmation_card(
                     len(plan.steps),
                     step.description,
                     _display_script_path(step.path),
-                    " ".join(step.args) if step.args else "（无）",
+                    _display_arguments(step),
                 ),
             },
         })
@@ -443,7 +449,7 @@ def format_execution_result(
 
     for result_index, (step, log) in enumerate(zip(result.step_results, logs), start=1):
         status = "✅" if step.succeeded else "❌"
-        args = " ".join(step.args) if step.args else "（无）"
+        args = _display_arguments(step)
         lines.extend([
             "{}/{} {} {}".format(result_index, total_steps, status, step.description),
             "脚本：{}".format(_display_script_path(step.path)),

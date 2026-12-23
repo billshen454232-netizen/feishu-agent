@@ -170,6 +170,26 @@ def test_gmt_query_requires_standard_confirmation(sandbox, host, region, combine
     assert [c['status'] for c in result['checks']] == ['pass'] * 5
 
 
+@pytest.mark.parametrize(('args', 'label'), [
+    (('query-status', '501201'), '只读查询需群内确认'),
+    (('preview-prep', '5012', '明天10点', 'none'), '自动预检，修改需群内确认'),
+    (('preview-match', '600001', '6001', '16', '5012', '17'), '自动预检，修改需群内确认'),
+    (('apply-prep', '5012', 'none', '16', 'a' * 64), None),
+    (('apply-match', '600001', '6001', '16', 'a' * 64), None),
+])
+def test_season_mode_confirmation_policies(sandbox, args, label):
+    client, answer, _ = sandbox
+    answer.return_value = json.dumps(dict(kind='operation', summary='测试', route_scope='overseas',
+                                          steps=[step('_bot/gmt_season', *args)]))
+    result = client.post(URL, json={'text': '海外战区赛季配置'}, headers=_headers('viewer')).json()
+    assert 'a' * 64 not in str(result)
+    if label:
+        assert result['kind'] == 'operation' and result['execution_mode_label'] == label
+        assert result['route']['region'] == 'overseas'
+    else:
+        assert result['kind'] == 'error'
+
+
 def test_gmt_preview_and_direct_apply_have_distinct_policies(sandbox):
     preview = run(sandbox, 'operation', [step('_bot/gmt_server_tab', 'preview', '5201', '10', '16')])
     assert preview['execution_mode_label'] == '自动预检，修改需群内确认'

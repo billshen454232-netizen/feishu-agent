@@ -106,6 +106,7 @@ _ALIASES = {
     'M': '发布模式 gm面板 外部体验', 'N': '合服 并服 合到 合并到', 'N2': '合服工具 合服进程',
     'O': '阈值 热更 免重启 门槛 名额 hotfix', 'Q': '霸业 选服 开服配置检查',
     'R': 'gvg weekly dev qa 中心服 中心号 拓扑 关联服 overseas_devgvg nslg_gvgzonenum 连接配置', 'S': 'gmt 页签 在哪个页签 gmt页签 选服页签',
+    'T': '锁名额 开放剧本 赛季阶段 下赛季服务器 匹配期 战区赛季 下赛季匹配',
 }
 _CENTER = re.compile(r'中心[服号]\s*4(?!\d)|(?<!\d)(?:2022|2026|2028)(?!\d)')
 _GMT_TAB_MENTION = re.compile(r'页签|(?<![a-z])gmt(?![a-z])', re.I)
@@ -113,8 +114,11 @@ _BASIC_INFO_MENTION = re.compile(r'基础信息|(?:服务器?|服)\s*(?:的\s*)?
 _GMT_TAB_CHANGE = re.compile(r'(?:修改|更改|切换|调整|更换|设置).{0,16}页签|页签.{0,8}(?:改|切换|调整|设为|换到)|(?:改|切换|调整|设为)(?:到|为|成)?\s*赛季')
 
 
+_GMT_SEASON_MENTION = re.compile(r'锁名额|开放剧本|战区赛季|匹配期|下赛季.{0,12}(?:服|匹配)|战区.{0,24}赛季阶段')
+
+
 def mentions_gmt_tab(text: str) -> bool:
-    return bool(_GMT_TAB_MENTION.search(text))
+    return bool(_GMT_TAB_MENTION.search(text)) and ("页签" in text or not _GMT_SEASON_MENTION.search(text))
 
 
 def requests_basic_info_and_gmt_tab(text: str) -> bool:
@@ -183,6 +187,8 @@ def _select(scores: dict[str, float], query: str, top_k: int) -> set[str]:
     ranked = sorted((key for key in scores if scores[key]), key=scores.get, reverse=True)
     chosen = ranked[:max(1, min(6, top_k))]
     required = []
+    if 'T' in scores and _GMT_SEASON_MENTION.search(query):
+        required.append('T')
     if requests_basic_info_and_gmt_tab(query):
         required.extend(('A', 'S'))
     elif 'S' in scores and mentions_gmt_tab(query) and not any(

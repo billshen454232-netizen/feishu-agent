@@ -9,9 +9,11 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
 from .ai_client import generate_with_provenance
+from .gmt_season import TIME_FORMAT, is_gmt_season_apply
 from .asset_grounding import AssetGrounding
 from .planner_lookup import LOOKUP_RULE, lookup_object, run_lookup
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
@@ -26,7 +28,7 @@ from .muliu_script_catalog import (
 from .muliu_catalog_index import (
     CatalogModeIndex, CatalogRecallHintStore, mentions_gmt_tab, normalize_recall_query, requests_basic_info_and_gmt_tab,
 )
-from .utils.time_text import TimeTextError, parse_time_text
+from .utils.time_text import BEIJING, TimeTextError, parse_time_text
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`�
 - 海外 DEV GVG、海外 GVG 4、海外集群 4、overseas_devgvg 是 hmt/global/kr/vn 四区共享的海外中心。必须在根对象给 `route_scope:"overseas"`。只说 GVG 4 时 clarify 地区。禁止用国服 weeklygvg 或 2022 替代海外中心。
 - “查海外 DEV GVG 时间”“海外 GVG 4 当前时间”用模式 A `basic-overseas-cluster-4-ctime`，params 为空对象。海外中心 Debug 开服时间查状态、还原到当前、指定时间分别用模式 F `check-overseas-gvg-start-time`、`reset-overseas-gvg-start-time`、`set-overseas-gvg-start-time`，前两项无需参数，指定时间只填 timestamp。三者均单步确认。
 - 海外模式 R 拓扑查询 `list-overseas-gvg-connections`，启停预检 `preview-overseas-gvg-topology`，scope 填 overseas_devgvg。重启依次 preview-stop、preview-start，停服级联依赖，启动仅起中心。查询 NSLG_GVGZONENUM 连接配置用 `list-overseas-gvg-config` 或国服 `list-weekly-gvg-config`（cn），不得生成配置写入或带签名的启停。
+- 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。单改一项时另一项填 `none`。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
 - 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
 _GMT_TAB_RULE = """GMT 是游戏服管理后台。测试服的 GMT 选服页签归属由当前赛季（season）和剧本（scenario）决定。资产表的国服 weekly/QA、海外越南服 LQA 等是区域/环境分组。
@@ -611,6 +614,8 @@ class MuliuPlanner:
                 )
         if "apply-gmt-server-tab" in names:
             raise MuliuCallContractError("apply-gmt-server-tab 仅系统确认链路可生成")
+        if any(is_gmt_season_apply(step) for step in plan.steps):
+            raise MuliuCallContractError("apply-overseas-season-* 仅系统确认链路可生成")
         if plan.steps and requests_basic_info_and_gmt_tab(user_text):
             ordered = iter(names)
             if "basic-server-info" not in ordered or "query-gmt-server-tab" not in ordered:
@@ -788,7 +793,7 @@ class MuliuPlanner:
 %s
 ---
 
-只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围查询或海外中心 4 的专用模式 F 合同；非空步骤必须精确匹配注册表的一个调用合同。
+只返回一个 JSON 对象，禁止 Markdown、解释文字或代码围栏。根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；kind 只能为 operation、knowledge、team_kb、clarify、reject；`route_scope` 只能为 cn 或 overseas，且只能用于注册表明确声明的范围查询或海外专用模式 F、T 合同；非空步骤必须精确匹配注册表的一个调用合同。
 - `steps` 必须是数组。只有 operation 可以含步骤且至少需要一步，其他 kind 必须为 `"steps":[]`。
 %s
 """ % (_GMT_TAB_RULE, _MERGE_PARAM_RULE, user_text, candidate_json, script_catalog, _NAMED_STEP_RULES)
@@ -868,7 +873,7 @@ class MuliuPlanner:
 
 必须满足：
 - 根对象只允许 `kind`、`summary`、`steps` 和可选的 `route_scope`；
-- `route_scope` 只能为 `cn` 或 `overseas`，且仅能用于注册表明确声明的范围查询或海外中心 4 的专用模式 F 合同；
+- `route_scope` 只能为 `cn` 或 `overseas`，且仅能用于注册表明确声明的范围查询或海外专用模式 F、T 合同；
 - `kind` 只能为 `operation`、`knowledge`、`team_kb`、`clarify`、`reject`；
 - `steps` 必须是数组；即使只有一个步骤，也必须是 `"steps":[{...}]`；
 - `kind:"operation"` 必须有至少一个精确匹配合同的步骤，且总步数不得超过注册表上限；其他 kind 必须为 `"steps":[]`；
@@ -878,12 +883,13 @@ class MuliuPlanner:
 
 
 TIMESTAMP_VARIABLE = "timestamp"
+SEASON_TIME_VARIABLE = "season_start_time"
 
 
 def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) -> MuliuPlan:
-    """Replace time text in ``{timestamp}`` argument slots with Beijing-time Unix timestamps.
+    """Replace time text with Unix seconds or canonical GMT Beijing time.
 
-    Only slots of contracts that declare a ``timestamp`` variable and otherwise
+    Only time slots in contracts that otherwise
     match the step are touched; everything else is left for contract
     validation. The readable time is appended to the step description so the
     confirmation card shows what the number means.
@@ -891,18 +897,19 @@ def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) 
     converted_steps = []
     changed = False
     for step_number, step in enumerate(plan.steps, start=1):
-        positions = _timestamp_positions(step, call_contracts)
+        positions = _time_positions(step, call_contracts)
         if not positions:
             converted_steps.append(step)
             continue
         args = list(step.args)
         displays = []
-        for position in positions:
+        for position, variable in positions:
             try:
                 converted = parse_time_text(args[position])
             except TimeTextError as exc:
                 raise MuliuPlanError("步骤 {} 的时间无法确定性换算：{}".format(step_number, exc)) from exc
-            args[position] = str(converted.timestamp)
+            args[position] = (datetime.fromtimestamp(converted.timestamp, BEIJING).strftime(TIME_FORMAT)
+                              if variable == SEASON_TIME_VARIABLE else str(converted.timestamp))
             displays.append(converted.display)
         description = step.description
         note = "（时间：{}）".format("、".join(displays))
@@ -914,7 +921,7 @@ def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) 
     return replace(plan, steps=converted_steps) if changed else plan
 
 
-def _timestamp_positions(step: Any, call_contracts: MuliuCallContracts) -> list[int]:
+def _time_positions(step: Any, call_contracts: MuliuCallContracts) -> list[tuple[int, str]]:
     # A step that already matches a contract as-is (numeric timestamp, ``ctime``)
     # needs no conversion.
     if any(contract.matches(step) for contract in call_contracts.contracts):
@@ -930,11 +937,12 @@ def _timestamp_positions(step: Any, call_contracts: MuliuCallContracts) -> list[
                 if actual != template:
                     matches = False
                     break
-            elif name == TIMESTAMP_VARIABLE:
-                positions.append(index)
             elif contract.variable_patterns[name].fullmatch(actual) is None:
-                matches = False
-                break
+                if name in {TIMESTAMP_VARIABLE, SEASON_TIME_VARIABLE}:
+                    positions.append((index, name))
+                else:
+                    matches = False
+                    break
         if matches and positions:
             return positions
     return []

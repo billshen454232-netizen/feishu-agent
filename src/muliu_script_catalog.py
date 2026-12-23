@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
+from .gmt_season import (
+    APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, PREVIEW_MATCH, PREVIEW_PREP, QUERY_STATUS, GmtError, SeasonRequest,
+)
 from .gvg_topology import GVG_TOPOLOGY_PATH, validate_topology_steps
 from .server_environments import GVG_SCOPES
 
@@ -25,7 +28,23 @@ BACKEND_BAYE_CHECK = "baye_check"
 BACKEND_GVG_QUERY = "gvg_query"
 BACKEND_GVG_CHANGE = "gvg_change"
 BACKEND_GMT_TAB = "gmt_tab"
-_BACKEND_VALUES = frozenset({BACKEND_BAYE_CHECK, BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE, BACKEND_GMT_TAB})
+BACKEND_GMT_SEASON = "gmt_season"
+_BACKEND_VALUES = frozenset({BACKEND_BAYE_CHECK, BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE, BACKEND_GMT_TAB, BACKEND_GMT_SEASON})
+
+_SEASON_CONTRACTS = {
+    "query-overseas-season-status": ("read", (QUERY_STATUS, "{target_id}"), ()),
+    "preview-overseas-season-prep": ("read", (PREVIEW_PREP, "{target_id}", "{season_start_time}", "{scenario_ids}"), ()),
+    "apply-overseas-season-prep": ("write", (APPLY_PREP, "{target_id}", "{season_start_time}", "{scenario_ids}", "{signature}"), ()),
+    "preview-overseas-season-match": ("read", (PREVIEW_MATCH, "{target_id}", "{next_server_id}", "{scenario_id}"),
+                                       ("{next_server_id}", "{scenario_id}")),
+    "apply-overseas-season-match": ("write", (APPLY_MATCH, "{target_id}", "{next_server_id}", "{scenario_id}", "{signature}"),
+                                     ("{next_server_id}", "{scenario_id}")),
+}
+_SEASON_VARIABLES = {
+    "target_id": r"[1-9][0-9]{2,7}", "next_server_id": r"[1-9][0-9]{2,7}", "scenario_id": r"[1-9][0-9]{0,7}",
+    "scenario_ids": r"(?:none|[1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7})*)",
+    "season_start_time": r"(?:none|[0-9]{4}(?:-[0-9]{2}){5})", "signature": r"[a-f0-9]{64}",
+}
 
 
 class MuliuScriptCatalogError(RuntimeError):
@@ -71,6 +90,15 @@ class MuliuCallContract:
             return not self.variable_patterns
         return (self.args == ("4", "{timestamp}", "--backup", "yes")
                 and {k: v.pattern for k, v in self.variable_patterns.items()} == {"timestamp": "[0-9]{9,12}"})
+
+    def is_overseas_season(self) -> bool:
+        if (self.path != GMT_SEASON_PATH or self.backend != BACKEND_GMT_SEASON
+                or self.runner != "bash" or self.route_scopes != {"overseas"}
+                or _SEASON_CONTRACTS.get(self.name) != (self.risk, self.args, self.repeat)):
+            return False
+        return {key: value.pattern for key, value in self.variable_patterns.items()} == {
+            name: _SEASON_VARIABLES[name] for arg in self.args if (name := template_variable_name(arg)) is not None
+        }
 
     def _repeat_layout(self) -> tuple[tuple[str, ...], tuple[str, ...], int] | None:
         width = len(self.repeat)
@@ -355,6 +383,13 @@ class MuliuCallContracts:
             )
 
         self._validate_contract_semantics(matched_contracts, plan.steps)
+        if any(step.path == GMT_SEASON_PATH or c.backend == BACKEND_GMT_SEASON for step, c in zip(plan.steps, matched_contracts)):
+            if len(plan.steps) != 1 or plan.route_scope != "overseas" or not matched_contracts[0].is_overseas_season():
+                raise MuliuCallContractError("GMT 战区赛季操作必须单步指定海外路由，并使用专用合同。")
+            try:
+                SeasonRequest.from_args(plan.steps[0].args)
+            except GmtError as exc:
+                raise MuliuCallContractError(str(exc)) from exc
         for step, contract in zip(plan.steps, matched_contracts):
             if step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"]:
                 if plan.route_scope != "overseas" or len(plan.steps) != 1 or not contract.allows_scoped_write():
@@ -440,7 +475,10 @@ class MuliuCallContracts:
         if not plan.steps:
             return False
         return all(
-            route_scope in contract.route_scopes and (contract.risk == "read" or contract.allows_scoped_write())
+            route_scope in contract.route_scopes and (
+                contract.risk == "read" or contract.allows_scoped_write()
+                or (len(plan.steps) == 1 and contract.is_overseas_season())
+            )
             for step_number, step in enumerate(plan.steps, start=1)
             for contract in (self._matching_contract(step, step_number),)
         )
@@ -662,7 +700,10 @@ def _parse_contract(raw_contract: object, index: int) -> MuliuCallContract:
         backend=backend,
         repeat=repeat,
     )
-    if route_scopes and risk != "read" and not contract.allows_scoped_write():
+    if backend == BACKEND_GMT_SEASON or path == GMT_SEASON_PATH or name in _SEASON_CONTRACTS:
+        if not contract.is_overseas_season():
+            raise MuliuCallContractError("{}.backend 必须使用海外 GMT 赛季专用合同".format(label))
+    elif route_scopes and risk != "read" and not contract.allows_scoped_write():
         raise MuliuCallContractError("{}.route_scopes 仅允许用于 read 合同或海外固定 starttime 4".format(label))
     return contract
 

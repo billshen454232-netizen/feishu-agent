@@ -41,7 +41,7 @@ def parse_time_text(text: str, *, now: datetime | None = None) -> ConvertedTime:
     Accepted: ``2026-11-07T10:00``, ``2026-11-07 10:00:00``, ``2026/11/7 10:00``,
     ``2026.11.7 10点``, ``2026年11月7日10点30分``, ``2026年11月7号 下午3点``,
     ``11月7号10点半`` (year defaults to the current Beijing year),
-    ``今天 18:00`` (relative to the Beijing date), and plain 9–12 digit
+    ``今天 18:00`` / ``明天10点`` (relative to the Beijing date), and plain 9–12 digit
     timestamps (returned unchanged).
     """
     raw = (text or "").strip()
@@ -51,9 +51,11 @@ def parse_time_text(text: str, *, now: datetime | None = None) -> ConvertedTime:
 
     rest = raw.replace("T", " ", 1) if re.match(r"^\d{4}-\d{1,2}-\d{1,2}T", raw) else raw
     current = (now or datetime.now(BEIJING)).astimezone(BEIJING)
-    if rest.startswith("今天"):
-        year, month, day = current.year, current.month, current.day
-        rest = rest[len("今天"):]
+    relative_days = {"今天": 0, "明天": 1, "后天": 2}
+    if rest[:2] in relative_days:
+        date = current.date() + timedelta(days=relative_days[rest[:2]])
+        year, month, day = date.year, date.month, date.day
+        rest = rest[2:]
     else:
         date_match = _DATE_PATTERN.match(rest)
         if date_match is None:

@@ -19,6 +19,10 @@ from .blocked_decision import BlockedDecision, classify_block
 from .config import AppConfig
 from .conversation_log import ConversationLogEntry
 from .conversation import ConversationStore
+from .gmt_season import (
+    APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, SeasonRequest,
+    is_gmt_season_apply, is_gmt_season_preview, parse_preview as parse_season_preview,
+)
 from .gmt_server_tab import GMT_TAB_PATH, GmtError, is_gmt_preview, parse_preview as parse_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH, GvgQueryError, WeeklyGvgScope, change_request, parse_preview
 from .gvg_topology import (
@@ -345,7 +349,9 @@ class MessageJobProcessor:
                             return
                         if any(step.path == GMT_TAB_PATH and step.args[:1] == ["apply"] for step in plan.steps):
                             raise MuliuPlanError("GMT 页签修改必须由系统预检后确认。")
-                        if is_gmt_preview(plan):
+                        if any(is_gmt_season_apply(step) for step in plan.steps):
+                            raise MuliuPlanError("GMT 战区赛季修改必须由系统预检后确认。")
+                        if is_gmt_preview(plan) or is_gmt_season_preview(plan):
                             self._check_execution_mode(plan)
                             await self._queue_worker_preview(job, plan)
                             return
@@ -640,6 +646,8 @@ class MessageJobProcessor:
     async def _execute_confirmed_plan(self, pending_job: Any, plan: MuliuPlan, reply_message_id: str) -> None:
         """Wait for one Muliu operation without blocking unrelated Feishu messages."""
         try:
+            if any(step.path == GMT_SEASON_PATH for step in plan.steps):
+                raise MuliuExecutionError("GMT 战区赛季操作需要海外分区 Worker。")
             if any(step.path == GMT_TAB_PATH for step in plan.steps):
                 raise MuliuExecutionError("GMT 页签操作需要分区 Worker。")
             if self._muliu_executor is None:
@@ -831,6 +839,30 @@ class MessageJobProcessor:
             return
         await self._send_preview_confirmation(job, write, route, detail=detail)
 
+    async def present_gmt_season_preview(self, job: Any, plan: MuliuPlan, log: str) -> None:
+        try:
+            self._muliu_firewall.validate(plan)
+            step = plan.steps[0]
+            request = SeasonRequest.from_args(step.args)
+            detail, signature, changed = parse_season_preview(log, request)
+            if not changed:
+                await self._reply_and_finish(job.message_id, f"当前配置无需修改。\n{detail}")
+                return
+            title = "匹配下赛季服务器" if request.matches else "修改战区赛季前置配置"
+            mode = APPLY_MATCH if request.matches else APPLY_PREP
+            write = MuliuPlan(title, [MuliuStep(
+                GMT_SEASON_PATH, [mode, *step.args[1:], signature], "按预检结果提交并回读",
+            )], route_scope="overseas")
+            self._muliu_firewall.validate(write)
+            route = self._resolve_route_snapshot(write)
+        except (MuliuPlanError, MuliuFirewallError, MuliuRoutingError) as exc:
+            await self._finish_blocked(job, type(exc).__name__, exc)
+            return
+        except GmtError as exc:
+            await self._reply_and_finish(job.message_id, format_rejection(str(exc)))
+            return
+        await self._send_preview_confirmation(job, write, route, detail=detail)
+
     async def _send_preview_confirmation(
         self, job: Any, write: MuliuPlan, route: MuliuRouteSnapshot, *, detail: str = "",
     ) -> None:
@@ -863,9 +895,9 @@ class MessageJobProcessor:
             plan = parse_plan(pending_job.plan_json, max_steps=self._config.muliu.max_steps)
         except (AttributeError, MuliuPlanError):
             plan = None
-        is_gmt = plan is not None and any(step.path == GMT_TAB_PATH for step in plan.steps)
+        is_gmt = plan is not None and any(step.path in {GMT_TAB_PATH, GMT_SEASON_PATH} for step in plan.steps)
         fallback_reply = mask_sensitive_operation_data(format_execution_result(result, show_muliu_hint=not is_gmt))
-        if plan is not None and any(step.path in {GMT_TAB_PATH, GVG_QUERY_PATH, GVG_TOPOLOGY_PATH} for step in plan.steps):
+        if plan is not None and any(step.path in {GMT_TAB_PATH, GMT_SEASON_PATH, GVG_QUERY_PATH, GVG_TOPOLOGY_PATH} for step in plan.steps):
             # Use verified per-server outcomes even when the requester chose a summary-only card.
             is_gmt_query = any(step.path == GMT_TAB_PATH and step.args[:1] == ["query"] for step in plan.steps)
             details = []
@@ -1406,6 +1438,8 @@ class MessageJobProcessor:
             logger.warning("qa record not stored message_id=%s", job.message_id, exc_info=True)
 
     def _check_execution_mode(self, plan: MuliuPlan) -> None:
+        if self._config.runtime.role != "gateway" and any(step.path == GMT_SEASON_PATH for step in plan.steps):
+            raise MuliuRoutingError("GMT 战区赛季操作需要海外分区 Worker。")
         if self._config.runtime.role != "gateway" and any(step.path == GMT_TAB_PATH for step in plan.steps):
             raise MuliuRoutingError("GMT 页签操作需要分区 Worker。")
         # The legacy local executor has one profile and cannot bind a same-number center to its region.

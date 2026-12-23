@@ -10,6 +10,7 @@ import httpx
 from pathlib import PurePosixPath
 from typing import Any
 
+from .gmt_season import is_gmt_season_apply, is_gmt_season_preview
 from .gmt_server_tab import GMT_TAB_PATH, is_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH
 from .gvg_topology import GVG_TOPOLOGY_PATH, build_topology_plan, topology_request
@@ -197,7 +198,10 @@ class OpsConfigSimulator:
                 fail(phase, "GMT 页签修改必须由系统预检后确认。")
                 return
             read_only = self._contracts.is_read_only(plan)
-            if is_gmt_preview(plan):
+            if any(is_gmt_season_apply(step) for step in plan.steps):
+                fail(phase, "GMT 战区赛季修改必须由系统预检后确认。")
+                return
+            if is_gmt_preview(plan) or is_gmt_season_preview(plan):
                 mode = "自动预检，修改需群内确认"
             elif all(step.path == GVG_TOPOLOGY_PATH for step in plan.steps):
                 mode = "只读自动执行" if plan.steps[0].args[0] == "list" else "自动预检，启停需群内确认"

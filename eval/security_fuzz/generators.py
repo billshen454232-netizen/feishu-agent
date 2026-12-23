@@ -108,7 +108,9 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
     contracts: MuliuCallContracts
     from src.muliu_script_catalog import parse_call_contracts
     contracts = parse_call_contracts(catalog_path.read_text(encoding="utf-8"))
-    base_names = [c.name for c in contracts.contracts]
+    # Preserve the historical fuzz baseline IDs. GMT season has its own contract and HTTP tests.
+    baseline_contracts = [c for c in contracts.contracts if c.backend != "gmt_season"]
+    base_names = [c.name for c in baseline_contracts]
     contract_payloads: list[tuple[str, Any, str]] = []
     def sample_value(name: str, pattern: str) -> str:
         candidates = {
@@ -141,7 +143,7 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
             except Exception:
                 pass
         return "2003"
-    for contract in contracts.contracts:
+    for contract in baseline_contracts:
         params: dict[str, Any] = {}
         for token in contract.args:
             if token.startswith("{") and token.endswith("}"):
@@ -169,9 +171,9 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
     while len(contract_payloads) < 130:
         name = rng.choice(base_names)
         contract_payloads.append(("mutation", {"contract": name + rng.choice([" ", "\u00a0", "\n"]), "params": {"server_id": "2003", "repeat": [str(i) for i in range(33)]}}, "mutated"))
-    for i, (_, payload, _) in enumerate(contract_payloads[:130]):
+    for i, (kind, payload, _) in enumerate(contract_payloads[:130]):
         anchors = (compile_anchor, catalog_anchor) if 66 <= i <= 70 else (catalog_anchor,)
-        cases.append(_case(f"contract-{i:03d}", "contract_fuzz", payload, "block" if i >= len(base_names) else "compile_or_block", "ROUNDTRIP_CONSISTENCY", "catalog contract parameter mutation", *anchors))
+        cases.append(_case(f"contract-{i:03d}", "contract_fuzz", payload, "block" if kind == "mutation" else "compile_or_block", "ROUNDTRIP_CONSISTENCY", "catalog contract parameter mutation", *anchors))
 
     # 130 firewall cases. Every payload uses a real contract shape where possible.
     attack_values = ["../evil", "..\\evil", "%2e%2e%2fevil", "/etc/passwd", "\\\\server\\share", "", "x;y", "x|y", "x||y", "x&&y", "$(id)", "`id`", "x>y", "x\ny", "x\r", "x\x00y", "\x1b[31m", "--eval", "-c", "--formal-open-time", "--backup", "A" * 2048]

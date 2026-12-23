@@ -15,7 +15,7 @@ from src.muliu_script_catalog import parse_call_contracts
 
 PATH = Path(__file__).parents[1] / 'config' / 'muliu_script_catalog.md'
 FULL = PATH.read_text(encoding='utf-8')
-IDS = 'A B C D E F G H I J K L M N N2 O Q R S'.split()
+IDS = 'A B C D E F G H I J K L M N N2 O Q R S T'.split()
 
 
 def test_normalize_recall_query():
@@ -85,6 +85,17 @@ def test_resolve_plan_modes_in_step_order():
     assert CatalogModeIndex().resolve_plan_modes(FULL, MuliuPlan('test', steps)) == ('H', 'A')
 
 
+@pytest.mark.parametrize('query', [
+    '查询海外 GMT 501201 战区赛季阶段', '把海外5012战区的锁名额预告时间设成明天10点',
+    '海外 600001 匹配下赛季服务器 6001 剧本16',
+])
+def test_folded_catalog_recalls_season_mode(query):
+    folded = CatalogModeIndex().build_folded_catalog(FULL, query, top_k=1)
+    assert folded.folded and 'T' in folded.selected_modes
+    section = next(m for m in parse_catalog_sections(folded.catalog_text).modes if m.mode_id == 'T')
+    assert len(section.contracts) == 5
+
+
 def test_sections_and_unique_ownership():
     sections = parse_catalog_sections(FULL)
     assert sections.preamble == FULL[:FULL.index('### 模式 A：')]
@@ -94,12 +105,13 @@ def test_sections_and_unique_ownership():
     assert '#### ' in next(m.text for m in sections.modes if m.mode_id == 'O')
     assert not sections.unassigned_contracts
     names = [c['name'] for m in sections.modes for c in m.contracts]
-    assert len(names) == len(set(names)) == 63
+    assert len(names) == len(set(names)) == 68
     assert set(names) == {c.name for c in parse_call_contracts(FULL).contracts}
     for mode in sections.modes:
         assert mode.contracts and all(c['path'] in mode.paths for c in mode.contracts)
         assert mode.text in FULL and mode.text.count('### 模式 ') == 1
-    assert {c['path'].split('/')[-1] for c in sections.modes[-2].contracts} == {'gvg_connection', 'gvg_topology.py'}
+    gvg = next(m for m in sections.modes if m.mode_id == 'R')
+    assert {c['path'].split('/')[-1] for c in gvg.contracts} == {'gvg_connection', 'gvg_topology.py'}
 
 
 def test_future_contract_is_always_visible():
@@ -156,7 +168,7 @@ def test_recall_order_compression_and_contracts(query, expected):
     assert set(expected.split()) <= set(result.selected_modes)
     assert len(result.selected_modes) <= 6
     assert result.folded_chars == len(result.catalog_text) < result.original_chars * 0.6
-    assert result.catalog_text.count('\n- 模式 ') == 19
+    assert result.catalog_text.count('\n- 模式 ') == len(IDS)
     folded = parse_catalog_sections(result.catalog_text)
     assert [m.mode_id for m in folded.modes] == [k for k in IDS if k in result.selected_modes]
     selected = [m for m in parse_catalog_sections(FULL).modes if m.mode_id in result.selected_modes]
