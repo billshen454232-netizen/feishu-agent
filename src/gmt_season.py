@@ -83,16 +83,36 @@ def _server_number(value: Any) -> int:
     return _number(value.removesuffix("_GM") if isinstance(value, str) else value)
 
 
-def _zone_number(value: Any) -> int:
-    if isinstance(value, dict):
-        keys = ("server_str", "zone_id", "zoneId", "hostNum", "HostNum")
-        ids = {_server_number(value[key]) for key in keys if key in value}
-        if not ids and "serverId" in value:
-            ids.add(_server_number(value["serverId"]))
-        if len(ids) != 1:
-            raise GmtError("GMT 战区记录缺少唯一战区号。")
-        return ids.pop()
-    return _server_number(value)
+def _zone_numbers(row: dict) -> set[int]:
+    fields = ("server_str", "zone_id", "zoneId", "hostNum", "HostNum")
+    return {_server_number(row[field]) for field in fields if field in row}
+
+
+def _unique_zone_number(ids: set[int]) -> int:
+    if len(ids) != 1:
+        raise GmtError("GMT 战区记录缺少唯一战区号。")
+    return next(iter(ids))
+
+
+def _enumerated_zone_ids(rows: list) -> tuple[int, ...]:
+    zones: dict[int, None] = {}
+    for item in rows:
+        row = _object(item)
+        ids = _zone_numbers(row)
+        if "serverId" in row:
+            ids.add(_server_number(row["serverId"]))
+        # HashServerKey emits these exact placeholders for missing/null and empty IDs.
+        if "key" in row:
+            key = row["key"]
+            if key in ("None_GM", "_GM"):
+                if not ids:
+                    continue
+            elif isinstance(key, str) and re.fullmatch(r"[0-9]+_GM", key):
+                ids.add(_server_number(key))
+            else:
+                raise GmtError("GMT 战区枚举的 key 格式无效。")
+        zones[_unique_zone_number(ids)] = None
+    return tuple(zones)
 
 
 def registered_region(assets: ServerEnvironments, server_id: int | str) -> str | None:
@@ -393,7 +413,7 @@ class GmtSeasonClient:
         if target_region == "cn":
             raise GmtError("目标服登记为国服，拒绝跨区操作。")
         data = _array(_unwrap(self._request("GET", "/api/season/settle/zone")))
-        zone_ids = tuple(dict.fromkeys(_zone_number(row) for row in data))
+        zone_ids = _enumerated_zone_ids(data)
         if target in zone_ids:
             members = self._zone_batch((target,), strict=True)[target]
             self._check_members(members)
@@ -425,7 +445,10 @@ class GmtSeasonClient:
         result = {}
         for row in rows:
             row = _object(row)
-            zone_id = _zone_number(row)
+            ids = _zone_numbers(row)
+            if not ids and "serverId" in row:
+                ids.add(_server_number(row["serverId"]))
+            zone_id = _unique_zone_number(ids)
             if zone_id in seen or zone_id not in requested:
                 raise GmtError("GMT 战区批次返回未请求或重复的战区。")
             seen.add(zone_id)
@@ -464,13 +487,14 @@ class GmtSeasonClient:
 
     def read_time(self, zone: Zone) -> SeasonTiming:
         body = _object(_unwrap(self._request("GET", "/api/season/time", params={"select_server": zone.server_str})))
-        durations = sorted((key, _unix_seconds(value)) for key, value in body.items()
+        durations = sorted((key, _number(value, minimum=0)) for key, value in body.items()
                            if re.fullmatch(r"[a-zA-Z0-9_]{1,48}Duration(?:Seconds)?", key)
                            and type(value) in {int, str})
         phase_durations = body.get("seasonProcessDuration")
         if isinstance(phase_durations, list):
-            durations.extend((f"seasonProcessDuration[{index}]", _unix_seconds(value))
-                             for index, value in enumerate(phase_durations) if type(value) in {int, str})
+            for index, entry in enumerate(phase_durations):
+                value = entry.get("duration") if isinstance(entry, dict) else entry
+                durations.append((f"seasonProcessDuration[{index}]", _number(value, minimum=0)))
         return SeasonTiming(_unix_seconds(body.get("nextProcessTime")), tuple(durations))
 
     def read_scenarios(self, zone: Zone) -> tuple[int, tuple[int, ...]]:
@@ -478,11 +502,14 @@ class GmtSeasonClient:
         if len(rows) != 1:
             raise GmtError("GMT 未返回唯一的战区开放剧本配置。")
         row = _object(rows[0])
-        if "server_str" not in row or _zone_number(row["server_str"]) != zone.zone_id:
+        payload = _object(_unwrap(row))
+        if "server_str" not in row or _server_number(row["server_str"]) != zone.zone_id:
             raise GmtError("GMT 开放剧本回执缺少正确战区号。")
         season = _number(row.get("season"), minimum=0)
-        payload = _object(_unwrap(row))
-        return season, _id_list(payload.get("scenarioIdList"))
+        if "scenarioIdList" not in payload:
+            raise GmtError("GMT 开放剧本回执缺少 scenarioIdList。")
+        scenarios = payload["scenarioIdList"]
+        return season, () if scenarios is None else _id_list(scenarios)
 
     def _validate_scenarios(self, zone: Zone, required: set[int]) -> None:
         body = _unwrap(self._request("GET", "/api/season/scenario/list", params={"select_server": zone.server_str}))

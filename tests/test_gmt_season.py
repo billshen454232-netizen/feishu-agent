@@ -62,6 +62,14 @@ def multipart(request):
             for part in message.iter_parts()}
 
 
+def zone_record(key):
+    number = key.removesuffix('_GM')
+    return {
+        'key': key, 'showStr': f'{key}_Zone42_addr[192.0.2.17:9001]', 'brief': f'{number}[Zone42]',
+        'region': [], 'GAME_AREA': '',
+    }
+
+
 class FakeSeason:
     def __init__(self):
         self.phase = 1
@@ -98,14 +106,14 @@ class FakeSeason:
             return self.overrides[path](request)
         params = request.url.params
         if path == ZONE_LIST:
-            return self.reply({'code': 0, 'data': [key if i % 2 else {'hostNum': int(key[:-3])}
-                                                   for i, key in enumerate(self.zones)]})
+            return self.reply({'code': 0, 'message': '', 'data': [zone_record(key) for key in self.zones]})
         if path == DETAIL:
             batch = json.loads(request.content)['serverList']
             assert request.method == 'POST' and 1 <= len(batch) <= 20
             self.batches.append(batch)
             return self.reply({'code': 0, 'data': [
-                {'server_str': key, 'sub_server_list': self.zones[key], 'data': {'season': 9}}
+                {'server_str': key, 'hostNum': int(key.removesuffix('_GM')),
+                 'sub_server_list': self.zones[key], 'data': {'season': 9}}
                 for key in batch if key not in self.offline_zones
             ]})
         if path in {PROCESS, TIME, SCENARIO + '/list', WRITE_TIME}:
@@ -180,6 +188,59 @@ def test_resolve_zone(season, target, expected, source):
     assert [len(group) for group in remote.batches] == ([20, 2] if source else [1])
 
 
+@pytest.mark.parametrize('field', ['server_str', 'zone_id', 'zoneId', 'hostNum', 'HostNum', 'serverId'])
+def test_zone_list_accepts_legacy_fields(season, field):
+    client, remote = season
+    row = {field: '501201_GM' if field == 'server_str' else 501201}
+    remote.overrides[ZONE_LIST] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    assert client.resolve_zone(501201).members == (5012, 5013)
+
+
+def test_zone_list_never_infers_id_from_display_fields(season):
+    client, remote = season
+    row = zone_record('501201_GM')
+    del row['key']
+    remote.overrides[ZONE_LIST] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    with pytest.raises(GmtError, match='缺少唯一战区号'):
+        client.resolve_zone(501201)
+    assert not remote.batches
+
+
+@pytest.mark.parametrize('row', [
+    None, '501201_GM', 501201, {'key': 501201}, {'key': '501201'}, {'key': '501201_GM '},
+    {'key': '501201_GM_addr[192.0.2.17]'}, {'key': 'none_GM'}, {'key': '_GM', 'hostNum': 'bad'},
+])
+def test_zone_list_rejects_malformed_rows_even_after_target(season, row):
+    client, remote = season
+    remote.overrides[ZONE_LIST] = lambda req: remote.reply({'code': 0, 'data': [zone_record('501201_GM'), row]})
+    with pytest.raises(GmtError):
+        client.resolve_zone(501201)
+    assert not remote.batches
+
+
+@pytest.mark.parametrize('field', ['hostNum', 'serverId'])
+def test_zone_list_rejects_conflicting_ids(season, field):
+    client, remote = season
+    row = {**zone_record('501201_GM'), field: 600001}
+    remote.overrides[ZONE_LIST] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    with pytest.raises(GmtError, match='缺少唯一战区号'):
+        client.resolve_zone(501201)
+    assert not remote.batches
+
+
+def test_zone_list_skips_only_empty_placeholders_and_preserves_first_seen_order(season):
+    client, remote = season
+    rows = [zone_record(key) for key in ('None_GM', '600001_GM', '_GM', '501201_GM', '600001_GM')]
+    remote.overrides[ZONE_LIST] = lambda req: remote.reply({'code': 0, 'data': rows})
+    assert client.resolve_zone(5012).zone_id == 501201
+    assert remote.batches == [['600001_GM', '501201_GM']]
+    rows[:] = [zone_record('None_GM'), zone_record('_GM')]
+    with pytest.raises(GmtError, match='未找到匹配战区'):
+        client.resolve_zone(5012)
+    rows[0]['hostNum'] = 501201
+    assert client.resolve_zone(501201).members == (5012, 5013)
+
+
 @pytest.mark.parametrize('failure', ['zero', 'multiple', 'cn', 'empty', 'missing', 'batch', 'unregistered'])
 def test_reverse_lookup_refuses_unsafe_zone(season, failure):
     client, remote = season
@@ -224,6 +285,15 @@ def test_reverse_lookup_rejects_duplicate_or_unrequested_empty_zone(season, extr
         client.resolve_zone(5012)
 
 
+def test_zone_batch_rejects_conflicting_merged_identifiers(season):
+    client, remote = season
+    remote.overrides[DETAIL] = lambda req: remote.reply({'code': 0, 'data': [
+        {'server_str': '501201_GM', 'hostNum': 600001, 'sub_server_list': [5012]},
+    ]})
+    with pytest.raises(GmtError, match='缺少唯一战区号'):
+        client.resolve_zone(5012)
+
+
 def test_zone_lookup_accepts_member_list_in_legacy_nested_data(season):
     client, remote = season
     remote.overrides[DETAIL] = lambda req: remote.reply({'code': 0, 'data': [
@@ -255,6 +325,77 @@ def test_read_process_rejects_nonunique_or_wrong_zone(season, rows, reason):
     remote.overrides[PROCESS] = lambda req: remote.reply({'code': 0, 'ret': [row] * rows})
     with pytest.raises(GmtError, match=reason):
         client.read_process(zone)
+
+
+@pytest.mark.parametrize(('row', 'reason'), [
+    ({'result': 'FAIL'}, '游戏服未返回赛季查询成功'),
+    ({'code': -2}, 'GMT 拒绝了赛季查询'),
+    ({'result': 'SUCCESS', 'ret': {'code': -1}}, 'GMT 拒绝了赛季查询'),
+    ({'ret': '{broken'}, '内层响应无法解析'),
+    ({'result': 'SUCCESS', 'ret': {'scenarioIdList': []}}, '缺少正确战区号'),
+])
+def test_scenario_checks_gm_response_before_zone(season, row, reason):
+    client, remote = season
+    remote.overrides[SCENARIO] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    with pytest.raises(GmtError, match=reason):
+        client.read_scenarios(client.resolve_zone(501201))
+
+
+@pytest.mark.parametrize('wrapped', [True, False])
+def test_preview_accepts_scenario_list_envelopes_and_merged_zone_rows(season, wrapped):
+    client, remote = season
+    gm = {'result': 'SUCCESS', 'ret': {
+        'code': 0, 'message': 'success', 'scenarioList': [{'id': 1003, 'name': 'Example'}],
+    }}
+    remote.overrides[SCENARIO + '/list'] = lambda req: remote.reply({'code': 0, 'data': gm} if wrapped else gm)
+    _, detail, changed = preview(client, 'preview-prep', '5012', 'none', '1003')
+    assert changed and '501201（来源服 5012）' in detail and '1003' in detail
+    assert remote.batches == [['501201_GM', '600001_GM']]
+    assert not WRITES.intersection(remote.calls)
+
+
+@pytest.mark.parametrize('ids', [[], None])
+def test_read_scenarios_accepts_unconfigured_list(season, ids):
+    client, remote = season
+    row = {'server_str': '600001_GM', 'season': 0, 'result': 'SUCCESS', 'ret': {'code': 0, 'scenarioIdList': ids}}
+    remote.overrides[SCENARIO] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    assert client.read_scenarios(client.resolve_zone(600001)) == (0, ())
+
+
+@pytest.mark.parametrize('payload', [{}, {'scenarioIdList': ''}, {'scenarioIdList': False}])
+def test_read_scenarios_rejects_missing_or_malformed_list(season, payload):
+    client, remote = season
+    row = {'server_str': '600001_GM', 'season': 0, **payload}
+    remote.overrides[SCENARIO] = lambda req: remote.reply({'code': 0, 'data': [row]})
+    with pytest.raises(GmtError, match='缺少'):
+        client.read_scenarios(client.resolve_zone(600001))
+
+
+def test_read_time_preserves_zero_duration_in_eight_processes(season):
+    client, remote = season
+    remote.overrides[TIME] = lambda req: remote.reply({'result': 'SUCCESS', 'ret': {
+        'nextProcessTime': remote.next, 'seasonProcessDuration': [
+            {'seasonProcessId': 1, 'duration': 31104000}, {'seasonProcessId': 2, 'duration': 600},
+            {'seasonProcessId': 3, 'duration': 1200}, {'seasonProcessId': 4, 'duration': 0},
+            {'seasonProcessId': 5, 'duration': 1800}, {'seasonProcessId': 6, 'duration': 3600},
+            {'seasonProcessId': 7, 'duration': 7200}, {'seasonProcessId': 8, 'duration': 86400},
+        ],
+    }})
+    timing = client.read_time(client.resolve_zone(600001))
+    assert timing.next_process_time == remote.next
+    expected = (31104000, 600, 1200, 0, 1800, 3600, 7200, 86400)
+    assert timing.stage_durations == tuple((f'seasonProcessDuration[{i}]', v) for i, v in enumerate(expected))
+
+
+@pytest.mark.parametrize('entry', [None, [], False, {}, {'duration': None}, {'duration': -1},
+                                   {'duration': 'bad'}, {'duration': 100_000_000}])
+def test_read_time_rejects_invalid_process_duration(season, entry):
+    client, remote = season
+    remote.overrides[TIME] = lambda req: remote.reply({'result': 'SUCCESS', 'ret': {
+        'nextProcessTime': remote.next, 'seasonProcessDuration': [entry],
+    }})
+    with pytest.raises(GmtError, match='无效数值'):
+        client.read_time(client.resolve_zone(600001))
 
 
 @pytest.mark.parametrize(('when', 'ids', 'paths'), [
