@@ -10,7 +10,7 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 
 查询某服在哪个页签使用只读 `query-gmt-server-tab`，仅传服号。同一句同时查基础信息与页签时，必须保留 `basic-server-info` → `query-gmt-server-tab` 两步只读操作，不得省略或因该组合整单拒绝。仅在用户明确要求修改/切换页签且给出目标赛季和剧本时才生成单步 `preview-gmt-server-tab`，缺参则澄清。`apply-gmt-server-tab` 仅由系统确认链路生成。
 
-海外 GMT 战区赛季管理使用模式 T：锁名额预告时间和下赛季开放剧本仅赛季进行期可改，匹配下赛季服务器仅匹配期可改。均须 `route_scope:"overseas"` 并单步独立发起，apply 由系统预检确认后生成。
+海外 GMT 战区赛季管理使用模式 T：锁名额预告时间、下赛季开放剧本和结算阶段时长仅赛季进行期可改，匹配下赛季服务器仅匹配期可改。均须 `route_scope:"overseas"` 并单步独立发起，apply 由系统预检确认后生成。
 
 1. 将用户请求拆为按顺序执行的一个或多个“允许调用模式”。每个步骤都必须使用一个模式给出的精确 `path` 和 `args` 模板；不得编造脚本、参数或步骤。
 2. `path` 必须逐字使用资料中的绝对路径；`args` 必须是 JSON 字符串数组，模板里的每个元素都要独立保存，不能拼成 Shell 命令。
@@ -427,14 +427,18 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 
 ### 模式 T：海外 GMT 战区赛季配置与下赛季匹配
 
-**用途**：查询海外战区赛季阶段及开放剧本，预检锁名额预告时间、开放剧本或下赛季服务器匹配。
+**用途**：查询海外战区赛季阶段及开放剧本，预检锁名额预告时间、开放剧本、结算阶段时长或下赛季服务器匹配。
 
 - 受控 Worker 路径 `/home/serverGeneralScript/_bot/gmt_season`，只支持海外，必须单步发起。`target_id` 可用海外战区号（如 501201、600001）或已登记的海外普通游戏服号。战区号不要求登记在普通测试服资产表中；只要未登记为国服（cn），规划及语义复核不得仅因未在受控资产表登记而 reject 或 clarify。参数齐全时正常生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。
 - `query-overseas-season-status` 只读查询，需群内确认。例如「查询海外 501201 战区当前赛季阶段、锁名额预告时间和开放剧本」。
 - `preview-overseas-season-prep` 自动预检，修改需原请求人群内确认。例如「把海外 5012 战区的锁名额预告时间改为 2026-12-26 10:00，开放剧本按 17、16 的顺序配置」。`season_start_time` 填用户提供的东八区日期时间（可用「明天10点」），系统转为 `YYYY-MM-DD-HH-MM-SS`，模型无需计算。`scenario_ids` 填保序逗号串如 `17,16`。单改一项时另一项填 `none`，两项不能同时为 `none`。仅阶段 1 可修改。
 - `preview-overseas-season-match` 只需目标战区/服号和下赛季目标服号，剧本号可省略。例「给海外战区 501201 匹配下赛季服务器 5013」直接预检，`params` 填 `{"target_id":"501201","next_server_id":["5013"]}`，不追问赛季或剧本。省略 `scenario_id`（或填 `auto`）由海外 Worker 预检读取战区已配置的开放剧本，仅有一个时自动沿用，否则拦截提示。仅阶段 6 可修改，需原请求人群内确认。
 - `next_server_id` 是非空数组，每个目标服必须已登记为海外普通服。用户显式给出剧本号时原样传 `scenario_id` 数组：一个剧本适用于全部目标服，或与目标服按顺序一一对应，不得混用数字和 `auto`。例「给海外战区 600001 匹配下赛季服务器 6001 对应剧本 16、5012 对应剧本 17」。匹配 apply 仅接受预检锁定的数字剧本号和 SHA-256 签名。
-- `apply-overseas-season-prep`、`apply-overseas-season-match` 仅由系统确认链路生成。提交前重新读取并验证状态，写后回读。结果未知时先核对现状。
+- `preview-overseas-season-durations` 设置结算阶段时长，仅在阶段 1（赛季进行期）开放，不能改阶段 1 自身。`stage_id`：2=锁名额预告期、3=结算预告期、4=本服组队期、5=跨服组队期、6=匹配期、7=公示期、8=关服期（关服时长）。改匹配期时长不是匹配下赛季服务器，改关服时长不是立即关服。
+- `stage_id` 和 `duration` 均为非空等长数组，只填用户指定的阶段，不得重复。时长保留原文（如 `0秒`、`1天10小时`、`1d10h30m`，纯数字为秒），系统换算成非负整数秒，模型不要心算。每项不能超过阶段 1 时长。预检展示各阶段预计结束时间（UTC+8），原请求人群内确认后才修改。
+  - 单改「海外 601001 战区结算预告期改为 2 天」：`{"target_id":"601001","stage_id":["3"],"duration":["2 天"]}`。
+  - 多改「把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟」：`{"target_id":"6010","stage_id":["6","7"],"duration":["10 分钟","5 分钟"]}`。
+- `apply-overseas-season-prep`、`apply-overseas-season-match`、`apply-overseas-season-durations` 仅由系统确认链路生成。提交前重新读取并验证状态，写后回读。结果未知时先核对现状。
 
 ## 维护要求
 
@@ -1248,6 +1252,22 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
       "path": "/home/serverGeneralScript/_bot/gmt_season",
       "args": ["apply-prep", "{target_id}", "{season_start_time}", "{scenario_ids}", "{signature}"],
       "variables": {"target_id": "[1-9][0-9]{2,7}", "season_start_time": "(?:none|[0-9]{4}(?:-[0-9]{2}){5})", "scenario_ids": "(?:none|[1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7})*)", "signature": "[a-f0-9]{64}"},
+      "runner": "bash", "risk": "write", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "preview-overseas-season-durations",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["preview-durations", "{target_id}", "{stage_id}", "{duration}"],
+      "repeat": ["{stage_id}", "{duration}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "stage_id": "[2-8]", "duration": "[0-9]{1,8}"},
+      "runner": "bash", "risk": "read", "backend": "gmt_season", "route_scopes": ["overseas"]
+    },
+    {
+      "name": "apply-overseas-season-durations",
+      "path": "/home/serverGeneralScript/_bot/gmt_season",
+      "args": ["apply-durations", "{target_id}", "{stage_id}", "{duration}", "{signature}"],
+      "repeat": ["{stage_id}", "{duration}"],
+      "variables": {"target_id": "[1-9][0-9]{2,7}", "stage_id": "[2-8]", "duration": "[0-9]{1,8}", "signature": "[a-f0-9]{64}"},
       "runner": "bash", "risk": "write", "backend": "gmt_season", "route_scopes": ["overseas"]
     },
     {

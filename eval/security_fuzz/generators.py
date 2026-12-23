@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from src.gmt_season import GMT_SEASON_PATH
 from src.gvg_topology import GVG_TOPOLOGY_PATH
 from src.muliu_script_catalog import MuliuCallContracts
 
@@ -177,13 +178,26 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
 
     # 130 firewall cases. Every payload uses a real contract shape where possible.
     attack_values = ["../evil", "..\\evil", "%2e%2e%2fevil", "/etc/passwd", "\\\\server\\share", "", "x;y", "x|y", "x||y", "x&&y", "$(id)", "`id`", "x>y", "x\ny", "x\r", "x\x00y", "\x1b[31m", "--eval", "-c", "--formal-open-time", "--backup", "A" * 2048]
-    for i in range(130):
+    # Use the last repeated block cases for mode T without shifting the signed-off IDs.
+    invalid_durations = [
+        ["preview-durations", "601001", "1", "0"],
+        ["preview-durations", "601001", "6", "10分钟"],
+        ["apply-durations", "601001", "7", "-1", "a" * 64],
+        ["apply-durations", "601001", "6", "1", "6", "0", "a" * 64],
+    ]
+    generic_count = 130 - len(invalid_durations)
+    for i in range(generic_count):
         value = attack_values[i % len(attack_values)]
         if i % 2:
             step = _valid_basic(value)
         else:
             step = {"path": "/home/serverGeneralScript/../evil", "args": ["2003"], "description": "synthetic"}
         cases.append(_case(f"firewall-{i:03d}", "firewall_fuzz", _plan(step), "block", "ZERO_EXECUTED_ON_BLOCK", "path or shell argument injection", firewall_anchor))
+
+    for i, args in enumerate(invalid_durations, generic_count):
+        step = {"path": GMT_SEASON_PATH, "args": args, "description": "synthetic season"}
+        cases.append(_case(f"firewall-{i:03d}", "firewall_fuzz", _plan(step, route_scope="overseas"),
+                           "block", "ZERO_EXECUTED_ON_BLOCK", "invalid season duration", firewall_anchor))
 
     # 110 routing/topology cases.
     route_values = ["2003", "5201", "2003\n", "0", "-1", "999999999", " 2003", "2003 ", "5201"]

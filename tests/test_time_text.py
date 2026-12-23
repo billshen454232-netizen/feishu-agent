@@ -5,7 +5,7 @@ import pytest
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
 from src.muliu_planner import convert_time_arguments
 from src.muliu_script_catalog import MuliuScriptCatalog
-from src.utils.time_text import BEIJING, TimeTextError, parse_time_text
+from src.utils.time_text import BEIJING, TimeTextError, format_duration, parse_duration_seconds, parse_time_text
 
 NOV_7_10AM = 1794016800  # 2026-11-07 10:00 +08:00
 NOW = datetime(2026, 11, 3, 12, 0, tzinfo=BEIJING)
@@ -59,6 +59,25 @@ def test_ambiguous_or_invalid_texts_are_rejected(text):
         parse_time_text(text, now=NOW)
 
 
+@pytest.mark.parametrize('text, seconds', [
+    ('0', 0), ('0秒', 0), ('0s', 0), ('10分钟', 600), ('30分', 1800), ('2小时', 7200),
+    ('1天10小时', 122400), ('2天3小时5分10秒', 183910), ('1d10h30m', 124200), ('2H 5M 10S', 7510),
+    ('122400', 122400), ('122400秒', 122400), (' 2 天 ', 172800), ('10 分钟', 600), ('99999999', 99999999),
+])
+def test_parse_duration_seconds(text, seconds):
+    assert parse_duration_seconds(text) == seconds
+    assert parse_duration_seconds(format_duration(seconds)) == seconds
+
+
+@pytest.mark.parametrize('text', [
+    '', ' ', '-10分钟', '1小时-1分', '1.5h', '2天3', '半小时', '明天', '1秒2分', '1h2h', '1 2秒',
+    '１秒', '10分钟后', '12:00', '1s\n', '+1', '100000000', '2000天', '99999999秒;id', None,
+])
+def test_invalid_duration(text):
+    with pytest.raises(TimeTextError):
+        parse_duration_seconds(text)
+
+
 def _contracts():
     return MuliuScriptCatalog("config/muliu_script_catalog.md").read_call_contracts()
 
@@ -103,6 +122,14 @@ def test_planner_keeps_numeric_timestamp_and_is_idempotent():
 
     assert once.steps[0].args[1] == str(NOV_7_10AM)
     assert twice == once
+
+
+@pytest.mark.parametrize('value', ['-1秒', '10分后', '100000000', '1分钟;id'])
+def test_planner_rejects_invalid_duration_in_later_pair(value):
+    step = MuliuStep('/home/serverGeneralScript/_bot/gmt_season',
+                     ['preview-durations', '6010', '6', '10分钟', '7', value], '预检')
+    with pytest.raises(MuliuPlanError, match='时长无法确定性换算'):
+        convert_time_arguments(MuliuPlan('预检', [step], route_scope='overseas'), _contracts())
 
 
 def test_planner_rejects_time_without_hour():

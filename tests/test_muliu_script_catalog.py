@@ -633,6 +633,36 @@ def test_match_apply_requires_explicit_pairs_and_signature(production_contracts,
         production_contracts.validate(MuliuPlan('提交', [step], route_scope='overseas'))
 
 
+@pytest.mark.parametrize('mode', ['preview', 'apply'])
+def test_duration_contract_is_narrow_and_reversible(production_contracts, mode):
+    name = f'{mode}-overseas-season-durations'
+    contract = production_contracts.contract_by_name(name)
+    assert contract.is_overseas_season() and not contract.allows_scoped_write()
+    params = dict(target_id='6010', stage_id=['6', '7'], duration=['600', '300'])
+    if mode == 'apply':
+        params['signature'] = 'a' * 64
+    step = MuliuStep(**production_contracts.compile_step(name, params, '时长'))
+    assert step.args == [mode + '-durations', '6010', '6', '600', '7', '300'] + (['a' * 64] if mode == 'apply' else [])
+    plan = MuliuPlan('时长', [step], route_scope='overseas')
+    production_contracts.validate(plan)
+    assert production_contracts.is_read_only(plan) == (mode == 'preview')
+    assert production_contracts.extract_named_step(step)['params'] == params
+    for scope in (None, 'cn'):
+        with pytest.raises(MuliuCallContractError):
+            production_contracts.validate(MuliuPlan('时长', [step], route_scope=scope))
+
+
+@pytest.mark.parametrize('stages, seconds', [
+    ([], []), ([6, 7], [1]), ([1], [0]), ([9], [0]), (['06'], [0]), ([6, 6], [1, 2]),
+    ([6], [-1]), ([6], [100000000]), ([6], ['10分钟']), ([6], ['1.5']), ([6], [True]),
+])
+def test_duration_contract_rejects_invalid_pairs(production_contracts, stages, seconds):
+    params = dict(target_id=601001, stage_id=stages, duration=seconds)
+    with pytest.raises(MuliuCallContractError):
+        step = MuliuStep(**production_contracts.compile_step('preview-overseas-season-durations', params, '预检'))
+        production_contracts.validate(MuliuPlan('预检', [step], route_scope='overseas'))
+
+
 def test_compile_and_extract_repeat_with_multiple_variables_zips_by_index():
     contract = MuliuCallContract(
         name="pairs", path="/pairs", args=("head", "--item", "{item}", "{count}", "tail"),

@@ -10,7 +10,8 @@ from pathlib import Path
 
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuStep
 from .gmt_season import (
-    APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, PREVIEW_MATCH, PREVIEW_PREP, QUERY_STATUS, GmtError, SeasonRequest,
+    APPLY_DURATIONS, APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, PREVIEW_DURATIONS, PREVIEW_MATCH, PREVIEW_PREP,
+    QUERY_STATUS, GmtError, SeasonRequest,
 )
 from .gvg_topology import GVG_TOPOLOGY_PATH, validate_topology_steps
 from .server_environments import GVG_SCOPES
@@ -35,12 +36,17 @@ _SEASON_CONTRACTS = {
     "query-overseas-season-status": ("read", (QUERY_STATUS, "{target_id}"), ()),
     "preview-overseas-season-prep": ("read", (PREVIEW_PREP, "{target_id}", "{season_start_time}", "{scenario_ids}"), ()),
     "apply-overseas-season-prep": ("write", (APPLY_PREP, "{target_id}", "{season_start_time}", "{scenario_ids}", "{signature}"), ()),
+    "preview-overseas-season-durations": ("read", (PREVIEW_DURATIONS, "{target_id}", "{stage_id}", "{duration}"),
+                                            ("{stage_id}", "{duration}")),
+    "apply-overseas-season-durations": ("write", (APPLY_DURATIONS, "{target_id}", "{stage_id}", "{duration}", "{signature}"),
+                                          ("{stage_id}", "{duration}")),
     "preview-overseas-season-match": ("read", (PREVIEW_MATCH, "{target_id}", "{next_server_id}", "{scenario_id}"),
                                        ("{next_server_id}", "{scenario_id}")),
     "apply-overseas-season-match": ("write", (APPLY_MATCH, "{target_id}", "{next_server_id}", "{scenario_id}", "{signature}"),
                                      ("{next_server_id}", "{scenario_id}")),
 }
 _SEASON_VARIABLES = {
+    "stage_id": r"[2-8]", "duration": r"[0-9]{1,8}",
     "target_id": r"[1-9][0-9]{2,7}", "next_server_id": r"[1-9][0-9]{2,7}", "scenario_id": r"[1-9][0-9]{0,7}",
     "scenario_ids": r"(?:none|[1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7})*)",
     "season_start_time": r"(?:none|[0-9]{4}(?:-[0-9]{2}){5})", "signature": r"[a-f0-9]{64}",

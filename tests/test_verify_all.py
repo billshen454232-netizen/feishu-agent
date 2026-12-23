@@ -142,8 +142,8 @@ def test_d6_reference_is_narrow_and_read_only(tmp_path):
         for actual, original in zip(after['checks'][:-2], before['checks'], strict=True):
             if actual['id'] in {f'folding_index_contract.{mode}.ownership' for mode in ('static', 'active', 'empty')}:
                 for key in ('expected', 'actual'):
-                    assert actual[key]['contracts'] == original[key]['contracts'] + 5
-                    actual[key]['contracts'] -= 5
+                    assert actual[key]['contracts'] == original[key]['contracts'] + 7
+                    actual[key]['contracts'] -= 7
             assert actual == original
         assert [row['id'] for row in after['checks'][-2:]] == ['repo_hygiene.verify_all.entry',
                                                                'repo_hygiene.verify_all.credentials']

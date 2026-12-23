@@ -136,6 +136,7 @@ def safe_read(contract, mode):
                 ('query-overseas-season-status', 'query-status'),
                 ('preview-overseas-season-prep', 'preview-prep'),
                 ('preview-overseas-season-match', 'preview-match'),
+                ('preview-overseas-season-durations', 'preview-durations'),
             }
         )
     if mode == 'R':

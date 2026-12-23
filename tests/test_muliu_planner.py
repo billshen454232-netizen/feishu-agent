@@ -1083,6 +1083,23 @@ def assert_named_prompt(prompt):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('text, target, stages, durations, expected', [
+    ('把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', 6010, [6, 7], ['10 分钟', '5 分钟'], ['6', '600', '7', '300']),
+    ('海外 601001 战区结算预告期改为 2 天', 601001, [3], ['2 天'], ['3', '172800']),
+    ('海外 601001 关服时长改为 0 秒，跨服组队期改为 1d10h30m', 601001, [8, 5], [0, '1d10h30m'], ['8', '0', '5', '124200']),
+])
+async def test_named_duration_preview_with_folded_catalog(production_catalog, text, target, stages, durations, expected):
+    params = dict(target_id=target, stage_id=stages, duration=durations)
+    step = named_step('preview-overseas-season-durations', params)
+    ai = FakeAIClient([operation_steps([step], route_scope='overseas')])
+    result = await MuliuPlanner(ai, production_catalog, 10, enable_catalog_folding=True).create_plan_with_trace(text)
+    assert result.plan.steps[0].args == ['preview-durations', str(target), *expected]
+    assert result.plan.route_scope == 'overseas'
+    assert review_candidate(ai.prompts[1][1])['steps'][0]['params']['duration'] == expected[1::2]
+    assert all('禁止心算秒数' in prompt and '3=结算预告期' in prompt for _, prompt in ai.prompts)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('explicit', [False, True])
 async def test_named_match_preview_with_folded_catalog(production_catalog, explicit):
     text = '给海外战区 501201 匹配下赛季服务器 5013'

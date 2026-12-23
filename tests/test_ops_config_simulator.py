@@ -174,6 +174,7 @@ def test_gmt_query_requires_standard_confirmation(sandbox, host, region, combine
     (('query-status', '501201'), '只读查询需群内确认'),
     (('preview-prep', '5012', '明天10点', 'none'), '自动预检，修改需群内确认'),
     (('preview-match', '600001', '6001', '16', '5012', '17'), '自动预检，修改需群内确认'),
+    (('apply-durations', '601001', '3', '0', 'a' * 64), None),
     (('apply-prep', '5012', 'none', '16', 'a' * 64), None),
     (('apply-match', '600001', '6001', '16', 'a' * 64), None),
 ])
@@ -188,6 +189,25 @@ def test_season_mode_confirmation_policies(sandbox, args, label):
         assert result['route']['region'] == 'overseas'
     else:
         assert result['kind'] == 'error'
+
+
+@pytest.mark.parametrize('text, target, stages, durations, args, notes', [
+    ('把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', 6010, [6, 7], ['10 分钟', '5 分钟'],
+     ['6', '600', '7', '300'], ['匹配期', '600 秒 = 10分', '公示期', '300 秒 = 5分']),
+    ('海外 601001 战区结算预告期改为 2 天', 601001, [3], ['2 天'], ['3', '172800'], ['结算预告期', '172800 秒 = 2天']),
+    ('海外 601001 战区关服时长改为 1天10小时', 601001, [8], ['1天10小时'], ['8', '122400'], ['关服期', '122400 秒 = 1天10小时']),
+])
+def test_duration_preview_passes_all_five_checks(sandbox, text, target, stages, durations, args, notes):
+    client, answer, _ = sandbox
+    params = dict(target_id=target, stage_id=stages, duration=durations)
+    step = dict(contract='preview-overseas-season-durations', params=params, description='预检')
+    answer.return_value = json.dumps(dict(kind='operation', summary='预检', route_scope='overseas', steps=[step]))
+    result = client.post(URL, json={'text': text}, headers=_headers('viewer')).json()
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+    assert result['route']['region'] == 'overseas' and result['read_only']
+    assert result['execution_mode_label'] == '自动预检，修改需群内确认'
+    assert result['steps'][0]['args'] == ['preview-durations', str(target), *args]
+    assert [p['note'] for p in result['steps'][0]['parameters'][2:]] == notes
 
 
 def test_mode_t_unregistered_zone_named_preview_passes_all_checks(sandbox):
@@ -358,6 +378,8 @@ def test_catalog_and_page(configuration):
     contracts = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md').read_call_contracts().contracts
     cards = state['capabilities']
     assert [c['contract_name'] for c in cards] == [c.name for c in contracts]
+    durations = next(c for c in cards if c['contract_name'] == 'preview-overseas-season-durations')
+    assert len(durations['examples']) == 2 and '阶段 2–8' in durations['summary']
     match = next(c for c in cards if c['contract_name'] == 'preview-overseas-season-match')
     assert '给海外战区 501201 匹配下赛季服务器 5013' in match['examples']
     assert '剧本号可省略' in match['summary'] and '海外 Worker' in match['summary']

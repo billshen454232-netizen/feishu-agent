@@ -20,7 +20,7 @@ from .config import AppConfig
 from .conversation_log import ConversationLogEntry
 from .conversation import ConversationStore
 from .gmt_season import (
-    APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, SeasonRequest,
+    APPLY_DURATIONS, APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, SeasonRequest,
     is_gmt_season_apply, is_gmt_season_preview, verified_preview,
 )
 from .gmt_server_tab import GMT_TAB_PATH, GmtError, is_gmt_preview, parse_preview as parse_gmt_preview
@@ -848,7 +848,12 @@ class MessageJobProcessor:
             if not changed:
                 await self._reply_and_finish(job.message_id, f"当前配置无需修改。\n{detail}")
                 return
-            if resolved.matches:
+            if resolved.durations:
+                title = "修改战区结算阶段时长"
+                args = [APPLY_DURATIONS, str(resolved.target)]
+                for stage, seconds in resolved.durations:
+                    args.extend((str(stage), str(seconds)))
+            elif resolved.matches:
                 title = "匹配下赛季服务器"
                 if request.auto_hosts:
                     title += f"（自动沿用开放剧本 {resolved.matches[0].scenario}）"
@@ -878,7 +883,7 @@ class MessageJobProcessor:
         token = self._new_confirmation_token()
         card = build_plan_confirmation_card(write, request_message_id=job.message_id,
                                             confirmation_token=token, route_label=route.label,
-                                            detail=detail)
+                                            route_identifier=route.identifier, detail=detail)
         try:
             card_id = await self._feishu_client.reply_card(job.message_id, card)
         except Exception:

@@ -17,7 +17,7 @@ from .gmt_server_tab import (
 )
 from .muliu_plan import MuliuPlan, MuliuStep
 from .server_environments import ServerEnvironments
-from .utils.time_text import BEIJING
+from .utils.time_text import BEIJING, duration_parts, format_duration
 
 GMT_SEASON_PATH = "/home/serverGeneralScript/_bot/gmt_season"
 SEASON_PAGE = "/gm_cross_zone"
@@ -25,13 +25,15 @@ TIME_FORMAT = "%Y-%m-%d-%H-%M-%S"
 QUERY_STATUS = "query-status"
 PREVIEW_PREP, APPLY_PREP = "preview-prep", "apply-prep"
 PREVIEW_MATCH, APPLY_MATCH = "preview-match", "apply-match"
-PREVIEW_MODES = {PREVIEW_PREP, PREVIEW_MATCH}
-APPLY_MODES = {APPLY_PREP, APPLY_MATCH}
+PREVIEW_DURATIONS, APPLY_DURATIONS = "preview-durations", "apply-durations"
+PREVIEW_MODES = {PREVIEW_PREP, PREVIEW_MATCH, PREVIEW_DURATIONS}
+APPLY_MODES = {APPLY_PREP, APPLY_MATCH, APPLY_DURATIONS}
 PERMISSION_DENIED = "GMT 账号缺少 season 权限或登录会话已失效。"
 
 _ZONE_LIST = ("GET", "/api/season/settle/zone")
 _ZONE_DETAIL = ("POST", "/api/crossZone/list")
 _PROCESS = ("GET", "/get_season_process")
+_TIME = ("GET", "/api/season/time")
 _SCENARIO = ("POST", "/api/season/scenario")
 _SCENARIO_LIST = ("GET", "/api/season/scenario/list")
 _MATCHES = ("GET", "/gm_get_cross_zone_match_next_server_info")
@@ -256,6 +258,7 @@ class SeasonRequest:
     matches: tuple[MatchTarget, ...] = ()
     signature: str = ""
     auto_hosts: tuple[int, ...] = ()
+    durations: tuple[tuple[int, int], ...] = ()
 
     @property
     def required_phase(self) -> SeasonPhase:
@@ -305,6 +308,17 @@ class SeasonRequest:
             if len(set(matches)) != len(matches):
                 raise GmtError("目标服号与剧本的组合不得重复。")
             return cls(mode, server, matches=matches, signature=signature)
+        if mode in {PREVIEW_DURATIONS, APPLY_DURATIONS}:
+            if not 2 <= len(values) <= 14 or len(values) % 2:
+                raise GmtError("一次需指定 1 至 7 组结算阶段和时长。")
+            durations = {}
+            for stage, seconds in zip(values[::2], values[1::2]):
+                if not re.fullmatch(r"[2-8]", stage) or not re.fullmatch(r"[0-9]{1,8}", seconds):
+                    raise GmtError("仅可修改阶段 2–8，时长必须为非负整数秒（最多 8 位）。")
+                if int(stage) in durations:
+                    raise GmtError("结算阶段不得重复。")
+                durations[int(stage)] = int(seconds)
+            return cls(mode, server, signature=signature, durations=tuple(durations.items()))
         if mode == QUERY_STATUS and not values:
             return cls(mode, server)
         raise GmtError("GMT 赛季调用参数不符合合同。")
@@ -320,9 +334,62 @@ def _display_matches(targets: tuple[MatchTarget, ...]) -> str:
 
 def _signature(request: SeasonRequest) -> str:
     # Both ends sign the concrete zone and numeric arguments, never live display state.
-    values = (request.target, request.required_phase, request.mode.split("-", 1)[1],
-              request.start_time, request.scenarios, [asdict(target) for target in request.matches])
+    values = (request.target, request.required_phase, request.mode.split("-", 1)[1])
+    if request.durations:
+        values += (request.durations,)
+    else:
+        values += (request.start_time, request.scenarios, [asdict(target) for target in request.matches])
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True)
+class TimeDurations:
+    phase: SeasonPhase
+    next_time: int
+    current: dict[int, int]
+
+    def merge(self, request: SeasonRequest) -> dict[int, int]:
+        limit = self.current.get(SeasonPhase.ACTIVE)
+        if limit is not None and any(seconds > limit for _, seconds in request.durations):
+            raise GmtError("结算阶段时长不能超过阶段 1（赛季进行期）时长。")
+        target = {stage: seconds for stage, seconds in self.current.items() if stage != SeasonPhase.ACTIVE}
+        target.update(request.durations)
+        return target
+
+    def matches(self, request: SeasonRequest) -> bool:
+        return all(self.current.get(stage) == seconds for stage, seconds in request.durations)
+
+
+def _duration_rows(next_time: int, target: dict[int, int]) -> list[dict]:
+    rows = []
+    for stage, seconds in sorted(target.items()):
+        next_time = _unix_seconds(next_time + seconds)
+        day, hour, minute, second = duration_parts(seconds)
+        label = "关服时长" if stage == SeasonPhase.CLOSED else PHASE_LABELS[stage] + "时长"
+        rows.append(dict(seasonProcessId=stage, duration=seconds, label=label, time=next_time,
+                         day=day, hour=hour, minute=minute, second=second))
+    return rows
+
+
+def _duration_preview(receipt: dict, request: SeasonRequest, detail: str) -> tuple[str, SeasonRequest, bool]:
+    raw = _object(receipt["current_durations"])
+    if not raw or any(not re.fullmatch(r"[1-8]", stage) for stage in raw):
+        raise ValueError
+    current = {int(stage): _number(seconds, minimum=0) for stage, seconds in raw.items()}
+    times = TimeDurations(request.required_phase, _unix_seconds(receipt["next_time"]), current)
+    target = times.merge(request)
+    if receipt["target_durations"] != {str(stage): value for stage, value in target.items()}:
+        raise ValueError
+    lines = [detail]
+    for stage, seconds in request.durations:
+        old = format_duration(current[stage]) if stage in current else "未配置"
+        lines.append(f"{stage} · {PHASE_LABELS[stage]}：{old} → {format_duration(seconds)}")
+    lines.append("阶段时间配置预览 · 预计结束时间（UTC+8）")
+    for row in _duration_rows(times.next_time, target):
+        stage = row["seasonProcessId"]
+        end = datetime.fromtimestamp(row["time"], BEIJING)
+        lines.append(f"{stage} · {PHASE_LABELS[stage]}：{end:%Y-%m-%d %H:%M:%S}")
+    return "\n".join(lines), request, not times.matches(request)
 
 
 def parse_preview(log: str, request: SeasonRequest) -> tuple[str, str, bool]:
@@ -331,7 +398,7 @@ def parse_preview(log: str, request: SeasonRequest) -> tuple[str, str, bool]:
 
 
 def verified_preview(log: str, request: SeasonRequest) -> tuple[str, SeasonRequest, bool]:
-    """Rebuild the signed numeric request using only original hosts and the verified scenario."""
+    """Lock the resolved zone and optional auto scenario; keep the original requested changes."""
     try:
         receipt = _object(json.loads(log))
         zone_id = _number(receipt["zone_id"])
@@ -348,6 +415,10 @@ def verified_preview(log: str, request: SeasonRequest) -> tuple[str, SeasonReque
         signature = _signature(request)
         if not compare_digest(signature, receipt["signature"]):
             raise ValueError
+        request = replace(request, signature=signature)
+        detail = Zone(zone_id, source, ()).status(phase)
+        if request.mode == PREVIEW_DURATIONS:
+            return _duration_preview(receipt, request, detail)
         next_time = _unix_seconds(receipt["current_next_time"])
         scenarios = _id_list(receipt["current_scenarios"])
         matches = tuple(MatchTarget(_number(row["host"]), _number(row["scenario"]))
@@ -355,8 +426,6 @@ def verified_preview(log: str, request: SeasonRequest) -> tuple[str, SeasonReque
     except (TypeError, KeyError, ValueError) as exc:
         raise GmtError("GMT 赛季预检结果与原请求不一致。") from exc
 
-    request = replace(request, signature=signature)
-    detail = Zone(zone_id, source, ()).status(phase)
     if request.matches:
         if auto:
             detail += f"\n自动沿用战区已配置的开放剧本：{request.matches[0].scenario}"
@@ -499,6 +568,31 @@ class GmtSeasonClient:
         return Process(phase, _process_time_seconds(body.get("nowProcessTime"), context("nowProcessTime")),
                        _process_time_seconds(body.get("nextProcessTime"), context("nextProcessTime")))
 
+    def read_time_durations(self, zone: Zone) -> TimeDurations:
+        def context(field: str) -> str:
+            return _field(_TIME, field, zone.zone_id)
+
+        body = _object(self._request(*_TIME, params={"select_server": zone.server_str}))
+        _check_read_status(body)
+        if body.get("result") != "SUCCESS":
+            raise GmtError("GMT 未确认阶段时长查询成功。")
+        ret = _object(body.get("ret"), context("ret"))
+        _check_read_status(ret)
+        if "hostNum" in ret and _number(ret["hostNum"], context=context("hostNum")) != zone.zone_id:
+            raise GmtError("GMT 阶段时长回执的战区与请求不一致。")
+        phase = SeasonPhase(_number(ret.get("nowSeasonProcessId"), maximum=8, context=context("nowSeasonProcessId")))
+        next_time = _unix_seconds(ret.get("nextProcessTime"), context("nextProcessTime"))
+        current = {}
+        for item in _array(ret.get("seasonProcessDuration"), context("seasonProcessDuration")):
+            row = _object(item, context("seasonProcessDuration[]"))
+            stage = _number(row.get("seasonProcessId"), maximum=8, context=context("seasonProcessId"))
+            if stage in current:
+                raise GmtError("GMT 返回了重复的赛季阶段。")
+            current[stage] = _number(row.get("duration"), minimum=0, context=context("duration"))
+        if not current:
+            raise GmtError("GMT 未返回赛季阶段时长配置。")
+        return TimeDurations(phase, next_time, current)
+
     def read_scenarios(self, zone: Zone) -> tuple[int, tuple[int, ...]]:
         body = _unwrap(self._request(*_SCENARIO, json={"serverList": [zone.server_str]}))
         rows = _array(body, _field(_SCENARIO, "data", zone.zone_id))
@@ -546,6 +640,8 @@ class GmtSeasonClient:
         if any(registered_region(self.assets, host) != "overseas" for host in request.match_hosts):
             raise GmtError("匹配目标服必须已在资产表登记为海外。")
         zone = self.resolve_zone(request.target, apply=request.mode in APPLY_MODES)
+        if request.mode in {PREVIEW_DURATIONS, APPLY_DURATIONS}:
+            return self._durations(zone, replace(request, target=zone.zone_id))
         process = self.read_process(zone)
         if request.mode == QUERY_STATUS:
             season, scenarios = self.read_scenarios(zone)
@@ -560,6 +656,29 @@ class GmtSeasonClient:
         if request.mode == APPLY_MATCH:
             return self._apply_match(zone, request.matches)
         return self._apply_prep(zone, process, request)
+
+    def _durations(self, zone: Zone, request: SeasonRequest) -> str:
+        times = self.read_time_durations(zone)
+        _require_phase(times, SeasonPhase.ACTIVE)
+        signature = _signature(request)
+        if request.mode == APPLY_DURATIONS and not compare_digest(signature, request.signature):
+            raise GmtError("GMT 预检签名不一致，战区或目标参数已变化，请重新发起。")
+        target = times.merge(request)
+        if request.mode == PREVIEW_DURATIONS:
+            return json.dumps(dict(zone_id=zone.zone_id, source=zone.source, phase=times.phase,
+                                   next_time=times.next_time, current_durations=times.current,
+                                   target_durations=target, signature=signature), separators=(",", ":"))
+        if times.matches(request):
+            return f"战区 {zone.zone_id}\n当前配置无需修改。"
+        payload = {"select_server": zone.server_str, "list": _duration_rows(times.next_time, target)}
+
+        def submit() -> None:
+            body = self._request("POST", "/api/season/time/set", json=payload, write=True)
+            _require_write_success(body)
+            _require_write_success(body.get("ret"), require_code=True)
+
+        _write_and_verify("结算阶段时长", [], submit, lambda: self.read_time_durations(zone).matches(request))
+        return f"战区 {zone.zone_id}\n结算阶段时长已生效（回读确认）。"
 
     def _preview(self, zone: Zone, process: Process, request: SeasonRequest) -> str:
         receipt = {"zone_id": zone.zone_id, "source": zone.source, "phase": process.phase,
@@ -661,7 +780,7 @@ def _match_items(body: Any, zone_id: int, field: str = "ret") -> list:
     raise GmtError("GMT 匹配回读结构无法识别。")
 
 
-def _require_phase(process: Process, expected: SeasonPhase) -> None:
+def _require_phase(process: Process | TimeDurations, expected: SeasonPhase) -> None:
     if process.phase != expected:
         raise GmtError(f"当前阶段 {process.phase.value}（{PHASE_LABELS[process.phase]}），仅允许在{PHASE_LABELS[expected]}执行。")
 

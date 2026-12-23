@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
 from .ai_client import generate_with_provenance
-from .gmt_season import TIME_FORMAT, is_gmt_season_apply
+from .gmt_season import GMT_SEASON_PATH, PREVIEW_DURATIONS, TIME_FORMAT, is_gmt_season_apply
 from .asset_grounding import AssetGrounding
 from .planner_lookup import LOOKUP_RULE, lookup_object, run_lookup
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
@@ -28,7 +28,7 @@ from .muliu_script_catalog import (
 from .muliu_catalog_index import (
     CatalogModeIndex, CatalogRecallHintStore, mentions_gmt_tab, normalize_recall_query, requests_basic_info_and_gmt_tab,
 )
-from .utils.time_text import BEIJING, TimeTextError, parse_time_text
+from .utils.time_text import BEIJING, TimeTextError, parse_duration_seconds, parse_time_text
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`�
 - “查海外 DEV GVG 时间”“海外 GVG 4 当前时间”用模式 A `basic-overseas-cluster-4-ctime`，params 为空对象。海外中心 Debug 开服时间查状态、还原到当前、指定时间分别用模式 F `check-overseas-gvg-start-time`、`reset-overseas-gvg-start-time`、`set-overseas-gvg-start-time`，前两项无需参数，指定时间只填 timestamp。三者均单步确认。
 - 海外模式 R 拓扑查询 `list-overseas-gvg-connections`，启停预检 `preview-overseas-gvg-topology`，scope 填 overseas_devgvg。重启依次 preview-stop、preview-start，停服级联依赖，启动仅起中心。查询 NSLG_GVGZONENUM 连接配置用 `list-overseas-gvg-config` 或国服 `list-weekly-gvg-config`（cn），不得生成配置写入或带签名的启停。
 - 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，查询生成 query，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。仅前置配置单改一项时另一项填 `none`。
+- 模式 T 修改结算阶段时长用 `preview-overseas-season-durations`，不是匹配服务器、关服或修改预告开始时间。仅阶段 1 期间可改 2=锁名额预告期、3=结算预告期、4=本服组队期、5=跨服组队期、6=匹配期、7=公示期、8=关服期。只填指定项，`stage_id` 与 `duration` 用对应数组，时长原样保留，禁止心算秒数。如 `{"target_id":"6010","stage_id":["6","7"],"duration":["10 分钟","5 分钟"]}`。
 - 模式 T 的 `target_id` 若为海外战区号（如 501201、600001），不要求登记在普通测试服资产表中。只要未登记为国服（cn），初判、语义复核和修复均不得仅因未在受控资产表登记而 reject 或 clarify；参数齐全时按模式 T 生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。普通游戏服号仍须登记，匹配的 `next_server_id` 必须已登记为海外普通服。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
 - 唯一例外：模式 T 匹配下赛季服务器只需目标战区/服号和下赛季目标服号，剧本号可省略。例「给海外战区 501201 匹配下赛季服务器 5013」直接生成 `preview-overseas-season-match`，`params` 为 `{"target_id":"501201","next_server_id":["5013"]}`。省略 `scenario_id` 等同 `auto`，由海外 Worker 预检自动读取战区已配置的唯一开放剧本，初判、复核和修复不得追问赛季或剧本，不得猜号。用户显式给出剧本号时原样传 `scenario_id` 数组，一个共用或逐服一一对应。
@@ -903,16 +904,23 @@ SEASON_TIME_VARIABLE = "season_start_time"
 
 
 def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) -> MuliuPlan:
-    """Replace time text with Unix seconds or canonical GMT Beijing time.
+    """Normalize preview durations to seconds and timestamps to Unix or GMT Beijing time.
 
-    Only time slots in contracts that otherwise
-    match the step are touched; everything else is left for contract
-    validation. The readable time is appended to the step description so the
-    confirmation card shows what the number means.
+    Stage durations repeat in pairs and are displayed by the verified preview.
+    For timestamps, append readable time to the step description.
     """
     converted_steps = []
     changed = False
     for step_number, step in enumerate(plan.steps, start=1):
+        if step.path == GMT_SEASON_PATH and step.args[:1] == [PREVIEW_DURATIONS]:
+            args = list(step.args)
+            try:
+                args[3::2] = [str(parse_duration_seconds(value)) for value in args[3::2]]
+            except TimeTextError as exc:
+                raise MuliuPlanError(f"步骤 {step_number} 的时长无法确定性换算：{exc}") from exc
+            changed |= args != step.args
+            converted_steps.append(replace(step, args=args))
+            continue
         positions = _time_positions(step, call_contracts)
         if not positions:
             converted_steps.append(step)

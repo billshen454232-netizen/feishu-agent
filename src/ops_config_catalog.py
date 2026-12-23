@@ -20,6 +20,7 @@ _VARIABLE_LABELS = {
     "value": "设置值", "scope": "环境范围", "operation": "操作类型", "preview_mode": "预检类型",
     "change_id": "变更单号", "signature": "确认凭据",
     "target_id": "战区号或普通服号", "next_server_id": "目标下赛季服号", "scenario_id": "目标剧本",
+    "stage_id": "结算阶段编号", "duration": "阶段时长（秒）",
     "season_start_time": "锁名额预告时间（东八区）", "scenario_ids": "开放剧本（按顺序）",
 }
 _LITERAL_LABELS = {
@@ -33,6 +34,7 @@ _LITERAL_LABELS = {
     "--cleanup-legacy": "清理旧版自动补丁", "--restore-auto": "还原自动热更", "list": "查询连接",
     "preview-keep": "预检保留连接", "preview-restore": "预检恢复连接", "weeklygvg": "周更 GVG",
     "preview": "预检改动", "apply": "应用改动",
+    "preview-durations": "预检结算阶段时长", "apply-durations": "修改结算阶段时长",
 }
 
 # Presentation hints for contracts sharing the same section or path. Executable facts
@@ -103,7 +105,9 @@ _DISPLAY = {
     "preview-gmt-server-tab": ("S", "预检 GMT 选服页签修改", r"改为"),
     "apply-gmt-server-tab": ("S", "应用 GMT 选服页签修改", ""),
     "query-overseas-season-status": ("T", "查询海外 GMT 战区赛季状态", r"查询海外"),
-    "preview-overseas-season-prep": ("T", "预检海外战区赛季前置配置", r"把海外"),
+    "preview-overseas-season-prep": ("T", "预检海外战区赛季前置配置", r"把海外.*锁名额"),
+    "preview-overseas-season-durations": ("T", "预检海外战区结算阶段时长", r"海外.*(?:匹配期时长|结算预告期)"),
+    "apply-overseas-season-durations": ("T", "修改海外战区结算阶段时长", ""),
     "apply-overseas-season-prep": ("T", "应用海外战区赛季前置配置", ""),
     "preview-overseas-season-match": ("T", "预检海外战区下赛季匹配", r"给海外战区"),
     "apply-overseas-season-match": ("T", "应用海外战区下赛季匹配", ""),
@@ -200,6 +204,8 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
             summary = "按服号只读查询 GMT 当前赛季和剧本，支持与同区基础信息同单查询，需群内确认。"
         elif name == "query-overseas-season-status":
             summary = "只读查询需群内确认。"
+        elif name == "preview-overseas-season-durations":
+            summary = "赛季进行期可调整阶段 2–8 的时长。自动换算秒数，预检展示预计结束时间，修改需群内确认。"
         elif name == "preview-overseas-season-match":
             summary = ("只需战区号或服号和下赛季目标服号。剧本号可省略，海外 Worker 预检时自动沿用战区唯一的开放剧本；"
                        "也可指定一个共用剧本或逐服指定剧本。修改需群内确认。")

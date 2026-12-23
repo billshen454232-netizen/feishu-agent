@@ -48,7 +48,8 @@ WRITE_SCENARIO = SCENARIO + '/set'
 WRITE_TIME = '/set_season_settle_start'
 READ_MATCH = '/gm_get_cross_zone_match_next_server_info'
 WRITE_MATCH = '/gm_set_cross_zone_next_server'
-WRITES = {WRITE_SCENARIO, WRITE_TIME, WRITE_MATCH}
+WRITE_DURATIONS = TIME + '/set'
+WRITES = {WRITE_SCENARIO, WRITE_TIME, WRITE_MATCH, WRITE_DURATIONS}
 
 
 def multipart(request):
@@ -75,6 +76,7 @@ class FakeSeason:
         self.phase = 1
         self.next = start_time_seconds(OLD)
         self.scenarios = [16]
+        self.durations = {1: 259200, 8: 0, 7: 30, 6: 60, 5: 65, 4: 3600, 3: 600, 2: 60}
         self.zones = {'501201_GM': ['5012', 5013], '600001_GM': [6001]}
         self.offline_zones = set()
         self.calls = []
@@ -116,7 +118,16 @@ class FakeSeason:
                  'sub_server_list': self.zones[key], 'data': {'season': 9}}
                 for key in batch if key not in self.offline_zones
             ]})
-        assert path != TIME
+        if path == TIME:
+            assert request.method == 'GET' and dict(params) == {'select_server': '601001_GM'}
+            return self.reply(self.time_body())
+        if path == WRITE_DURATIONS:
+            assert request.method == 'POST' and request.headers['content-type'] == 'application/json'
+            payload = json.loads(request.content)
+            self.forms.append(payload)
+            assert payload['select_server'] == '601001_GM'
+            self.durations.update({row['seasonProcessId']: row['duration'] for row in payload['list']})
+            return self.reply({'result': 'SUCCESS', 'ret': {'code': 0}})
         if path in {PROCESS, SCENARIO + '/list', WRITE_TIME}:
             assert request.method == 'GET' and params['select_server'] in self.zones
         if path == PROCESS:
@@ -156,6 +167,13 @@ class FakeSeason:
                 for row in targets if row['scenarioId'] == scenario
             ]}
         return self.reply({'result': 'SUCCESS', 'ret': {'msg': 'SUCCESS'}})
+
+    def time_body(self):
+        return {'result': 'SUCCESS', 'ret': {
+            'hostNum': 601001, 'nowSeasonProcessId': self.phase, 'nextProcessTime': self.next,
+            'seasonProcessDuration': [{'seasonProcessId': stage, 'duration': value}
+                                      for stage, value in self.durations.items()],
+        }}
 
 
 @pytest.fixture
@@ -785,6 +803,127 @@ def test_query_reports_normalized_status_only(season):
     assert not WRITES.intersection(remote.calls)
 
 
+@pytest.mark.parametrize('target, reads', [('601001', [TIME]), ('6010', [ZONE_LIST, DETAIL, TIME])])
+def test_duration_preview_resolves_zone_and_apply_merges_latest(season, target, reads):
+    client, remote = season
+    remote.zones['601001_GM'] = [6010]
+    remote.calls.clear()
+    request = SeasonRequest.from_args(['preview-durations', target, '7', '0', '6', '122705'])
+    log = client.execute(request)
+    receipt = json.loads(log)
+    assert remote.calls == reads
+    assert receipt['zone_id'] == 601001 and receipt['phase'] == 1 and receipt['next_time'] == remote.next
+    assert receipt['source'] == (6010 if target == '6010' else None)
+    assert receipt['current_durations']['1'] == 259200
+    assert receipt['target_durations'] == {'2': 60, '3': 600, '4': 3600, '5': 65, '6': 122705, '7': 0, '8': 0}
+    detail, resolved, changed = verified_preview(log, request)
+    assert changed and resolved.target == 601001
+    assert '公示期：30秒 → 0秒' in detail and '匹配期：1分 → 1天10小时5分5秒' in detail
+    assert 'UTC+8' in detail and '锁名额预告期：2026-12-25 10:01:00' in detail
+    assert '关服期：2026-12-26 21:17:10' in detail
+    receipt['target_durations']['6'] = 1
+    with pytest.raises(GmtError):
+        verified_preview(json.dumps(receipt), request)
+    remote.durations[2] = 3661
+    remote.next += 123
+    remote.calls.clear()
+    assert '回读确认' in client.execute(replace(resolved, mode='apply-durations'))
+    assert remote.calls == [TIME, WRITE_DURATIONS, TIME]
+    labels = ['锁名额预告期时长', '结算预告期时长', '本服组队期时长', '跨服组队期时长', '匹配期时长', '公示期时长', '关服时长']
+    rows = []
+    end = remote.next
+    for stage, (label, seconds) in enumerate(zip(labels, [3661, 600, 3600, 65, 122705, 0, 0]), 2):
+        end += seconds
+        rows.append(dict(seasonProcessId=stage, label=label, duration=seconds, time=end,
+                         day=seconds // 86400, hour=seconds // 3600 % 24, minute=seconds // 60 % 60, second=seconds % 60))
+    assert remote.forms == [{'select_server': '601001_GM', 'list': rows}]
+
+
+@pytest.mark.parametrize('pairs', [[], ['1', '0'], ['9', '0'], ['02', '1'], ['2'], ['6', '1', '6', '0'],
+                                   ['6', '0'] * 8, ['6', '-1'], ['6', '10分'], ['6', '100000000']])
+def test_duration_request_rejects_bad_pairs(pairs):
+    with pytest.raises(GmtError):
+        SeasonRequest.from_args(['preview-durations', '601001', *pairs])
+
+
+def test_duration_noop_and_optional_stage_one(season):
+    client, remote = season
+    del remote.durations[1]
+    write, _, changed = preview(client, 'preview-durations', '601001', '6', '60', '8', '0')
+    assert not changed and '无需修改' in client.execute(write)
+    assert not remote.forms
+    write, _, changed = preview(client, 'preview-durations', '601001', '3', '172800')
+    assert changed and '回读确认' in client.execute(write)
+    assert remote.durations[3] == 172800
+
+
+@pytest.mark.parametrize('phase, seconds, error', [(6, '1', '当前阶段 6'), (1, '259201', '超过阶段 1')])
+def test_duration_preview_guardrails(season, phase, seconds, error):
+    client, remote = season
+    remote.phase = phase
+    with pytest.raises(GmtError, match=error):
+        preview(client, 'preview-durations', '601001', '6', seconds)
+    assert remote.calls.count(TIME) == 1 and not remote.forms
+
+
+@pytest.mark.parametrize('failure', ['phase', 'limit', 'signature', 'stage', 'duration'])
+def test_duration_apply_rechecks_before_submit(season, failure):
+    client, remote = season
+    write, _, _ = preview(client, 'preview-durations', '601001', '6', '600')
+    if failure == 'phase':
+        remote.phase = 2
+    elif failure == 'limit':
+        remote.durations[1] = 599
+    elif failure == 'signature':
+        write = replace(write, signature='0' * 64)
+    else:
+        write = replace(write, durations=((7, 600),) if failure == 'stage' else ((6, 601),))
+    remote.calls.clear()
+    with pytest.raises(GmtError, match='当前阶段|超过阶段 1|签名'):
+        client.execute(write)
+    assert remote.calls == [TIME]
+
+
+@pytest.mark.parametrize('field, value', [
+    ('hostNum', 601002), ('nextProcessTime', 'tomorrow'), ('nowSeasonProcessId', True),
+    ('seasonProcessDuration', []), ('seasonProcessDuration', [{'seasonProcessId': 6, 'duration': -1}]),
+    ('seasonProcessDuration', [{'seasonProcessId': 6, 'duration': 0}] * 2), ('ret', []), ('result', None),
+])
+def test_duration_bad_time_response_fails_closed(season, field, value):
+    client, remote = season
+    body = remote.time_body()
+    (body if field in body else body['ret'])[field] = value
+    remote.overrides[TIME] = lambda _: remote.reply(body)
+    with pytest.raises(GmtError):
+        preview(client, 'preview-durations', '601001', '6', '600')
+    assert not remote.forms
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'missing-code', 'readback', 'mismatch', 'rejected'])
+def test_duration_write_never_retries(season, failure):
+    client, remote = season
+    write, _, _ = preview(client, 'preview-durations', '601001', '6', '600', '7', '300')
+
+    def submit(request):
+        if failure == 'timeout':
+            return timeout(request)
+        if failure == 'readback':
+            remote.overrides[TIME] = timeout
+        remote.durations[6] = 600  # Only one of two requested stages took effect.
+        ret = {} if failure == 'missing-code' else {'code': -1 if failure == 'rejected' else 0}
+        return remote.reply({'result': 'SUCCESS', 'ret': ret})
+
+    remote.overrides[WRITE_DURATIONS] = submit
+    remote.calls.clear()
+    if failure == 'rejected':
+        with pytest.raises(GmtError, match='明确拒绝'):
+            client.execute(write)
+    else:
+        with pytest.raises(GmtResultUnknown, match='勿重试'):
+            client.execute(write)
+    assert remote.calls == [TIME, WRITE_DURATIONS] + ([TIME] if failure in {'readback', 'mismatch'} else [])
+
+
 def plan(*args, scope='overseas'):
     return MuliuPlan('测试海外战区赛季', [MuliuStep(GMT_SEASON_PATH, list(args), '操作战区赛季')], route_scope=scope)
 
@@ -822,6 +961,7 @@ def test_season_contract_firewall_and_routing_are_independently_closed():
 
 @pytest.mark.parametrize(('name', 'params'), [
     ('apply-overseas-season-prep', {'season_start_time': 'none', 'scenario_ids': '17'}),
+    ('apply-overseas-season-durations', {'stage_id': [6], 'duration': [600]}),
     ('apply-overseas-season-match', {'next_server_id': ['6001'], 'scenario_id': ['17']}),
 ])
 def test_planner_cannot_emit_named_apply(name, params):
@@ -884,7 +1024,8 @@ async def claim_execute(store, worker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', ['single-match', 'multi-match', 'auto-match', 'timeout-match', 'partial-prep', 'noop-prep', 'query'])
+@pytest.mark.parametrize('operation', ['single-match', 'multi-match', 'auto-match', 'timeout-match', 'partial-prep',
+                                       'noop-prep', 'query', 'durations', 'noop-durations'])
 async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_path, monkeypatch, operation):
     remote = FakeSeason()
     remote.zones['601001_GM'] = ['6010', 9999]
@@ -899,6 +1040,9 @@ async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_pat
             remote.overrides[WRITE_MATCH] = timeout
     elif operation == 'query':
         args = ['query-status', '5012']
+    elif operation.endswith('durations'):
+        args = ['preview-durations', '6010', '6', '600', '7', '300'] if operation == 'durations' else [
+            'preview-durations', '601001', '6', '60']
     elif operation == 'partial-prep':
         args = ['preview-prep', '6010', NEW, '17']
         remote.overrides[WRITE_TIME] = timeout
@@ -919,18 +1063,23 @@ async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_pat
             done = store.complete_worker_job('om_req', 'test-worker', status='done')
             receipt = result.step_results[0].log
             await processor.present_gmt_season_preview(done, parse_plan(job.plan_json), receipt)
-            if operation == 'noop-prep':
+            if operation.startswith('noop-'):
                 assert '无需修改' in feishu.replies[-1][1]
                 assert store.claim_next_worker_job('test-worker') is None
                 return
             signature = json.loads(receipt)['signature']
             card = json.dumps(feishu.replies[-1][1], ensure_ascii=False)
             assert '战区：' in card and '当前阶段' in card
+            assert '受控路由：route-overseas' in card and '未确定' not in card
             if args[1] == '6010':
                 assert '601001（来源服 6010）' in card
             assert signature not in card and 'private-' not in card
         pending = store.get('om_req')
         assert pending.status == 'awaiting_confirmation'
+        if operation == 'durations':
+            write = parse_plan(pending.plan_json)
+            assert '修改战区结算阶段时长' in card and '阶段时间配置预览' in card
+            assert write.steps[0].args == ['apply-durations', '601001', '6', '600', '7', '300', signature]
         if operation == 'auto-match':
             assert '自动沿用战区已配置的开放剧本：16' in card
             write = parse_plan(pending.plan_json)
@@ -948,7 +1097,9 @@ async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_pat
         await processor.process_card_action(user_id='ou_requester', **kwargs)
         start = len(remote.calls)
         _, result = await claim_execute(store, worker)
-        if operation != 'query':
+        if operation == 'durations':
+            assert remote.calls[start:] == [SEASON_PAGE, TIME, WRITE_DURATIONS, TIME]
+        elif operation != 'query':
             assert not {ZONE_LIST, DETAIL, TIME, SCENARIO + '/list'}.intersection(remote.calls[start:])
         if operation == 'auto-match':
             assert remote.calls[start:] == [SEASON_PAGE, PROCESS, WRITE_MATCH, READ_MATCH]
@@ -983,6 +1134,7 @@ async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('role', 'args'), [
+    ('gateway', ['apply-durations', '601001', '6', '600', 'a' * 64]),
     ('gateway', ['apply-prep', '5012', 'none', '16', 'a' * 64]),
     ('gateway', ['apply-match', '5012', '6001', '16', 'a' * 64]),
     ('local', ['query-status', '5012']), ('local', ['preview-prep', '5012', 'none', '16']),

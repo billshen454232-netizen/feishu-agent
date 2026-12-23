@@ -88,12 +88,15 @@ def test_resolve_plan_modes_in_step_order():
 @pytest.mark.parametrize('query', [
     '查询海外 GMT 501201 战区赛季阶段', '把海外5012战区的锁名额预告时间设成明天10点',
     '海外 600001 匹配下赛季服务器 6001 剧本16',
+    '把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', '海外 601001 战区结算预告期改为 2 天',
+    '阶段时长', '海外 GMT 结算阶段时长', '公示期时长', '关服时长', '跨服组队期时长', '本服组队期时长',
 ])
 def test_folded_catalog_recalls_season_mode(query):
     folded = CatalogModeIndex().build_folded_catalog(FULL, query, top_k=1)
     assert folded.folded and 'T' in folded.selected_modes
     section = next(m for m in parse_catalog_sections(folded.catalog_text).modes if m.mode_id == 'T')
-    assert len(section.contracts) == 5
+    assert len(section.contracts) == 7
+    assert {'preview-overseas-season-durations', 'apply-overseas-season-durations'} <= {c['name'] for c in section.contracts}
 
 
 def test_sections_and_unique_ownership():
@@ -105,7 +108,7 @@ def test_sections_and_unique_ownership():
     assert '#### ' in next(m.text for m in sections.modes if m.mode_id == 'O')
     assert not sections.unassigned_contracts
     names = [c['name'] for m in sections.modes for c in m.contracts]
-    assert len(names) == len(set(names)) == 68
+    assert len(names) == len(set(names)) == 70
     assert set(names) == {c.name for c in parse_call_contracts(FULL).contracts}
     for mode in sections.modes:
         assert mode.contracts and all(c['path'] in mode.paths for c in mode.contracts)

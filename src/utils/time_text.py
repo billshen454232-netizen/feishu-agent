@@ -35,6 +35,42 @@ class ConvertedTime:
     display: str  # "2026-11-07 10:00 北京时间"
 
 
+_DURATION = re.compile(
+    r"(?:([0-9]{1,8}) *(?:天|d) *)?"
+    r"(?:([0-9]{1,8}) *(?:小时|时|h) *)?"
+    r"(?:([0-9]{1,8}) *(?:分钟|分|m) *)?"
+    r"(?:([0-9]{1,8}) *(?:秒钟|秒|s))?", re.IGNORECASE | re.ASCII,
+)
+_DURATION_UNITS = ((86400, "天"), (3600, "小时"), (60, "分"), (1, "秒"))
+
+
+def parse_duration_seconds(text: str) -> int:
+    """Accept bare seconds or ordered, non-repeating day/hour/minute/second units."""
+    raw = text.strip(" ") if isinstance(text, str) else ""
+    if re.fullmatch(r"[0-9]{1,8}", raw):
+        return int(raw)
+    match = _DURATION.fullmatch(raw)
+    if not raw or not match:
+        raise TimeTextError("请提供非负整数秒或明确的时长，如 1天10小时、10分钟。")
+    seconds = sum(int(value or 0) * unit for value, (unit, _) in zip(match.groups(), _DURATION_UNITS))
+    if seconds > 99_999_999:
+        raise TimeTextError("时长不能超过 99999999 秒。")
+    return seconds
+
+
+def duration_parts(seconds: int) -> tuple[int, ...]:
+    parts = []
+    for unit, _ in _DURATION_UNITS:
+        value, seconds = divmod(seconds, unit)
+        parts.append(value)
+    return tuple(parts)
+
+
+def format_duration(seconds: int) -> str:
+    return "".join(f"{value}{label}" for value, (_, label) in zip(duration_parts(seconds), _DURATION_UNITS)
+                   if value) or "0秒"
+
+
 def parse_time_text(text: str, *, now: datetime | None = None) -> ConvertedTime:
     """Convert a Beijing-time text (or an existing Unix timestamp) to a timestamp.
 

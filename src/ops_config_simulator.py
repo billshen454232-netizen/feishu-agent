@@ -10,7 +10,7 @@ import httpx
 from pathlib import PurePosixPath
 from typing import Any
 
-from .gmt_season import is_gmt_season_apply, is_gmt_season_preview
+from .gmt_season import PHASE_LABELS, is_gmt_season_apply, is_gmt_season_preview
 from .gmt_server_tab import GMT_TAB_PATH, is_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH
 from .gvg_topology import GVG_TOPOLOGY_PATH, build_topology_plan, topology_request
@@ -20,7 +20,7 @@ from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuP
 from .muliu_routing import MuliuPlanRouteResolver, MuliuRoutingError
 from .muliu_script_catalog import MuliuCallContract, MuliuCallContractError, MuliuCallContracts
 from .ops_config_catalog import capability_title, parameter_token
-from .utils.time_text import TimeTextError, parse_time_text
+from .utils.time_text import TimeTextError, format_duration, parse_time_text
 
 _CHECKS = ("规划生成", "合同校验", "防火墙", "路由解析", "执行模式")
 _LABELS = {
@@ -48,6 +48,7 @@ _VALIDATION_REASONS = (
     ("双目标合服", "双目标合服的来源服与目标服必须互不相同"),
     ("范围路由", "计划指定的区域超出合同允许的范围"),
     ("必须声明 cn 或 overseas", "范围查询需要明确国服或海外"),
+    ("时长无法确定性换算", "请填写非负整数秒或明确的时长，如 1天10小时"),
     ("时间无法确定性换算", "时间无法换算，请填写具体日期与时刻"),
     ("不在允许目录", "脚本不在允许目录内"),
     ("命中拦截", "步骤命中防火墙拦截规则"),
@@ -117,6 +118,10 @@ def _step_view(index: int, step: MuliuStep, contract: MuliuCallContract) -> dict
         note = None
         if variable == "scenario_id" and value == "auto":
             note = "海外 Worker 预检时自动沿用战区唯一的开放剧本"
+        if variable == "stage_id":
+            note = PHASE_LABELS[int(value)]
+        if variable == "duration":
+            note = f"{value} 秒 = {format_duration(int(value))}"
         if variable == "timestamp":
             try:
                 note = parse_time_text(value).display
