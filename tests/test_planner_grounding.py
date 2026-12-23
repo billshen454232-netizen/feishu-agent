@@ -41,6 +41,44 @@ def test_grounding_separates_temporal_and_business_parameters(assets):
     assert not AssetGrounding.build(assets, '国服 DEV GVG 中心号 260005 查时').targets
 
 
+def test_season_grounding_defers_unregistered_zone_to_worker(assets):
+    text = '把海外 501201 战区的锁名额预告时间改为 2026-12-26 10:00，开放剧本按 1003 配置'
+    facts = AssetGrounding.build(assets, text)
+    assert facts.targets == facts.gmt_zone_candidates == ('501201',)
+    assert facts.candidates == ('501201', '1003')
+    prompt = facts.prompt()
+    assert '501201：不在普通测试服资产表中（若为海外模式 T 战区号，交由海外 Worker 预检向 GMT 实时核验；普通服操作仍按未登记处理）' in prompt
+    assert '501201：未在受控测试服资产中登记' not in prompt
+    assert '匹配目标服 next_server_id 仍必须已登记为海外普通服' in prompt
+
+
+@pytest.mark.parametrize('text', ['国服9999清档', '海外9999清档', '给海外战区 600001 匹配下赛季服务器 9999 对应剧本 16'])
+def test_grounding_still_blocks_unregistered_ordinary_server(assets, text):
+    facts = AssetGrounding.build(assets, text)
+    assert '9999：未在受控测试服资产中登记' in facts.prompt()
+    decision = classify_block('clarify', '缺少时间', text, facts)
+    assert decision.code == BlockCode.BLOCK_UNKNOWN_SERVER and decision.unknown_ids == ('9999',)
+
+
+@pytest.mark.parametrize(('reason', 'code'), [
+    ('缺少时间', BlockCode.BLOCK_MISSING_PARAM), ('请说明', BlockCode.BLOCK_CLARIFY),
+])
+def test_season_clarify_is_not_reclassified_as_unknown_server(assets, reason, code):
+    text = '把海外 501201 战区改一下锁名额时间'
+    facts = AssetGrounding.build(assets, text)
+    assert classify_block('clarify', reason, text, facts).code == code
+    assert classify_block('MuliuRoutingError', '', text, facts, unknown_ids=('501201',)).code == BlockCode.BLOCK_UNKNOWN_SERVER
+
+
+def test_season_grounding_does_not_exempt_cn_targets(assets):
+    text = '查询海外 2019 战区赛季阶段'
+    facts = AssetGrounding.build(assets, text)
+    assert not facts.gmt_zone_candidates
+    assert '2019：已登记测试服（cn/weekly' in facts.prompt()
+    decision = classify_block('MuliuRoutingError', '目标服登记为国服', text, facts, cross_region=True)
+    assert decision.code == BlockCode.BLOCK_CROSS_REGION
+
+
 @pytest.mark.asyncio
 async def test_one_snapshot_for_lookup_compilation_review_and_audit(assets):
     source, catalog = Mock(return_value=assets), SingleReadCatalog()
@@ -86,6 +124,7 @@ async def test_grounding_in_both_repair_prompts_and_refresh_between_requests(ass
     for _, prompt in ai.prompts:
         assert '2019：已登记测试服（cn/weekly，route_region=cn）' in prompt
         assert '整单一次确认' in prompt and '禁止猜成年份' in prompt
+        assert '初判、语义复核和修复均不得仅因未在受控资产表登记而 reject 或 clarify' in prompt
     await planner.create_plan('国服2019清档')
     assert '2019：未在受控测试服资产中登记' in ai.prompts[-1][1]
     assert source.call_count == catalog.read.call_count == 2

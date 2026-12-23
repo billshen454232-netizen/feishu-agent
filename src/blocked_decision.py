@@ -87,14 +87,16 @@ def _missing_fields(reason: str, grounded: bool) -> tuple[str, ...]:
 def classify_block(kind: str, reason: str, text: str, grounding: AssetGrounding | None,
                    *, unknown_ids: tuple[str, ...] = (), cross_region: bool = False) -> BlockedDecision:
     targets = [grounding.fact(s) for s in grounding.targets] if grounding else []
-    unknown = tuple(f.server_id for f in targets if not f.region)
+    zone_candidates = grounding.gmt_zone_candidates if grounding else ()
+    # Exempt only inferred unknowns; a routing error about an actual server ID remains authoritative.
+    unknown = tuple(f.server_id for f in targets if not f.region and f.server_id not in zone_candidates)
     if kind == 'MuliuRoutingError':
         match = re.search(r'目标服号未在受控环境资产中登记：([0-9]{3,8})(?!\d)', reason)
         unknown = unknown_ids or unknown or ((match[1],) if match else ())
         cross_region |= '同一计划不能同时包含国服和海外服' in reason
     if unknown:
         return BlockedDecision(BlockCode.BLOCK_UNKNOWN_SERVER, unknown_ids=unknown)
-    if cross_region or len({f.route_region for f in targets}) > 1:
+    if cross_region or len({f.route_region or 'overseas' for f in targets}) > 1:
         return BlockedDecision(BlockCode.BLOCK_CROSS_REGION)
     if _gvg_mix(text) or ('gvg' in text.lower() and 'GVG 组合只允许先停服' in reason):
         return BlockedDecision(BlockCode.BLOCK_DISALLOWED_COMBO)

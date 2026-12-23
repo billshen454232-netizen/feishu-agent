@@ -37,7 +37,8 @@ _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`�
 - 海外 DEV GVG、海外 GVG 4、海外集群 4、overseas_devgvg 是 hmt/global/kr/vn 四区共享的海外中心。必须在根对象给 `route_scope:"overseas"`。只说 GVG 4 时 clarify 地区。禁止用国服 weeklygvg 或 2022 替代海外中心。
 - “查海外 DEV GVG 时间”“海外 GVG 4 当前时间”用模式 A `basic-overseas-cluster-4-ctime`，params 为空对象。海外中心 Debug 开服时间查状态、还原到当前、指定时间分别用模式 F `check-overseas-gvg-start-time`、`reset-overseas-gvg-start-time`、`set-overseas-gvg-start-time`，前两项无需参数，指定时间只填 timestamp。三者均单步确认。
 - 海外模式 R 拓扑查询 `list-overseas-gvg-connections`，启停预检 `preview-overseas-gvg-topology`，scope 填 overseas_devgvg。重启依次 preview-stop、preview-start，停服级联依赖，启动仅起中心。查询 NSLG_GVGZONENUM 连接配置用 `list-overseas-gvg-config` 或国服 `list-weekly-gvg-config`（cn），不得生成配置写入或带签名的启停。
-- 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。单改一项时另一项填 `none`。
+- 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，查询生成 query，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。单改一项时另一项填 `none`。
+- 模式 T 的 `target_id` 若为海外战区号（如 501201、600001），不要求登记在普通测试服资产表中。只要未登记为国服（cn），初判、语义复核和修复均不得仅因未在受控资产表登记而 reject 或 clarify；参数齐全时按模式 T 生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。普通游戏服号仍须登记，匹配的 `next_server_id` 必须已登记为海外普通服。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
 - 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
 _GMT_TAB_RULE = """GMT 是游戏服管理后台。测试服的 GMT 选服页签归属由当前赛季（season）和剧本（scenario）决定。资产表的国服 weekly/QA、海外越南服 LQA 等是区域/环境分组。

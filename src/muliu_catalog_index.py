@@ -117,8 +117,12 @@ _GMT_TAB_CHANGE = re.compile(r'(?:修改|更改|切换|调整|更换|设置).{0,
 _GMT_SEASON_MENTION = re.compile(r'锁名额|开放剧本|战区赛季|匹配期|下赛季.{0,12}(?:服|匹配)|战区.{0,24}赛季阶段')
 
 
+def mentions_gmt_season(text: str) -> bool:
+    return bool(_GMT_SEASON_MENTION.search(text))
+
+
 def mentions_gmt_tab(text: str) -> bool:
-    return bool(_GMT_TAB_MENTION.search(text)) and ("页签" in text or not _GMT_SEASON_MENTION.search(text))
+    return bool(_GMT_TAB_MENTION.search(text)) and ("页签" in text or not mentions_gmt_season(text))
 
 
 def requests_basic_info_and_gmt_tab(text: str) -> bool:
@@ -187,7 +191,7 @@ def _select(scores: dict[str, float], query: str, top_k: int) -> set[str]:
     ranked = sorted((key for key in scores if scores[key]), key=scores.get, reverse=True)
     chosen = ranked[:max(1, min(6, top_k))]
     required = []
-    if 'T' in scores and _GMT_SEASON_MENTION.search(query):
+    if 'T' in scores and mentions_gmt_season(query):
         required.append('T')
     if requests_basic_info_and_gmt_tab(query):
         required.extend(('A', 'S'))

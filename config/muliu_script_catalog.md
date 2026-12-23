@@ -429,10 +429,10 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 
 **用途**：查询海外战区赛季阶段及开放剧本，预检锁名额预告时间、开放剧本或下赛季服务器匹配。
 
-- 受控 Worker 路径 `/home/serverGeneralScript/_bot/gmt_season`，只支持海外，必须单步发起。`target_id` 是战区号或已登记的普通游戏服号。
+- 受控 Worker 路径 `/home/serverGeneralScript/_bot/gmt_season`，只支持海外，必须单步发起。`target_id` 可用海外战区号（如 501201、600001）或已登记的海外普通游戏服号。战区号不要求登记在普通测试服资产表中；只要未登记为国服（cn），规划及语义复核不得仅因未在受控资产表登记而 reject 或 clarify。参数齐全时正常生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。
 - `query-overseas-season-status` 只读查询，需群内确认。例如「查询海外 501201 战区当前赛季阶段、锁名额预告时间和开放剧本」。
 - `preview-overseas-season-prep` 自动预检，修改需原请求人群内确认。例如「把海外 5012 战区的锁名额预告时间改为 2026-12-26 10:00，开放剧本按 17、16 的顺序配置」。`season_start_time` 填用户提供的东八区日期时间（可用「明天10点」），系统转为 `YYYY-MM-DD-HH-MM-SS`，模型无需计算。`scenario_ids` 填保序逗号串如 `17,16`。单改一项时另一项填 `none`，两项不能同时为 `none`。仅阶段 1 可修改。
-- `preview-overseas-season-match` 自动预检，修改需原请求人群内确认。例如「给海外战区 600001 匹配下赛季服务器 6001 对应剧本 16、5012 对应剧本 17」。`params.next_server_id` 和 `params.scenario_id` 是等长数组，单目标也用数组。仅阶段 6 可修改，缺剧本或目标服时澄清。
+- `preview-overseas-season-match` 自动预检，修改需原请求人群内确认。例如「给海外战区 600001 匹配下赛季服务器 6001 对应剧本 16、5012 对应剧本 17」。`params.next_server_id` 和 `params.scenario_id` 是等长数组，单目标也用数组；每个 `next_server_id` 必须已登记为海外普通服。仅阶段 6 可修改，缺剧本或目标服时澄清。
 - `apply-overseas-season-prep`、`apply-overseas-season-match` 仅由系统确认链路生成。提交前重新读取并验证状态，写后回读。结果未知时先核对现状。
 
 ## 维护要求

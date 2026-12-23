@@ -441,6 +441,17 @@ def test_session_does_not_fall_back_on_login_or_permission_page(text):
     assert remote.calls == ['/login', '/api/login', SEASON_PAGE]
 
 
+def test_preview_of_unregistered_zone_verifies_gmt_members_without_writing(season):
+    client, remote = season
+    remote.overrides[SCENARIO + '/list'] = lambda request: remote.reply({'code': 0, 'data': [1003]})
+    request = SeasonRequest.from_args(['preview-prep', '501201', '2026-12-26-10-00-00', '1003'])
+    detail, _, changed = parse_preview(client.execute(request), request)
+    assert changed and '战区：501201' in detail and '1003' in detail
+    assert ZONE_LIST in remote.calls and DETAIL in remote.calls
+    assert remote.batches == [['501201_GM']]
+    assert not WRITES.intersection(remote.calls)
+
+
 def test_query_reports_normalized_status_only(season):
     client, remote = season
     remote.phase = 7

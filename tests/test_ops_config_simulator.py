@@ -190,6 +190,30 @@ def test_season_mode_confirmation_policies(sandbox, args, label):
         assert result['kind'] == 'error'
 
 
+def test_mode_t_unregistered_zone_named_preview_passes_all_checks(sandbox):
+    text = '把海外 501201 战区的锁名额预告时间改为 2026-12-26 10:00，开放剧本按 1003 配置'
+    client, answer, _ = sandbox
+    answer.return_value = json.dumps(dict(kind='operation', summary='预检海外赛季配置', route_scope='overseas', steps=[dict(
+        contract='preview-overseas-season-prep',
+        params={'target_id': '501201', 'season_start_time': '2026-12-26 10:00', 'scenario_ids': '1003'},
+        description='预检锁名额时间和开放剧本',
+    )]))
+    response = client.post(URL, json={'text': text}, headers=_headers('viewer'))
+    assert response.status_code == 200
+    result = response.json()
+    assert result['kind'] == 'operation' and result['route']['region'] == 'overseas'
+    assert result['trace']['stages'] == ['initial', 'semantic_review']
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+    assert result['steps'][0]['contract_name'] == 'preview-overseas-season-prep'
+    assert result['execution_mode_label'] == '自动预检，修改需群内确认'
+    for call in answer.await_args_list:
+        prompt = call.args[0]
+        assert '不得仅因未在受控资产表登记而 reject 或 clarify' in prompt
+        assert '匹配的 `next_server_id` 必须已登记为海外普通服' in prompt
+        assert '501201：不在普通测试服资产表中' in prompt
+        assert '501201：未在受控测试服资产中登记' not in prompt
+
+
 def test_gmt_preview_and_direct_apply_have_distinct_policies(sandbox):
     preview = run(sandbox, 'operation', [step('_bot/gmt_server_tab', 'preview', '5201', '10', '16')])
     assert preview['execution_mode_label'] == '自动预检，修改需群内确认'
