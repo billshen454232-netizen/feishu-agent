@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -7,7 +8,9 @@ import pytest
 from src.muliu_catalog_index import CatalogRecallHintStore
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, MuliuStep
 from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner, convert_time_arguments
-from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog, parse_call_contracts
+from src.muliu_script_catalog import (
+    MuliuCallContract, MuliuCallContractError, MuliuCallContracts, MuliuScriptCatalog, parse_call_contracts,
+)
 from src.utils import time_text
 
 
@@ -1084,19 +1087,78 @@ def assert_named_prompt(prompt):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('text, target, stages, durations, expected', [
-    ('把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', 6010, [6, 7], ['10 分钟', '5 分钟'], ['6', '600', '7', '300']),
-    ('海外 601001 战区结算预告期改为 2 天', 601001, [3], ['2 天'], ['3', '172800']),
-    ('海外 601001 关服时长改为 0 秒，跨服组队期改为 1d10h30m', 601001, [8, 5], [0, '1d10h30m'], ['8', '0', '5', '124200']),
+    ('把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', 6010, [6, 7], ['10 分钟', '5 分钟'], ['600', '300']),
+    ('海外 601001 战区结算预告期改为 2 天', 601001, [3], ['2 天'], ['172800']),
+    ('海外 601001 关服时长改为 0 秒，跨服组队期改为 1d10h30m', 601001, [8, 5], [0, '1d10h30m'], ['0', '124200']),
 ])
 async def test_named_duration_preview_with_folded_catalog(production_catalog, text, target, stages, durations, expected):
     params = dict(target_id=target, stage_id=stages, duration=durations)
     step = named_step('preview-overseas-season-durations', params)
     ai = FakeAIClient([operation_steps([step], route_scope='overseas')])
     result = await MuliuPlanner(ai, production_catalog, 10, enable_catalog_folding=True).create_plan_with_trace(text)
-    assert result.plan.steps[0].args == ['preview-durations', str(target), *expected]
+    pairs = [str(value) for pair in zip(stages, expected) for value in pair]
+    assert result.plan.steps[0].args == ['preview-durations', str(target), *pairs]
+    assert result.plan.steps[0].description == step['description']
+    assert convert_time_arguments(result.plan, production_catalog.read_call_contracts()) is result.plan
     assert result.plan.route_scope == 'overseas'
-    assert review_candidate(ai.prompts[1][1])['steps'][0]['params']['duration'] == expected[1::2]
+    assert review_candidate(ai.prompts[1][1])['steps'][0]['params']['duration'] == expected
     assert all('禁止心算秒数' in prompt and '3=结算预告期' in prompt for _, prompt in ai.prompts)
+
+
+@pytest.mark.parametrize('templates, repeat, args, expected', [
+    (('wait', '{duration}', '{label}'), (), ['wait', '2分钟', '1h'], ['wait', '120', '1h']),
+    (('check', '{label}', '{duration}', 'for', '{stage_id}', 'end'), ('{duration}', 'for', '{stage_id}'),
+     ['check', '1h', '2分钟', 'for', '6', '3h', 'for', '7', 'end'],
+     ['check', '1h', '120', 'for', '6', '10800', 'for', '7', 'end']),
+])
+def test_duration_uses_only_contract_slots(templates, repeat, args, expected):
+    contract = MuliuCallContract(
+        name='custom', path='/custom', args=templates, repeat=repeat, runner='bash', risk='read',
+        variable_patterns={'duration': re.compile('[0-9]{1,8}'), 'label': re.compile('[0-9]+h'),
+                           'stage_id': re.compile('[2-8]')},
+    )
+    contracts = MuliuCallContracts(1, (contract,))
+    plan = MuliuPlan('预检', [MuliuStep(contract.path, args, '预检')])
+    converted = convert_time_arguments(plan, contracts)
+    assert converted.steps == [MuliuStep(contract.path, expected, '预检')]
+    contracts.validate(converted)
+
+
+def test_invalid_duration_reports_step_number(production_catalog):
+    contracts = production_catalog.read_call_contracts()
+    path = contracts.contract_by_name('preview-overseas-season-durations').path
+    steps = [MuliuStep(path, ['preview-durations', '6010', '6', value], '预检') for value in ('1h', '一会儿')]
+    with pytest.raises(MuliuPlanError, match='^步骤 2 的时长无法确定性换算：'):
+        convert_time_arguments(MuliuPlan('预检', steps), contracts)
+
+
+@pytest.mark.parametrize('path, args', [
+    ('/other', ['preview-durations', '6010', '6', '1h']),
+    (None, ['wrong-command', '6010', '6', '1h']),
+    (None, ['preview-durations', 'bad-target', '6', '1h']),
+    (None, ['preview-durations', '6010', '6', '1h', '7']),
+    (None, ['preview-durations', '6010', '6', '一会儿', '9', '2h']),
+])
+def test_duration_leaves_unmatched_steps_for_validation(production_catalog, path, args):
+    contracts = production_catalog.read_call_contracts()
+    preview = contracts.contract_by_name('preview-overseas-season-durations')
+    step = MuliuStep(path or preview.path, args, '预检')
+    plan = MuliuPlan('预检', [step], route_scope='overseas')
+    assert convert_time_arguments(plan, contracts) is plan
+    with pytest.raises(MuliuCallContractError, match='不符合任何已登记调用合同'):
+        contracts.validate(plan)
+
+
+@pytest.mark.parametrize('duration, valid', [('1h', False), ('3600', True)])
+def test_apply_duration_requires_integer_seconds(production_catalog, duration, valid):
+    contracts = production_catalog.read_call_contracts()
+    apply = contracts.contract_by_name('apply-overseas-season-durations')
+    assert apply.risk == 'write'
+    params = dict(target_id='601001', stage_id=['6'], duration=[duration], signature='a' * 64)
+    step = MuliuStep(apply.path, apply.compile_args(params), '提交')
+    plan = MuliuPlan('提交', [step], route_scope='overseas')
+    assert convert_time_arguments(plan, contracts) is plan
+    assert apply.matches(step) is valid
 
 
 @pytest.mark.asyncio

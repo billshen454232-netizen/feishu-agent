@@ -13,11 +13,11 @@ from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
 from .ai_client import generate_with_provenance
-from .gmt_season import GMT_SEASON_PATH, PREVIEW_DURATIONS, TIME_FORMAT, is_gmt_season_apply
+from .gmt_season import TIME_FORMAT, is_gmt_season_apply
 from .asset_grounding import AssetGrounding
 from .planner_lookup import LOOKUP_RULE, lookup_object, run_lookup
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
-from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, parse_plan
+from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, MuliuStep, parse_plan
 from .muliu_script_catalog import (
     MuliuCallContractError,
     MuliuCallContracts,
@@ -901,26 +901,17 @@ class MuliuPlanner:
 
 TIMESTAMP_VARIABLE = "timestamp"
 SEASON_TIME_VARIABLE = "season_start_time"
+DURATION_VARIABLE = "duration"
 
 
 def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) -> MuliuPlan:
     """Normalize preview durations to seconds and timestamps to Unix or GMT Beijing time.
 
-    Stage durations repeat in pairs and are displayed by the verified preview.
-    For timestamps, append readable time to the step description.
+    Only timestamps add a readable time to the step description.
     """
     converted_steps = []
     changed = False
     for step_number, step in enumerate(plan.steps, start=1):
-        if step.path == GMT_SEASON_PATH and step.args[:1] == [PREVIEW_DURATIONS]:
-            args = list(step.args)
-            try:
-                args[3::2] = [str(parse_duration_seconds(value)) for value in args[3::2]]
-            except TimeTextError as exc:
-                raise MuliuPlanError(f"步骤 {step_number} 的时长无法确定性换算：{exc}") from exc
-            changed |= args != step.args
-            converted_steps.append(replace(step, args=args))
-            continue
         positions = _time_positions(step, call_contracts)
         if not positions:
             converted_steps.append(step)
@@ -928,6 +919,12 @@ def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) 
         args = list(step.args)
         displays = []
         for position, variable in positions:
+            if variable == DURATION_VARIABLE:
+                try:
+                    args[position] = str(parse_duration_seconds(args[position]))
+                except TimeTextError as exc:
+                    raise MuliuPlanError(f"步骤 {step_number} 的时长无法确定性换算：{exc}") from exc
+                continue
             try:
                 converted = parse_time_text(args[position])
             except TimeTextError as exc:
@@ -936,37 +933,49 @@ def convert_time_arguments(plan: MuliuPlan, call_contracts: MuliuCallContracts) 
                               if variable == SEASON_TIME_VARIABLE else str(converted.timestamp))
             displays.append(converted.display)
         description = step.description
-        note = "（时间：{}）".format("、".join(displays))
-        if note not in description:
-            description = "{}{}".format(description, note)
-        if args != list(step.args) or description != step.description:
+        if displays:
+            note = "（时间：{}）".format("、".join(displays))
+            if note not in description:
+                description += note
+        if args != step.args or description != step.description:
             changed = True
         converted_steps.append(replace(step, args=args, description=description))
     return replace(plan, steps=converted_steps) if changed else plan
 
 
-def _time_positions(step: Any, call_contracts: MuliuCallContracts) -> list[tuple[int, str]]:
-    # A step that already matches a contract as-is (numeric timestamp, ``ctime``)
-    # needs no conversion.
+def _time_positions(step: MuliuStep, call_contracts: MuliuCallContracts) -> list[tuple[int, str]]:
+    # Never reinterpret a step that already matches a contract as-is.
     if any(contract.matches(step) for contract in call_contracts.contracts):
         return []
     for contract in call_contracts.contracts:
-        if contract.path != step.path or len(contract.args) != len(step.args):
+        if contract.path != step.path:
             continue
+        templates = contract.args
+        if contract.repeat:
+            layout = contract._repeat_layout()
+            if layout is None:
+                continue
+            head, tail, minimum = layout
+            count, remainder = divmod(len(step.args) - len(head) - len(tail), len(contract.repeat))
+            if remainder or count < minimum:
+                continue
+            templates = head + contract.repeat * count + tail
+        elif len(templates) != len(step.args):
+            continue
+
         positions = []
-        matches = True
-        for index, (actual, template) in enumerate(zip(step.args, contract.args)):
+        for index, (actual, template) in enumerate(zip(step.args, templates)):
             name = template_variable_name(template)
             if name is None:
                 if actual != template:
-                    matches = False
                     break
             elif contract.variable_patterns[name].fullmatch(actual) is None:
-                if name in {TIMESTAMP_VARIABLE, SEASON_TIME_VARIABLE}:
-                    positions.append((index, name))
-                else:
-                    matches = False
-                    break
-        if matches and positions:
-            return positions
+                positions.append((index, name))
+        else:
+            # Only read contracts may accept duration text; signed writes require seconds.
+            mismatches = {name for _, name in positions}
+            if mismatches == {DURATION_VARIABLE} and contract.risk == "read":
+                return positions
+            if mismatches and mismatches <= {TIMESTAMP_VARIABLE, SEASON_TIME_VARIABLE}:
+                return positions
     return []
