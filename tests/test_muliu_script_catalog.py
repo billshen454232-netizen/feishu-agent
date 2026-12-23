@@ -602,6 +602,37 @@ def test_compile_repeat_rejects_invalid_bindings(production_contracts, table, ta
         production_contracts.compile_step("hotfix-threshold-apply-multi-table", params, "热更")
 
 
+@pytest.mark.parametrize('extra, scenarios', [
+    ({}, ['auto', 'auto']), ({'scenario_id': 'auto'}, ['auto', 'auto']),
+    ({'scenario_id': [16]}, ['16', '16']), ({'scenario_id': [17, 16]}, ['17', '16']),
+])
+def test_match_preview_normalizes_only_its_optional_repeat(production_contracts, extra, scenarios):
+    name = 'preview-overseas-season-match'
+    params = dict(target_id=501201, next_server_id=[5013, 5012], **extra)
+    step = MuliuStep(**production_contracts.compile_step(name, params, '预检'))
+    assert step.args == ['preview-match', '501201', '5013', scenarios[0], '5012', scenarios[1]]
+    production_contracts.validate(MuliuPlan('预检', [step], route_scope='overseas'))
+    assert production_contracts.extract_named_step(step)['params']['scenario_id'] == scenarios
+    assert params == dict(target_id=501201, next_server_id=[5013, 5012], **extra)
+
+
+@pytest.mark.parametrize('scenarios', [[], None, [16, 17, 18], ['auto', 16], [0], ['none']])
+def test_match_preview_rejects_invalid_bindings(production_contracts, scenarios):
+    params = dict(target_id=501201, next_server_id=[5013, 5012], scenario_id=scenarios)
+    with pytest.raises(MuliuCallContractError):
+        step = MuliuStep(**production_contracts.compile_step('preview-overseas-season-match', params, '预检'))
+        production_contracts.validate(MuliuPlan('预检', [step], route_scope='overseas'))
+
+
+@pytest.mark.parametrize('extra', [{}, {'scenario_id': ['auto', 'auto']}, {'scenario_id': [16]},
+                                   {'scenario_id': [16, 16], 'signature': 'short'}])
+def test_match_apply_requires_explicit_pairs_and_signature(production_contracts, extra):
+    params = dict(target_id=501201, next_server_id=[5013, 5012], signature='a' * 64)
+    with pytest.raises(MuliuCallContractError):
+        step = MuliuStep(**production_contracts.compile_step('apply-overseas-season-match', params | extra, '提交'))
+        production_contracts.validate(MuliuPlan('提交', [step], route_scope='overseas'))
+
+
 def test_compile_and_extract_repeat_with_multiple_variables_zips_by_index():
     contract = MuliuCallContract(
         name="pairs", path="/pairs", args=("head", "--item", "{item}", "{count}", "tail"),

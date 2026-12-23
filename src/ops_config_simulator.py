@@ -115,6 +115,8 @@ def _step_view(index: int, step: MuliuStep, contract: MuliuCallContract) -> dict
         label, variable = parameter_token(template)
         public_value = "[已隐藏]" if variable == "signature" else _public_text(value)
         note = None
+        if variable == "scenario_id" and value == "auto":
+            note = "海外 Worker 预检时自动沿用战区唯一的开放剧本"
         if variable == "timestamp":
             try:
                 note = parse_time_text(value).display

@@ -70,6 +70,17 @@ def test_season_clarify_is_not_reclassified_as_unknown_server(assets, reason, co
     assert classify_block('MuliuRoutingError', '', text, facts, unknown_ids=('501201',)).code == BlockCode.BLOCK_UNKNOWN_SERVER
 
 
+def test_match_grounding_and_clarify_do_not_treat_next_season_as_parameter(assets):
+    text = '给海外战区 501201 匹配下赛季服务器 5013'
+    facts = AssetGrounding.build(assets, text)
+    assert facts.targets == ('501201', '5013') and facts.gmt_zone_candidates == ('501201',)
+    assert facts.fact('5013').route_region == 'overseas'
+    decision = classify_block('clarify', '请补充下赛季服务器 5013 对应的剧本号', text, facts)
+    assert decision.code == BlockCode.BLOCK_MISSING_PARAM
+    assert decision.missing_fields == ('scenario',)
+    assert '请补充剧本' in decision.render() and '赛季' not in decision.render()
+
+
 def test_season_grounding_does_not_exempt_cn_targets(assets):
     text = '查询海外 2019 战区赛季阶段'
     facts = AssetGrounding.build(assets, text)

@@ -491,13 +491,91 @@ def test_prep_guardrails(season):
     assert not WRITES.intersection(remote.calls)
 
 
+@pytest.mark.parametrize('hosts', [['5013'], ['5013', '5012']])
+def test_auto_preview_signs_the_concrete_match_and_rechecks_before_write(season, hosts):
+    client, remote = season
+    remote.phase, remote.scenarios = 6, [17]
+    step = CONTRACTS.compile_step('preview-overseas-season-match', dict(target_id=501201, next_server_id=hosts), '预检')
+    request = SeasonRequest.from_args(step['args'])
+    receipt = client.execute(request)
+    detail, signature, changed = parse_preview(receipt, request)
+    assert changed and '自动沿用战区已配置的开放剧本：17' in detail
+    assert re.fullmatch('[a-f0-9]{64}', signature) and signature not in detail
+    assert remote.calls.count(SCENARIO) == 1 and not WRITES.intersection(remote.calls)
+    concrete = [value for host in hosts for value in (host, '17')]
+    explicit, _, _ = preview(client, 'preview-match', '501201', *concrete)
+    assert signature == explicit.signature
+    with pytest.raises(GmtError, match='不一致'):
+        parse_preview(json.dumps(dict(json.loads(receipt), auto_scenario=16)), request)
+    with pytest.raises(GmtError, match='状态已变化'):
+        client.execute(SeasonRequest.from_args(['apply-match', '501201', *concrete[:-1], '16', signature]))
+    remote.phase = 7
+    with pytest.raises(GmtError, match='仅允许在匹配期'):
+        client.execute(explicit)
+    assert not WRITES.intersection(remote.calls)
+    remote.phase = 6
+    assert '回读确认' in client.execute(explicit)
+    assert remote.calls.count(SCENARIO) == 1 and remote.calls.count(WRITE_MATCH) == 1
+    rows = json.loads(remote.forms[0]['set_next_server_info'])
+    assert [(row['hostNum'], row['scenarioId']) for row in rows] == [(int(host), 17) for host in hosts]
+
+
+@pytest.mark.parametrize('opened, error', [
+    ([], '尚未配置开放剧本.*请先配置开放剧本或明确指定剧本号'), (None, '无法自动推导剧本号'),
+    ([17, 16, 18], '多个开放剧本.*17、16、18.*明确指定每个目标服对应的剧本号'), ([99], '白名单'),
+])
+def test_auto_match_requires_one_allowed_open_scenario(season, opened, error):
+    client, remote = season
+    remote.phase, remote.scenarios = 6, opened
+    with pytest.raises(GmtError, match=error):
+        client.execute(SeasonRequest.from_args(['preview-match', '501201', '5013', 'auto']))
+    assert READ_MATCH not in remote.calls and not WRITES.intersection(remote.calls)
+
+
+@pytest.mark.parametrize('scenarios, expected', [([16, 17], [16, 17]), ([17], [17, 17]), ([16, 17, 18], None)])
+def test_explicit_match_pairs_or_broadcast_without_auto_lookup(season, scenarios, expected):
+    client, remote = season
+    remote.phase, remote.scenarios = 6, []
+    params = dict(target_id=501201, next_server_id=[5013, 5012], scenario_id=scenarios)
+    if expected is None:
+        with pytest.raises(MuliuCallContractError, match='等长'):
+            CONTRACTS.compile_step('preview-overseas-season-match', params, '预检')
+        return
+    step = CONTRACTS.compile_step('preview-overseas-season-match', params, '预检')
+    apply, detail, _ = preview(client, *step['args'])
+    assert '自动沿用' not in detail and '回读确认' in client.execute(apply)
+    assert SCENARIO not in remote.calls
+    rows = json.loads(remote.forms[0]['set_next_server_info'])
+    assert [row['scenarioId'] for row in rows] == expected
+
+
+@pytest.mark.parametrize('host', ['2010', '9999'])
+def test_worker_rejects_non_overseas_target_before_any_match_lookup(season, host):
+    client, remote = season
+    remote.phase = 6
+    for args in (['preview-match', '501201', '5013', 'auto', host, 'auto'],
+                 ['apply-match', '501201', '5013', '16', host, '16', 'a' * 64]):
+        with pytest.raises(GmtError, match='登记为海外'):
+            client.execute(SeasonRequest.from_args(args))
+    assert ZONE_LIST not in remote.calls and not WRITES.intersection(remote.calls)
+
+
+def test_apply_never_accepts_auto_even_with_signature():
+    args = ['apply-match', '501201', '5013', 'auto', 'a' * 64]
+    with pytest.raises(GmtError, match='仅匹配预检'):
+        SeasonRequest.from_args(args)
+    with pytest.raises(MuliuFirewallError):
+        MuliuFirewall(make_config().muliu, CONTRACTS).validate(plan(*args))
+
+
+@pytest.mark.parametrize('scenario', ['16', 'auto'])
 @pytest.mark.parametrize('phase', [1, 5, 7])
-def test_match_outside_phase_six(season, phase):
+def test_match_outside_phase_six(season, phase, scenario):
     client, remote = season
     remote.phase = phase
     with pytest.raises(GmtError, match='仅允许在匹配期'):
-        preview(client, 'preview-match', '600001', '6001', '16')
-    assert READ_MATCH not in remote.calls and WRITE_MATCH not in remote.calls
+        preview(client, 'preview-match', '600001', '6001', scenario)
+    assert SCENARIO not in remote.calls and READ_MATCH not in remote.calls and WRITE_MATCH not in remote.calls
 
 
 @pytest.mark.parametrize(('target', 'error'), [('9999', '登记为海外'), ('2010', '登记为海外'), ('6001', '白名单')])
@@ -704,12 +782,14 @@ async def claim_execute(store, worker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', ['single-match', 'multi-match', 'timeout-match', 'partial-prep', 'noop-prep', 'query'])
+@pytest.mark.parametrize('operation', ['single-match', 'multi-match', 'auto-match', 'timeout-match', 'partial-prep', 'noop-prep', 'query'])
 async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_path, monkeypatch, operation):
     remote = FakeSeason()
     if operation.endswith('match'):
         remote.phase = 6
         args = ['preview-match', '600001', '6001', '16']
+        if operation == 'auto-match':
+            args = ['preview-match', '501201', '5013', 'auto', '5012', 'auto']
         if operation == 'multi-match':
             args += ['5012', '17', '5013', '16']
         if operation == 'timeout-match':
@@ -746,6 +826,12 @@ async def test_gateway_worker_requester_confirmation_and_http_round_trip(tmp_pat
             assert signature not in card and 'private-' not in card
         pending = store.get('om_req')
         assert pending.status == 'awaiting_confirmation'
+        if operation == 'auto-match':
+            assert '自动沿用战区已配置的开放剧本：16' in card
+            write = parse_plan(pending.plan_json)
+            assert '自动沿用开放剧本 16' in write.summary
+            assert re.fullmatch('[a-f0-9]{64}', signature)
+            assert write.steps[0].args == ['apply-match', '501201', '5013', '16', '5012', '16', signature]
         assert store.claim_next_worker_job('test-worker') is None
         kwargs = dict(action='confirm_operation', request_message_id='om_req', confirmation_message_id='om_card',
                       chat_id='oc_group', confirmation_token=pending.confirmation_token)

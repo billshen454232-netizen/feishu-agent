@@ -214,6 +214,25 @@ def test_mode_t_unregistered_zone_named_preview_passes_all_checks(sandbox):
         assert '501201：未在受控测试服资产中登记' not in prompt
 
 
+@pytest.mark.parametrize('stale_clarify', [False, True])
+def test_match_without_scenario_passes_all_five_checks(sandbox, stale_clarify):
+    client, answer, _ = sandbox
+    text = '给海外战区 501201 匹配下赛季服务器 5013'
+    name = 'preview-overseas-season-match'
+    step = dict(contract=name, params=dict(target_id=501201, next_server_id=[5013]), description='预检')
+    answer.return_value = json.dumps(dict(kind='operation', summary='预检', route_scope='overseas', steps=[step]))
+    if stale_clarify:
+        answer.return_value = json.dumps(dict(kind='clarify', summary='请补充下赛季服务器对应的剧本号', steps=[]))
+    result = client.post(URL, json={'text': text}, headers=_headers('viewer')).json()
+    assert result['kind'] == 'operation' and result['route']['region'] == 'overseas'
+    assert result['trace']['stages'] == ['initial', 'semantic_review']
+    assert [c['status'] for c in result['checks']] == ['pass'] * 5
+    assert result['steps'][0]['contract_name'] == name
+    assert result['steps'][0]['args'] == ['preview-match', '501201', '5013', 'auto']
+    assert '唯一的开放剧本' in result['steps'][0]['parameters'][-1]['note']
+    assert result['read_only'] and result['execution_mode_label'] == '自动预检，修改需群内确认'
+
+
 def test_gmt_preview_and_direct_apply_have_distinct_policies(sandbox):
     preview = run(sandbox, 'operation', [step('_bot/gmt_server_tab', 'preview', '5201', '10', '16')])
     assert preview['execution_mode_label'] == '自动预检，修改需群内确认'
@@ -339,6 +358,9 @@ def test_catalog_and_page(configuration):
     contracts = MuliuScriptCatalog(CONFIG / 'muliu_script_catalog.md').read_call_contracts().contracts
     cards = state['capabilities']
     assert [c['contract_name'] for c in cards] == [c.name for c in contracts]
+    match = next(c for c in cards if c['contract_name'] == 'preview-overseas-season-match')
+    assert '给海外战区 501201 匹配下赛季服务器 5013' in match['examples']
+    assert '剧本号可省略' in match['summary'] and '海外 Worker' in match['summary']
     for card, contract in zip(cards, contracts):
         assert (card['path'], card['risk']) == (contract.path, contract.risk)
         assert len(card['command_tokens']) == 1 + len(contract.args)

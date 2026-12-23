@@ -1083,6 +1083,44 @@ def assert_named_prompt(prompt):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('explicit', [False, True])
+async def test_named_match_preview_with_folded_catalog(production_catalog, explicit):
+    text = '给海外战区 501201 匹配下赛季服务器 5013'
+    params = dict(target_id=501201, next_server_id=[5013])
+    if explicit:
+        text += ' 对应剧本 17'
+        params['scenario_id'] = [17]
+    name = 'preview-overseas-season-match'
+    ai = FakeAIClient([operation_steps([named_step(name, params)], route_scope='overseas')])
+    result = await MuliuPlanner(ai, production_catalog, 10, enable_catalog_folding=True).create_plan_with_trace(text)
+    expected = '17' if explicit else 'auto'
+    assert result.plan.route_scope == 'overseas'
+    assert result.plan.steps[0].args == ['preview-match', '501201', '5013', expected]
+    assert review_candidate(ai.prompts[1][1])['steps'][0]['params']['scenario_id'] == [expected]
+    for _, prompt in ai.prompts:
+        assert '剧本号可省略' in prompt and '海外 Worker 预检自动读取' in prompt
+        assert '显式给出剧本号时原样传' in prompt and '缺剧本或目标服时澄清' not in prompt
+
+
+@pytest.mark.asyncio
+async def test_review_cannot_downgrade_direct_auto_match_for_missing_season(production_catalog):
+    step = named_step('preview-overseas-season-match', dict(target_id=501201, next_server_id=[5013]))
+    ai = FakeAIClient([operation_steps([step], route_scope='overseas'),
+                       json.dumps(dict(kind='clarify', summary='请补充赛季号', steps=[]))])
+    plan = await MuliuPlanner(ai, production_catalog, 10).create_plan('给海外战区 501201 匹配下赛季服务器 5013')
+    assert plan.steps[0].args == ['preview-match', '501201', '5013', 'auto']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['给海外战区 501201 匹配下赛季服务器', '给海外战区 501201 匹配下赛季服务器 5013 和 5012',
+                                  '给海外战区 501201 匹配下赛季服务器 5013 对应剧本 17', '给海外战区 501201 匹配下赛季服务器 5013 吗？'])
+async def test_match_does_not_promote_other_clarifications(production_catalog, text):
+    ai = FakeAIClient([json.dumps(dict(kind='clarify', summary='请补充剧本', steps=[]))])
+    plan = await MuliuPlanner(ai, production_catalog, 10).create_plan(text)
+    assert plan.kind is MuliuPlanKind.CLARIFY and not plan.steps
+
+
+@pytest.mark.asyncio
 async def test_named_merge_review_shows_bindings_and_can_correct_swapped_labels(production_catalog):
     request = "7010服合到7011服，4001剧本1赛季"
     contract = "merge-single-source-single-target"

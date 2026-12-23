@@ -21,7 +21,7 @@ from .conversation_log import ConversationLogEntry
 from .conversation import ConversationStore
 from .gmt_season import (
     APPLY_MATCH, APPLY_PREP, GMT_SEASON_PATH, SeasonRequest,
-    is_gmt_season_apply, is_gmt_season_preview, parse_preview as parse_season_preview,
+    is_gmt_season_apply, is_gmt_season_preview, verified_preview,
 )
 from .gmt_server_tab import GMT_TAB_PATH, GmtError, is_gmt_preview, parse_preview as parse_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH, GvgQueryError, WeeklyGvgScope, change_request, parse_preview
@@ -844,14 +844,22 @@ class MessageJobProcessor:
             self._muliu_firewall.validate(plan)
             step = plan.steps[0]
             request = SeasonRequest.from_args(step.args)
-            detail, signature, changed = parse_season_preview(log, request)
+            detail, resolved, changed = verified_preview(log, request)
             if not changed:
                 await self._reply_and_finish(job.message_id, f"当前配置无需修改。\n{detail}")
                 return
-            title = "匹配下赛季服务器" if request.matches else "修改战区赛季前置配置"
-            mode = APPLY_MATCH if request.matches else APPLY_PREP
+            if resolved.matches:
+                title = "匹配下赛季服务器"
+                if request.auto_hosts:
+                    title += f"（自动沿用开放剧本 {resolved.matches[0].scenario}）"
+                args = [APPLY_MATCH, str(resolved.target)]
+                for row in resolved.matches:
+                    args.extend((str(row.host), str(row.scenario)))
+            else:
+                title = "修改战区赛季前置配置"
+                args = [APPLY_PREP, *step.args[1:]]
             write = MuliuPlan(title, [MuliuStep(
-                GMT_SEASON_PATH, [mode, *step.args[1:], signature], "按预检结果提交并回读",
+                GMT_SEASON_PATH, [*args, resolved.signature], "按预检结果提交并回读",
             )], route_scope="overseas")
             self._muliu_firewall.validate(write)
             route = self._resolve_route_snapshot(write)

@@ -96,9 +96,10 @@ class MuliuCallContract:
                 or self.runner != "bash" or self.route_scopes != {"overseas"}
                 or _SEASON_CONTRACTS.get(self.name) != (self.risk, self.args, self.repeat)):
             return False
-        return {key: value.pattern for key, value in self.variable_patterns.items()} == {
-            name: _SEASON_VARIABLES[name] for arg in self.args if (name := template_variable_name(arg)) is not None
-        }
+        expected = {name: _SEASON_VARIABLES[name] for name in self._variable_names(self.args)}
+        if self.args[0] == PREVIEW_MATCH:
+            expected["scenario_id"] = rf"(?:auto|{expected['scenario_id']})"
+        return {key: value.pattern for key, value in self.variable_patterns.items()} == expected
 
     def _repeat_layout(self) -> tuple[tuple[str, ...], tuple[str, ...], int] | None:
         width = len(self.repeat)
@@ -116,6 +117,13 @@ class MuliuCallContract:
         """Bind exactly the named slots in argv order; regexes are checked after time conversion."""
         if not isinstance(params, dict):
             raise MuliuCallContractError("合同 {} 的 params 必须是 JSON 对象".format(self.name))
+        if self.name == "preview-overseas-season-match" and self.is_overseas_season():
+            hosts = params.get("next_server_id")
+            scenarios = params.get("scenario_id", "auto")
+            if scenarios == "auto":
+                scenarios = ["auto"]
+            if isinstance(hosts, list) and isinstance(scenarios, list) and len(scenarios) == 1:
+                params = {**params, "scenario_id": scenarios * len(hosts)}
         head, tail, minimum_repeats = self._named_layout()
         fixed_names = self._variable_names(head + tail)
         repeat_names = self._variable_names(self.repeat)

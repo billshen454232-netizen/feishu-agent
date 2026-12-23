@@ -78,7 +78,7 @@ def _missing_fields(reason: str, grounded: bool) -> tuple[str, ...]:
     need = re.search(r'(?:缺少|缺失|缺了|还缺|补充|提供|未指定|未提供|请给出|需要填写)([^。；\n]*)', reason)
     if not need:
         return ()
-    fields = {'season': '赛季', 'scenario': '剧本', 'timestamp': '时间|时刻|几点', 'scope': '区域|地区|环境'}
+    fields = {'season': r'(?<!下)赛季', 'scenario': '剧本', 'timestamp': '时间|时刻|几点', 'scope': '区域|地区|环境'}
     if not grounded:
         fields['server_id'] = '服号|服务器编号|服务器ID'
     return tuple(k for k, pattern in fields.items() if re.search(pattern, need[1], re.I))

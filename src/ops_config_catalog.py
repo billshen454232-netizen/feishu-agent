@@ -200,6 +200,9 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
             summary = "按服号只读查询 GMT 当前赛季和剧本，支持与同区基础信息同单查询，需群内确认。"
         elif name == "query-overseas-season-status":
             summary = "只读查询需群内确认。"
+        elif name == "preview-overseas-season-match":
+            summary = ("只需战区号或服号和下赛季目标服号。剧本号可省略，海外 Worker 预检时自动沿用战区唯一的开放剧本；"
+                       "也可指定一个共用剧本或逐服指定剧本。修改需群内确认。")
         elif mode == "T" and name.startswith("preview-"):
             summary = "自动预检，修改需群内确认。"
         elif name.startswith("apply-"):

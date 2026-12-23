@@ -84,7 +84,7 @@ class MuliuPlanRouteResolver:
                 assets = self.assets()
                 if registered_region(assets, request.target) == "cn":
                     raise MuliuRoutingError("目标服登记为国服，拒绝跨区操作。", cross_region=True)
-                if any(registered_region(assets, target.host) != "overseas" for target in request.matches):
+                if any(registered_region(assets, host) != "overseas" for host in request.match_hosts):
                     raise ValueError("匹配目标服必须已在资产表登记为海外")
                 return MuliuRouteSnapshot.from_region("overseas")
             if backends & {BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE}:

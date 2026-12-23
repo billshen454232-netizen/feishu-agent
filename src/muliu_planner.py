@@ -33,13 +33,14 @@ from .utils.time_text import BEIJING, TimeTextError, parse_time_text
 logger = logging.getLogger(__name__)
 
 _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`、`description` 三个字段，不得输出 `path` 或 `args`；后端按合同模板自动编译位置参数。注册表正文中的 `path` 和 `args` 写法是编译后的执行形态，仅供识别合同和参数含义。
-- `contract` 必须精确填写已登记合同的 `name`。`params` 必须是 JSON 对象，键名与模板的命名变量完全一致，不得缺少或增加键；无变量合同填 `{}`。
+- `contract` 必须精确填写已登记合同的 `name`。`params` 必须是 JSON 对象，除下述模式 T 匹配预检的可选剧本外，键名与模板的命名变量完全一致，不得缺少或增加键；无变量合同填 `{}`。
 - 海外 DEV GVG、海外 GVG 4、海外集群 4、overseas_devgvg 是 hmt/global/kr/vn 四区共享的海外中心。必须在根对象给 `route_scope:"overseas"`。只说 GVG 4 时 clarify 地区。禁止用国服 weeklygvg 或 2022 替代海外中心。
 - “查海外 DEV GVG 时间”“海外 GVG 4 当前时间”用模式 A `basic-overseas-cluster-4-ctime`，params 为空对象。海外中心 Debug 开服时间查状态、还原到当前、指定时间分别用模式 F `check-overseas-gvg-start-time`、`reset-overseas-gvg-start-time`、`set-overseas-gvg-start-time`，前两项无需参数，指定时间只填 timestamp。三者均单步确认。
 - 海外模式 R 拓扑查询 `list-overseas-gvg-connections`，启停预检 `preview-overseas-gvg-topology`，scope 填 overseas_devgvg。重启依次 preview-stop、preview-start，停服级联依赖，启动仅起中心。查询 NSLG_GVGZONENUM 连接配置用 `list-overseas-gvg-config` 或国服 `list-weekly-gvg-config`（cn），不得生成配置写入或带签名的启停。
-- 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，查询生成 query，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。单改一项时另一项填 `none`。
+- 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，查询生成 query，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。仅前置配置单改一项时另一项填 `none`。
 - 模式 T 的 `target_id` 若为海外战区号（如 501201、600001），不要求登记在普通测试服资产表中。只要未登记为国服（cn），初判、语义复核和修复均不得仅因未在受控资产表登记而 reject 或 clarify；参数齐全时按模式 T 生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。普通游戏服号仍须登记，匹配的 `next_server_id` 必须已登记为海外普通服。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
+- 唯一例外：模式 T 匹配下赛季服务器只需目标战区/服号和下赛季目标服号，剧本号可省略。例「给海外战区 501201 匹配下赛季服务器 5013」直接生成 `preview-overseas-season-match`，`params` 为 `{"target_id":"501201","next_server_id":["5013"]}`。省略 `scenario_id` 等同 `auto`，由海外 Worker 预检自动读取战区已配置的唯一开放剧本，初判、复核和修复不得追问赛季或剧本，不得猜号。用户显式给出剧本号时原样传 `scenario_id` 数组，一个共用或逐服一一对应。
 - 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
 _GMT_TAB_RULE = """GMT 是游戏服管理后台。测试服的 GMT 选服页签归属由当前赛季（season）和剧本（scenario）决定。资产表的国服 weekly/QA、海外越南服 LQA 等是区域/环境分组。
 查询某服在哪个页签，用 `query-gmt-server-tab` 只传服号。同一句同时查基础信息和页签，必须保留 `basic-server-info` → `query-gmt-server-tab` 两步只读查询，不得漏步或因该组合拒绝整单。仅明确修改/切换页签且给出目标赛季和剧本时，生成独立一步 `preview-gmt-server-tab`。缺少合法服号、修改缺参或已登记意图有歧义时 clarify。任一必要动作未登记或组合不受支持时 reject。`apply-gmt-server-tab` 仅系统确认链路可生成。"""
@@ -155,6 +156,9 @@ class MuliuPlanner:
         r"(?:服务器?|服)(?:信息|基础信息|状态|开服信息)|(?:查询|查看|检查).{0,12}(?:服务器?|服)(?:信息|基础信息|状态|版本|开服|剧本|进程)"
     )
     _SERVER_ID = re.compile(r"(?<!\d)(\d{3,8})(?!\d)")
+    _DIRECT_SEASON_MATCH = re.compile(
+        r"\s*给海外战区\s*([1-9][0-9]{2,7})\s*匹配下赛季服务器\s*([1-9][0-9]{2,7})\s*[。！!]?\s*"
+    )
 
     def __init__(
         self,
@@ -604,6 +608,17 @@ class MuliuPlanner:
     ) -> tuple[MuliuPlan, bool]:
         raw_plan, normalized_single_step, declared_contract_names = self._compile_model_steps(raw_plan, call_contracts)
         plan = parse_plan(raw_plan, max_steps=self._max_steps, allow_legacy_kind=False)
+        # A stale clarification can occur in either pass. Only recover the complete,
+        # single-target imperative; never infer a target or discard extra user instructions.
+        if plan.kind is MuliuPlanKind.CLARIFY and re.search(r"剧本|(?<!下)赛季", plan.summary):
+            direct = self._DIRECT_SEASON_MATCH.fullmatch(user_text)
+            name = "preview-overseas-season-match"
+            if direct and any(c.name == name and c.is_overseas_season() for c in call_contracts.contracts):
+                params = {"target_id": direct[1], "next_server_id": [direct[2]]}
+                step = call_contracts.compile_step(name, params, "预检下赛季服务器匹配")
+                preview = dict(kind="operation", summary="预检下赛季服务器匹配", route_scope="overseas", steps=[step])
+                plan = parse_plan(json.dumps(preview), max_steps=self._max_steps, allow_legacy_kind=False)
+                declared_contract_names = {0: name}
         plan = convert_time_arguments(plan, call_contracts)
         call_contracts.validate(plan)
         names = [call_contracts.match_contract_name(step, index) for index, step in enumerate(plan.steps, 1)]

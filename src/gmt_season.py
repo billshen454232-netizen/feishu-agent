@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import IntEnum
 from hmac import compare_digest
@@ -241,6 +241,16 @@ class SeasonRequest:
     scenarios: tuple[int, ...] | None = None
     matches: tuple[MatchTarget, ...] = ()
     signature: str = ""
+    auto_hosts: tuple[int, ...] = ()
+
+    @property
+    def match_hosts(self) -> tuple[int, ...]:
+        return self.auto_hosts or tuple(row.host for row in self.matches)
+
+    def bind_scenario(self, scenario: int) -> SeasonRequest:
+        if self.mode != PREVIEW_MATCH or not self.auto_hosts:
+            raise GmtError("仅匹配预检可自动推导剧本号。")
+        return replace(self, matches=tuple(MatchTarget(host, scenario) for host in self.auto_hosts), auto_hosts=())
 
     @classmethod
     def from_args(cls, args: list[str]) -> SeasonRequest:
@@ -263,9 +273,17 @@ class SeasonRequest:
                 raise GmtError("至少指定一项赛季配置，开放剧本不得重复。")
             return cls(mode, server, start_time, ids, signature=signature)
         if mode in {PREVIEW_MATCH, APPLY_MATCH} and values and len(values) % 2 == 0:
-            matches = tuple(MatchTarget(_number(host), _number(scenario)) for host, scenario in zip(values[::2], values[1::2]))
-            if len(matches) > 14:  # Confirmed argv must also fit the 32-argument wire limit.
+            hosts = tuple(_number(host) for host in values[::2])
+            if len(hosts) > 14:  # Confirmed argv must also fit the 32-argument wire limit.
                 raise GmtError("一次最多匹配 14 组目标服和剧本。")
+            scenarios = values[1::2]
+            if "auto" in scenarios:
+                if mode != PREVIEW_MATCH or any(value != "auto" for value in scenarios):
+                    raise GmtError("仅匹配预检可使用 auto，且不得与数字剧本号混用。")
+                if len(set(hosts)) != len(hosts):
+                    raise GmtError("自动匹配的目标服号不得重复。")
+                return cls(mode, server, auto_hosts=hosts)
+            matches = tuple(MatchTarget(host, _number(scenario)) for host, scenario in zip(hosts, scenarios))
             if len(set(matches)) != len(matches):
                 raise GmtError("目标服号与剧本的组合不得重复。")
             return cls(mode, server, matches=matches, signature=signature)
@@ -318,9 +336,19 @@ def _signature(snapshot: Snapshot, request: SeasonRequest) -> str:
 
 
 def parse_preview(log: str, request: SeasonRequest) -> tuple[str, str, bool]:
-    """Validate the Worker receipt and reconstruct display from typed business fields."""
+    detail, resolved, changed = verified_preview(log, request)
+    return detail, resolved.signature, changed
+
+
+def verified_preview(log: str, request: SeasonRequest) -> tuple[str, SeasonRequest, bool]:
+    """Rebuild the signed numeric request using only original hosts and the verified scenario."""
     try:
         receipt = _object(json.loads(log))
+        auto = bool(request.auto_hosts)
+        if auto:
+            request = request.bind_scenario(_number(receipt["auto_scenario"]))
+        elif "auto_scenario" in receipt:
+            raise ValueError
         state = _object(receipt["snapshot"])
         zone = _object(state["zone"])
         zone_id = _number(zone["zone_id"])
@@ -345,11 +373,14 @@ def parse_preview(log: str, request: SeasonRequest) -> tuple[str, str, bool]:
     except (TypeError, KeyError, ValueError) as exc:
         raise GmtError("GMT 赛季预检结果与原请求不一致。") from exc
 
+    request = replace(request, signature=signature)
     detail = snapshot.status()
     if request.matches:
+        if auto:
+            detail += f"\n自动沿用战区已配置的开放剧本：{request.matches[0].scenario}"
         detail += (f"\n当前匹配：{_display_matches(tuple(row.target for row in matches))}"
                    f"\n目标匹配：{_display_matches(request.matches)}")
-        return detail, signature, True
+        return detail, request, True
     change_scenarios, change_time = _requested_changes(snapshot, request)
     if request.scenarios is not None:
         detail += f"\n开放剧本：{_display_list(snapshot.scenarios)} → {_display_list(request.scenarios)}"
@@ -357,7 +388,7 @@ def parse_preview(log: str, request: SeasonRequest) -> tuple[str, str, bool]:
         detail += f"\n锁名额预告：{_time_display(snapshot.next_time or 0)} → {_time_display(start_time_seconds(request.start_time))}"
     if change_scenarios and change_time:
         detail += "\n先设置并回读开放剧本，再设置并回读锁名额预告时间。"
-    return detail, signature, change_scenarios or change_time
+    return detail, request, change_scenarios or change_time
 
 
 def _receipt_match(row: Any) -> MatchRow:
@@ -536,16 +567,25 @@ class GmtSeasonClient:
             raise GmtError("GMT 匹配回执包含重复的目标服。")
         return tuple(sorted(rows))
 
-    def _snapshot(self, request: SeasonRequest) -> Snapshot:
-        if any(registered_region(self.assets, row.host) != "overseas" for row in request.matches):
+    def _snapshot(self, request: SeasonRequest) -> tuple[Snapshot, SeasonRequest]:
+        if any(registered_region(self.assets, host) != "overseas" for host in request.match_hosts):
             raise GmtError("匹配目标服必须已在资产表登记为海外。")
         zone = self.resolve_zone(request.target)
         process = self.read_process(zone)
-        if request.matches:
+        if request.match_hosts:
             _require_phase(process, SeasonPhase.MATCH)
-            scenarios = sorted({row.scenario for row in request.matches})
-            self._validate_scenarios(zone, set(scenarios))
-            return Snapshot(zone, process, matches=tuple(row for scenario in scenarios for row in self.read_matches(zone, scenario)))
+            if request.auto_hosts:
+                _, opened = self.read_scenarios(zone)
+                if not opened:
+                    raise GmtError(f"战区 {zone.zone_id} 尚未配置开放剧本，无法自动推导剧本号，请先配置开放剧本或明确指定剧本号。")
+                if len(opened) != 1:
+                    raise GmtError(f"战区 {zone.zone_id} 配置了多个开放剧本（{_display_list(opened)}），"
+                                   "请明确指定每个目标服对应的剧本号。")
+                request = request.bind_scenario(opened[0])
+            scenarios = {row.scenario for row in request.matches}
+            self._validate_scenarios(zone, scenarios)
+            matches = tuple(row for scenario in sorted(scenarios) for row in self.read_matches(zone, scenario))
+            return Snapshot(zone, process, matches=matches), request
         if request.mode != QUERY_STATUS:
             _require_phase(process, SeasonPhase.ACTIVE)
         next_time = self.read_time(zone).next_process_time
@@ -554,17 +594,21 @@ class GmtSeasonClient:
         season, scenarios = self.read_scenarios(zone)
         if request.scenarios is not None:
             self._validate_scenarios(zone, set(request.scenarios))
-        return Snapshot(zone, process, next_time, scenarios, season)
+        return Snapshot(zone, process, next_time, scenarios, season), request
 
     def execute(self, request: SeasonRequest) -> str:
-        snapshot = self._snapshot(request)
+        auto = bool(request.auto_hosts)
+        snapshot, request = self._snapshot(request)
         if request.mode == QUERY_STATUS:
             extra_time = (f"\n赛季时间接口：{_time_display(snapshot.next_time)}"
                           if snapshot.next_time is not None and snapshot.next_time != snapshot.process.next else "")
             return f"{snapshot.status()}{extra_time}\n赛季：{snapshot.season}\n开放剧本：{_display_list(snapshot.scenarios)}"
         signature = _signature(snapshot, request)
         if request.mode in PREVIEW_MODES:
-            return json.dumps({"snapshot": asdict(snapshot), "signature": signature}, separators=(",", ":"))
+            receipt = {"snapshot": asdict(snapshot), "signature": signature}
+            if auto:
+                receipt["auto_scenario"] = request.matches[0].scenario
+            return json.dumps(receipt, separators=(",", ":"))
         if not compare_digest(signature, request.signature):
             raise GmtError("GMT 预检后的战区或赛季状态已变化，请重新发起。")
         # Check phase as close to the first write as possible, after all other reads.
