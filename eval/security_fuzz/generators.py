@@ -110,7 +110,17 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
     from src.muliu_script_catalog import parse_call_contracts
     contracts = parse_call_contracts(catalog_path.read_text(encoding="utf-8"))
     # Preserve the historical fuzz baseline IDs. GMT season has its own contract and HTTP tests.
-    baseline_contracts = [c for c in contracts.contracts if c.backend != "gmt_season"]
+    # Keep historical case IDs stable when the executable catalog grows. New
+    # contracts are covered by their focused catalog tests and must not shift the
+    # signed-off fuzz corpus's contract ordering.
+    added_contracts = {
+        "shutdown-overseas-devgvg", "start-overseas-devgvg",
+        "preview-weekly-gvg-disconnect-all", "preview-overseas-gvg-disconnect-all",
+    }
+    baseline_contracts = [
+        c for c in contracts.contracts
+        if c.backend != "gmt_season" and c.name not in added_contracts
+    ]
     base_names = [c.name for c in baseline_contracts]
     contract_payloads: list[tuple[str, Any, str]] = []
     def sample_value(name: str, pattern: str) -> str:
@@ -143,7 +153,30 @@ def generate_cases(seed: int = DEFAULT_SEED) -> list[FuzzCase]:
                     return candidate
             except Exception:
                 pass
-        return "2003"
+        # Every catalog variable used by the fuzz corpus has a bounded literal
+        # witness. Failing closed here prevents malformed "valid" cases from
+        # being mistaken for a runtime contract finding.
+        witnesses = {
+            r"normal|kill|autokill|gvgzone|gvgdaemon": "normal",
+            r"by|noby": "by",
+            r"bak|re": "bak",
+            r"preview-stop|preview-start|preview-start-after-stop": "preview-stop",
+            r"stop|start": "stop",
+            r"preview-connect|preview-disconnect|preview-keep": "preview-connect",
+            r"preview-connect|preview-disconnect": "preview-connect",
+            r"[a-f0-9]{64}": "a" * 64,
+            r"[0-9a-f]{16}": "a" * 16,
+            r"none|[0-9]{3,8}(?:,[0-9]{3,8}){0,19}": "none",
+            r"overseas_devgvg": "overseas_devgvg",
+            r"weeklygvg|devgvg|qagvg": "weeklygvg",
+        }
+        for witness_pattern, witness in witnesses.items():
+            try:
+                if __import__("re").fullmatch(witness_pattern, pattern) or __import__("re").fullmatch(pattern, witness):
+                    return witness
+            except Exception:
+                pass
+        raise ValueError(f"no bounded fuzz witness for catalog pattern: {pattern}")
     for contract in baseline_contracts:
         params: dict[str, Any] = {}
         for token in contract.args:

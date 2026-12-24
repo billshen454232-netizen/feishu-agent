@@ -64,6 +64,7 @@ class MuliuFirewall:
         if self._call_contracts is not None:
             try:
                 self._call_contracts.validate(plan)
+                self._validate_forced_overseas_devgvg(plan)
             except MuliuCallContractError as exc:
                 raise MuliuFirewallError(str(exc)) from exc
 
@@ -71,6 +72,20 @@ class MuliuFirewall:
             self._validate_step(step, step_number)
 
         return FirewallCheckResult(plan=plan)
+
+    def _validate_forced_overseas_devgvg(self, plan: MuliuPlan) -> None:
+        """Keep the emergency fixed argv pair isolated from every other plan."""
+        forced = [step for step in plan.steps if step.path in {
+            "/home/serverGeneralScript/shutdown", "/home/serverGeneralScript/start",
+        } and step.args == ["devgvg"]]
+        if not forced:
+            return
+        names = tuple(self._call_contracts.match_contract_name(step) for step in plan.steps)
+        if plan.route_scope != "overseas" or len(forced) != len(plan.steps) or names not in {
+            ("shutdown-overseas-devgvg",), ("start-overseas-devgvg",),
+            ("shutdown-overseas-devgvg", "start-overseas-devgvg"),
+        }:
+            raise MuliuCallContractError("强制海外 DEV GVG 只允许海外固定 shutdown/start 合同，且只能先停后启")
 
     def _validate_step(self, step: MuliuStep, step_number: int) -> None:
         self._validate_path(step.path, step_number)

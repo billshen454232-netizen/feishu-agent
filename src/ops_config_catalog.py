@@ -93,6 +93,8 @@ _DISPLAY = {
     "list-overseas-gvg-config": ("R", "查询海外 DEV GVG 连接配置", ""),
     "preview-weekly-gvg-switch": ("R", "预检国服 Weekly GVG 连接切换", r"国服 Weekly GVG 连接"),
     "preview-overseas-gvg-switch": ("R", "预检海外 DEV GVG 连接切换", r"海外 DEV GVG (连接|断开|只保留)"),
+    "preview-weekly-gvg-disconnect-all": ("R", "预检批量断开国服 Weekly GVG 连接", r"(?:全部|所有).*(?:置 nil|断开|清空)"),
+    "preview-overseas-gvg-disconnect-all": ("R", "预检批量断开海外 DEV GVG 连接", r"(?:全部|所有).*(?:置 nil|断开|清空)"),
     "preview-overseas-gvg-restore": ("R", "预检恢复海外 DEV GVG 连接", r"恢复海外 DEV GVG"),
     "apply-overseas-gvg-config": ("R", "应用海外 DEV GVG 连接变更", ""),
     "list-cn-gvg-connections": ("R", "查询国服 GVG 连接", r"连接了|关联服"),
@@ -200,7 +202,9 @@ def build_capabilities(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         examples = _examples(section, pattern)
         if name == "basic-overseas-cluster-4-ctime" and "海外集群 `4` 的查时" in section:
             examples = ["查询海外集群 4 当前时间", "查海外 DEV GVG 时间", "海外 GVG 4 当前时间"]
-        if name == "query-gmt-server-tab":
+        if name in {"preview-weekly-gvg-disconnect-all", "preview-overseas-gvg-disconnect-all"}:
+            summary = "扫描本区已登记普通游戏服中指向中心 4 的配置，可选排除服号，最多 20 台，配置写入后重启游戏服生效。"
+        elif name == "query-gmt-server-tab":
             summary = "按服号只读查询 GMT 当前赛季和剧本，支持与同区基础信息同单查询，需群内确认。"
         elif name == "query-overseas-season-status":
             summary = "只读查询需群内确认。"

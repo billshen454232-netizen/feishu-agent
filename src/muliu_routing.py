@@ -7,7 +7,7 @@ from typing import Literal
 
 from .muliu_plan import MuliuPlan
 from .gmt_season import SeasonRequest, registered_region
-from .muliu_script_catalog import BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, MuliuCallContracts
+from .muliu_script_catalog import BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, BACKEND_MULIU, MuliuCallContracts
 from .environment_snapshot import EnvironmentSource
 from .gvg_connection import WeeklyGvgScope
 from .gvg_topology import GVG_TOPOLOGY_PATH
@@ -126,11 +126,19 @@ class MuliuPlanRouteResolver:
                 if backends == {BACKEND_GVG_QUERY} and (
                         plan.route_scope != scope.route_region or not self._call_contracts.is_read_only(plan)):
                     raise ValueError("GVG 查询路由或只读合同不匹配")
-                if mode not in {"list", "preview-restore"}:
+                if mode not in {"list", "preview-restore", "preview-disconnect-all"}:
                     targets = self._call_contracts.extract_server_ids(plan)
                     if len(set(targets)) != len(targets) or not set(targets).issubset(scope.game_servers):
                         raise ValueError(f"仅允许操作{scope.label} 普通游戏服")
+                if mode == "preview-disconnect-all" and plan.steps[0].args[2] != "none":
+                    excluded = tuple(plan.steps[0].args[2].split(","))
+                    if len(set(excluded)) != len(excluded) or not set(excluded).issubset(scope.game_servers):
+                        raise ValueError(f"仅允许排除{scope.label} 普通游戏服")
                 return MuliuRouteSnapshot.from_region(scope.route_region)
+            if BACKEND_MULIU in backends:
+                if plan.route_scope != "overseas" or any(backend != BACKEND_MULIU for backend in backends):
+                    raise ValueError("强制海外 DEV GVG 只能使用海外 Muliu 合同")
+                return MuliuRouteSnapshot.from_region("overseas")
             if backends - {"", BACKEND_GMT_TAB}:
                 if len(plan.steps) != 1:
                     raise ValueError("开服配置检查需要单独发起，不能和其他操作放在同一个计划里")

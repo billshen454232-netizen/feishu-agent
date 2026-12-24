@@ -26,8 +26,9 @@ from .gmt_season import (
 from .gmt_server_tab import GMT_TAB_PATH, GmtError, is_gmt_preview, parse_preview as parse_gmt_preview
 from .gvg_connection import GVG_QUERY_PATH, GvgQueryError, WeeklyGvgScope, change_request, parse_preview
 from .gvg_topology import (
-    GVG_TOPOLOGY_LABELS, GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH,
-    build_topology_plan, parse_topology_preview, topology_request,
+    FORCE_GVG_WARNING, GVG_TOPOLOGY_LABELS, GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH,
+    build_forced_topology_plan, build_topology_plan, forced_topology_request,
+    parse_topology_preview, parse_topology_preview_details, topology_request,
 )
 from .message_jobs import MessageJobStore
 from .muliu_executor import MuliuExecutionError, MuliuExecutionResult, MuliuSubmittedError
@@ -265,6 +266,10 @@ class MessageJobProcessor:
                 question = job.text if forced_question is None else forced_question
                 await self._ask_team_kb(message_id, job, question)
                 return
+            forced_topology = forced_topology_request(job.text)
+            if forced_topology is not None:
+                await self._queue_forced_topology_confirmation(job, build_forced_topology_plan(forced_topology[0]))
+                return
             topology = topology_request(job.text)
             if topology is not None:
                 await self._queue_worker_preview(job, build_topology_plan(*topology))
@@ -334,7 +339,7 @@ class MessageJobProcessor:
                         self._muliu_firewall.validate(plan)
                         if any(step.path == GVG_QUERY_PATH for step in plan.steps):
                             if len(plan.steps) != 1 or plan.steps[0].args[0] != "list":
-                                raise MuliuPlanError("请发「国服 Weekly GVG 只保留 <服号> 的连接配置」「海外 DEV GVG 连接 <服号>」或「恢复海外 DEV GVG 变更单 <单号>」。")
+                                raise MuliuPlanError("请发「国服 Weekly GVG 只保留 <服号> 的连接配置」「批量置 nil」或「恢复 GVG 变更单 <单号>」。")
                             await self._queue_worker_preview(job, plan)
                             return
                         if any(step.path == GVG_TOPOLOGY_PATH for step in plan.steps):
@@ -729,9 +734,33 @@ class MessageJobProcessor:
     async def _queue_gvg_preview(self, job: Any, mode: str, name: str, argument: str) -> None:
         region, _, label = GVG_SCOPES[name]
         plan = MuliuPlan(f"{label} GVG 配置变更预检", [
-            MuliuStep(GVG_QUERY_PATH, [mode, name, argument], "只读核对配置及 game 停服状态"),
+            MuliuStep(GVG_QUERY_PATH, [mode, name, argument], "只读核对连接配置，写入后重启游戏服生效"),
         ], route_scope=region)
         await self._queue_worker_preview(job, plan)
+
+    async def _queue_forced_topology_confirmation(self, job: Any, plan: MuliuPlan) -> None:
+        if self._config.runtime.role != "gateway" or job.chat_type != "group" or not job.user_id:
+            await self._reply_and_finish(job.message_id, "请在运维群发起请求。")
+            return
+        try:
+            if self._muliu_firewall is None:
+                raise MuliuPlanError("Muliu 防火墙尚未初始化")
+            self._muliu_firewall.validate(plan)
+            route = self._resolve_route_snapshot(plan)
+            token = self._new_confirmation_token()
+            card = build_plan_confirmation_card(
+                plan, request_message_id=job.message_id, confirmation_token=token,
+                route_label=route.label, route_identifier=route.identifier, detail=FORCE_GVG_WARNING,
+            )
+            card_id = await self._feishu_client.reply_card(job.message_id, card)
+            self._store.mark_awaiting_confirmation(
+                job.message_id, _plan_to_json(plan), card_id, token,
+                confirmation_method="card", route_region=route.region,
+            )
+            self._notify_clear("clear_prepared", job, plan, route.region, operator_id=job.user_id)
+            self._append_conversation_log(job, "operation_plan", "已返回强制海外 DEV GVG 直停直启待确认卡片",)
+        except (MuliuFirewallError, MuliuRoutingError, MuliuPlanError) as exc:
+            await self._finish_blocked(job, type(exc).__name__, exc)
 
     async def _queue_worker_preview(self, job: Any, plan: MuliuPlan) -> None:
         if self._config.runtime.role != "gateway" or job.chat_type != "group" or not job.user_id:
@@ -760,7 +789,22 @@ class MessageJobProcessor:
             for preview, log in zip(plan.steps, logs):
                 mode, scope = preview.args
                 operation = GVG_TOPOLOGY_MODES[mode]
-                signature, targets = parse_topology_preview(log, scope, operation)
+                signature, actions, targets = parse_topology_preview_details(log, scope, operation)
+                if scope == "overseas_devgvg" and operation == "stop":
+                    running_games = sorted({server for _, server, group, _ in actions if group == "game"}, key=int)
+                    unexpected = [(server, group) for _, server, group, _ in actions
+                                  if group != "game" and (server, group) != ("4", "gvg_zone")]
+                    if unexpected:
+                        raise ValueError("海外 DEV GVG 停服预检只能包含中心 4")
+                    if running_games:
+                        reply = (
+                            "已阻断海外 DEV GVG 4 停服确认。关联普通游戏服仍在运行：{}。\n"
+                            "请协调对应人员自行关闭这些游戏服后再重试。可先用「海外 DEV GVG 4 的游戏服配置全部置 nil」断开 GVG 配置，"
+                            "紧急情况可发「强制重启海外 DEV GVG 4」走保底直启停。"
+                        ).format("、".join(running_games))
+                        await self._reply_and_finish(job.message_id, reply)
+                        self._append_conversation_log(job, "operation_rejected", reply)
+                        return
                 if not targets:
                     await self._reply_and_finish(job.message_id, "拓扑预检没有找到该流程所需的启停节点。")
                     return
@@ -792,16 +836,19 @@ class MessageJobProcessor:
                      WeeklyGvgScope.load(self._config.execution_interpretation.server_environments_path, name))
             if (change_request(job.text) != (mode, name, argument) or cluster != scope.cluster
                     or plan.route_scope != scope.route_region or not set(targets).issubset(scope.game_servers)
-                    or (mode != "preview-restore" and argument not in scope.game_servers)
+                    or (mode not in {"preview-restore", "preview-disconnect-all"} and argument not in scope.game_servers)
                     or (mode == "preview-keep" and argument in targets)
                     or (mode in {"preview-connect", "preview-disconnect"} and targets not in ([], [argument]))):
                 raise GvgQueryError("预检结果与原请求或当前 GVG 资产范围不一致。")
             if not targets:
                 await self._reply_and_finish(job.message_id, "当前配置无需修改。")
                 return
-            old, new = (str(cluster), "nil") if mode in {"preview-keep", "preview-disconnect"} else ("nil", str(cluster))
-            title = {"preview-keep": f"保留 {argument} 服连接配置", "preview-restore": f"恢复 GVG 变更单 {argument}",
-                     "preview-connect": f"连接 {argument} 服", "preview-disconnect": f"断开 {argument} 服"}[mode]
+            old, new = (str(cluster), "nil") if mode in {"preview-keep", "preview-disconnect", "preview-disconnect-all"} else ("nil", str(cluster))
+            title = {
+                "preview-keep": f"保留 {argument} 服连接配置", "preview-restore": f"恢复 GVG 变更单 {argument}",
+                "preview-connect": f"连接 {argument} 服", "preview-disconnect": f"断开 {argument} 服",
+                "preview-disconnect-all": "批量断开全部 GVG 连接" + (f"（排除 {argument.replace(',', '、')}）" if argument != "none" else ""),
+            }[mode]
             write = MuliuPlan(f"{scope.label} GVG {cluster}：{title}", [MuliuStep(
                 GVG_QUERY_PATH, ["apply", name, identifier, ",".join(targets)],
                 f"{'、'.join(targets)} 服的连接配置从 {old} 改为 {new}，下次起服时生效",

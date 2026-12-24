@@ -56,7 +56,7 @@ from .duty_queries import DutyQueries
 from .event_handler import FeishuEventHandler
 from .gmt_season import is_gmt_season_preview
 from .gmt_server_tab import GMT_TAB_PATH
-from .gvg_connection import GVG_CHANGE_PREVIEWS, GVG_QUERY_PATH
+from .gvg_connection import GVG_QUERY_PATH, is_gvg_change_preview
 from .gvg_topology import GVG_TOPOLOGY_MODES, GVG_TOPOLOGY_PATH
 from .execution_report import ExecutionReportStore
 from .feishu_client import FeishuClient
@@ -965,7 +965,7 @@ def _add_gateway_worker_routes(
             await job_processor.present_gmt_preview(pending_job, plan, result.step_results[0].log)
             return {"status": "accepted"}
         if (result.succeeded and len(plan.steps) == 1 and plan.steps[0].path == GVG_QUERY_PATH
-                and plan.steps[0].args[0] in GVG_CHANGE_PREVIEWS):
+                and is_gvg_change_preview(plan.steps[0].args[0])):
             await job_processor.present_gvg_preview(pending_job, plan, result.step_results[0].log)
             return {"status": "accepted"}
         if result.succeeded and plan.steps and all(

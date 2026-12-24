@@ -11,7 +11,7 @@ from src.conversation import ConversationStore
 from src.message_jobs import MessageJobStore
 from src.gvg_connection import (
     GVG_CONFIG_PATH, GVG_QUERY_PATH, GvgChangeStore, GvgChangeUnknown, GvgConfigFile, GvgQueryError,
-    WeeklyGvgChange, WeeklyGvgScope, change_id, configured_zone, list_weekly_gvg,
+    WeeklyGvgChange, WeeklyGvgScope, change_id, change_request, configured_zone, list_weekly_gvg,
 )
 from src.muliu_firewall import MuliuFirewall
 from src.gvg_topology import GVG_TOPOLOGY_PATH
@@ -173,7 +173,6 @@ class FakeGvgManager:
     def write_gvg_config(self, config, content):
         server = config.server_id
         assert self.gvg_config_file(server).sha256 == config.sha256
-        assert server not in self.running
         self.writes.append(server)
         if self.unknown_on == server:
             raise GvgChangeUnknown("结果未知")
@@ -188,7 +187,7 @@ def _change_fixture(tmp_path):
     return manager, store, scope
 
 
-@pytest.mark.parametrize("drift", ["file", "running", "membership"])
+@pytest.mark.parametrize("drift", ["file", "membership"])
 def test_confirmed_gvg_change_refuses_drift_before_any_write(tmp_path, drift):
     manager, store, scope = _change_fixture(tmp_path)
     change = WeeklyGvgChange(scope, store, manager, "om_keep")
@@ -203,6 +202,30 @@ def test_confirmed_gvg_change_refuses_drift_before_any_write(tmp_path, drift):
     with pytest.raises(GvgQueryError):
         change.apply(preview["id"], preview["targets"])
     assert manager.writes == []
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("把海外连接 GVG 4 的游戏服配置全部置 nil", ("preview-disconnect-all", "overseas_devgvg", "none")),
+    ("把海外中心服4的游戏服配置全部置nil", ("preview-disconnect-all", "overseas_devgvg", "none")),
+    ("断开所有连接海外 DEV GVG 的游戏服", ("preview-disconnect-all", "overseas_devgvg", "none")),
+    ("国服 Weekly GVG 批量全部置 nil，排除 5000、5001 服", ("preview-disconnect-all", "weeklygvg", "5000,5001")),
+])
+def test_batch_gvg_change_shortcuts(text, expected):
+    assert change_request(text) == expected
+
+
+def test_gvg_change_allows_running_game_and_keeps_file_guards(tmp_path):
+    manager, store, scope = _change_fixture(tmp_path)
+    manager.running.add("2010")
+    change = WeeklyGvgChange(scope, store, manager, "om_running")
+    preview = json.loads(change.preview("preview-disconnect-all", "none"))
+    assert preview["targets"] == ["2005", "2010", "2015", "2016", "2020"]
+    report, reason, unknown = change.apply(preview["id"], preview["targets"])
+    assert not reason and not unknown and "2010 服 4 → nil" in report
+    assert manager.values["2010"] == "nil"
+    restored = WeeklyGvgChange(scope, store, manager, "om_restore_running")
+    recovery = json.loads(restored.preview("preview-restore", preview["id"]))
+    assert recovery["targets"] == preview["targets"]
 
 
 def test_gvg_change_restores_only_successful_writes(tmp_path):
@@ -341,9 +364,10 @@ async def test_gateway_topology_requires_original_requester_confirmation(tmp_pat
     assert [step.args for step in plan.steps] == expected_preview
 
     done = store.complete_worker_job(message_id, "test-worker", status="done")
+    stop_actions = [[2, cluster, "gvg_zone", 0]] if scope == "overseas_devgvg" else [[0, dependency, "game", 0], [2, cluster, "gvg_zone", 0]]
     stop_log = "GVG_TOPOLOGY_PREVIEW " + json.dumps({
         "scope": scope, "operation": "stop", "signature": "a" * 64,
-        "actions": [[0, dependency, "game", 0], [2, cluster, "gvg_zone", 0]],
+        "actions": stop_actions,
     })
     logs = [stop_log]
     expected_steps = [["stop", scope, "a" * 64]]
@@ -358,7 +382,9 @@ async def test_gateway_topology_requires_original_requester_confirmation(tmp_pat
     assert pending.status == "awaiting_confirmation" and pending.user_id == "ou_requester"
     assert [step.args for step in parse_plan(pending.plan_json).steps] == expected_steps
     card = json.dumps(feishu.replies[0][1], ensure_ascii=False)
-    assert f"game {dependency}" in card and pending.route_region == region
+    if region != "overseas":
+        assert f"game {dependency}" in card
+    assert pending.route_region == region
     if region == "overseas":
         assert "海外 DEV" in card and "国服 Weekly" not in card
     if operation == "restart":

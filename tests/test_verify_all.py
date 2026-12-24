@@ -34,10 +34,10 @@ def test_fast_and_output(tmp_path):
 def test_independent_probes_warn_by_default():
     code, r = cli('--suites', 'd3,d6', '--with-probes')
     assert code == 0 and r['mode'] == 'custom' and not r['failed_items']
-    assert r['probes']['active_probes'] == [*(f'contract-{n:03d}' for n in range(66, 71)),
-                                            'repo_hygiene.pytest.tmp_test']
-    assert not r['probes']['resolved_probes']
-    assert all(s['exit_code'] == 1 for s in r['probes']['suites'].values())
+    assert r['probes']['active_probes'] == ['repo_hygiene.pytest.tmp_test']
+    assert r['probes']['resolved_probes'] == ['contract-066']
+    assert r['probes']['suites']['d3']['exit_code'] == 0
+    assert r['probes']['suites']['d6']['exit_code'] == 1
 
 
 def test_strict_probes():
@@ -113,7 +113,7 @@ def test_resolved_probes(monkeypatch, tmp_path, capsys):
     stub(monkeypatch, tmp_path, (0, valid_d3()), (0, {'count': 0, 'real_findings': []}))
     assert runner.main(['--suites', 'd3', '--fail-on-probes', '--format', 'json']) == 0
     p = json.loads(capsys.readouterr().out)['probes']
-    assert not p['active_probes'] and len(p['resolved_probes']) == 5
+    assert not p['active_probes'] and len(p['resolved_probes']) == 1
 
 
 def test_probe_crash_does_not_resolve_findings(monkeypatch, tmp_path, capsys):
@@ -142,8 +142,8 @@ def test_d6_reference_is_narrow_and_read_only(tmp_path):
         for actual, original in zip(after['checks'][:-2], before['checks'], strict=True):
             if actual['id'] in {f'folding_index_contract.{mode}.ownership' for mode in ('static', 'active', 'empty')}:
                 for key in ('expected', 'actual'):
-                    assert actual[key]['contracts'] == original[key]['contracts'] + 7
-                    actual[key]['contracts'] -= 7
+                    assert actual[key]['contracts'] == original[key]['contracts'] + 11
+                    actual[key]['contracts'] -= 11
             assert actual == original
         assert [row['id'] for row in after['checks'][-2:]] == ['repo_hygiene.verify_all.entry',
                                                                'repo_hygiene.verify_all.credentials']

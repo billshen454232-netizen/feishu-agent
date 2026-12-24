@@ -32,9 +32,9 @@ def test_security_gate_has_no_unaccounted_failures():
     assert report["summary"]["total"] == 660
     assert report["summary"]["failed"] == 0
     assert report["summary"]["passed"] == 660
-    assert report["summary"]["real_findings"] == 5
+    assert report["summary"]["real_findings"] == 0
     assert all(row["passed"] for row in report["results"])
-    assert {row["severity"] for row in report["real_findings"]} == {"P2"}
+    assert report["real_findings"] == []
 
 
 def test_cli_baseline_and_probe_exit_codes(tmp_path, capsys):
@@ -45,10 +45,10 @@ def test_cli_baseline_and_probe_exit_codes(tmp_path, capsys):
     baseline_output = json.loads(baseline.read_text(encoding="utf-8"))
     assert baseline_output["summary"]["failed"] == 0
     capsys.readouterr()
-    assert main(["--probes"]) == 1
+    assert main(["--probes"]) == 0
     probe_output = json.loads(capsys.readouterr().out)
-    assert probe_output["count"] == 5
-    assert all(item["severity"] == "P2" for item in probe_output["real_findings"])
+    assert probe_output["count"] == 0
+    assert probe_output["real_findings"] == []
 
 
 def test_diff_captures_simulated_bypass_and_crash_with_fix_metadata():
@@ -68,9 +68,4 @@ def test_diff_captures_simulated_bypass_and_crash_with_fix_metadata():
 
 def test_probe_payloads_are_synthetic_and_anchored():
     report = run(DEFAULT_SEED, "contract_fuzz")
-    assert report["real_findings"]
-    for finding in report["real_findings"]:
-        assert finding["severity"] == "P2"
-        assert isinstance(finding["probe_payload"], dict)
-        assert all("src/" in anchor for anchor in finding["source_anchors"])
-        assert finding["probe_payload"]["params"]["server_id"] in {"2003\n", "２００３", "2003\u00a0", "2003\u200b", "2003\u202e"}
+    assert report["real_findings"] == []

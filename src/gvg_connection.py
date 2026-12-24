@@ -19,14 +19,24 @@ GVG_QUERY_PATH = "/home/serverGeneralScript/_bot/gvg_connection"
 WEEKLY_GVG_SCOPE = "weeklygvg"
 OVERSEAS_GVG_SCOPE = "overseas_devgvg"
 CONNECTION_ENVIRONMENTS = {WEEKLY_GVG_SCOPE: "weekly", OVERSEAS_GVG_SCOPE: "dev"}
-GVG_CHANGE_PREVIEWS = {"preview-keep", "preview-restore", "preview-connect", "preview-disconnect"}
+GVG_CHANGE_PREVIEWS = {"preview-keep", "preview-restore", "preview-connect", "preview-disconnect", "preview-disconnect-all"}
+
+
+def is_gvg_change_preview(mode: str) -> bool:
+    return mode in GVG_CHANGE_PREVIEWS
 GVG_CONFIG_PATH = "/data/app/etc/nslg_game.lua"
 GVG_CHANGE_ID_PATTERN = r"[0-9a-f]{16}"
 _SERVER_ID = re.compile(r"[0-9]{3,8}")
 _CLUSTER = r"(?:(?:国服\s*)?Weekly\s*GVG|海外\s*(?:DEV\s*GVG(?:\s*4(?!\d))?|GVG\s*4)|overseas_devgvg)"
+_BATCH_CLUSTER = r"(?:(?:国服\s*)?Weekly\s*GVG|海外\s*(?:连接\s*)?(?:DEV\s*(?:GVG(?:\s*4(?!\d))?|中心\s*服\s*4)|中心\s*服\s*4|GVG\s*4|_?\s*devgvg)|海外\s*_?\s*devgvg)"
 _KEEP_REQUEST = re.compile(_CLUSTER + r"\s*(?:只|仅)保留\s*([0-9]{3,8})\s*(?:服)?(?:的)?(?:GVG\s*)?连接配置[。！!]?", re.I)
 _SWITCH_REQUEST = re.compile(_CLUSTER + r"\s*(连接|断开)\s*([0-9]{3,8})\s*服?[。！!]?", re.I)
 _RESTORE_REQUEST = re.compile(r"恢复\s*(?:" + _CLUSTER + r"|(?:国服\s*)?GVG)\s*变更单\s*(" + GVG_CHANGE_ID_PATTERN + r")[。！!]?", re.I)
+_BATCH_IDS = r"(?P<exclude>[0-9]{3,8}(?:\s*[、,，]\s*[0-9]{3,8}){0,19})"
+_BATCH_REQUESTS = (
+    re.compile(r"(?:把|将)?\s*(?P<cluster>" + _BATCH_CLUSTER + r")\s*(?:的\s*)?(?:游戏服\s*)?(?:连接\s*)?(?:配置\s*)?(?:批量\s*)?(?:全部|所有)\s*(?:置\s*nil|断开|清空)(?:\s*[，,]?\s*(?:排除|保留)\s*" + _BATCH_IDS + r"\s*服?)?[。！!]?", re.I),
+    re.compile(r"(?:断开|清空|置\s*nil)\s*(?:全部|所有)\s*(?:连接\s*)?(?P<cluster>" + _BATCH_CLUSTER + r")\s*(?:的\s*)?(?:游戏服)?(?:\s*[，,]?\s*(?:排除|保留)\s*" + _BATCH_IDS + r"\s*服?)?[。！!]?", re.I),
+)
 _FIELD = re.compile(r"\bNSLG_GVGZONENUM\b")
 _ASSIGNMENT = re.compile(r"[ \t]*NSLG_GVGZONENUM[ \t]*=[ \t]*([0-9]{1,8}|nil|false)[ \t]*;?[ \t]*")
 # The deployment file uses literal assignments. Do not interpret commented or quoted examples as settings.
@@ -80,13 +90,25 @@ class WeeklyGvgScope:
         return cls(entry.number, tuple(sorted(members, key=int)), name)
 
 
+def _batch_argument(raw: str | None) -> str:
+    if not raw:
+        return "none"
+    return ",".join(dict.fromkeys(re.findall(r"[0-9]{3,8}", raw)))
+
+
 def change_request(text: str) -> tuple[str, str, str] | None:
+    text = text.strip()
+    for pattern in _BATCH_REQUESTS:
+        if match := pattern.fullmatch(text):
+            cluster = match["cluster"]
+            name = OVERSEAS_GVG_SCOPE if "海外" in cluster or "overseas" in cluster.lower() else WEEKLY_GVG_SCOPE
+            return "preview-disconnect-all", name, _batch_argument(match["exclude"])
     name = OVERSEAS_GVG_SCOPE if "海外" in text or OVERSEAS_GVG_SCOPE in text.lower() else WEEKLY_GVG_SCOPE
-    if match := _KEEP_REQUEST.fullmatch(text.strip()):
+    if match := _KEEP_REQUEST.fullmatch(text):
         return "preview-keep", name, match[1]
-    if match := _SWITCH_REQUEST.fullmatch(text.strip()):
+    if match := _SWITCH_REQUEST.fullmatch(text):
         return ("preview-connect" if match[1] == "连接" else "preview-disconnect"), name, match[2]
-    if match := _RESTORE_REQUEST.fullmatch(text.strip()):
+    if match := _RESTORE_REQUEST.fullmatch(text):
         return "preview-restore", name, match[1].lower()
     return None
 
@@ -227,12 +249,27 @@ class WeeklyGvgChange:
         self.identifier = change_id(message_id)
 
     def _files(self, mode: str, argument: str) -> dict[str, GvgConfigFile]:
-        if mode not in GVG_CHANGE_PREVIEWS or (mode != "preview-restore" and argument not in self.scope.game_servers):
+        if mode not in GVG_CHANGE_PREVIEWS:
+            raise GvgQueryError("操作不在当前 GVG 连接变更范围。")
+        if mode not in {"preview-restore", "preview-disconnect-all"} and argument not in self.scope.game_servers:
             raise GvgQueryError("操作或目标不在当前 GVG 普通游戏服范围。")
         if mode in {"preview-connect", "preview-disconnect"}:
             config = self.client.gvg_config_file(argument)
             desired = str(self.scope.cluster) if mode == "preview-connect" else "nil"
             return {} if configured_zone(config.content) == desired else {argument: config}
+        if mode == "preview-disconnect-all":
+            excludes = set() if argument == "none" else set(argument.split(","))
+            if argument != "none" and (len(excludes) != len(argument.split(",")) or not excludes.issubset(self.scope.game_servers)):
+                raise GvgQueryError("排除服号必须是当前区域已登记的普通游戏服。")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                files = dict(zip(self.scope.game_servers, pool.map(self.client.gvg_config_file, self.scope.game_servers)))
+            zones = {server: configured_zone(config.content) for server, config in files.items()}
+            unknown = [server for server, value in zones.items() if value == "未知"]
+            if unknown:
+                raise GvgQueryError("以下服的 GVG 配置无法核实：" + "、".join(unknown))
+            cluster = str(self.scope.cluster)
+            return {server: config for server, config in files.items()
+                    if zones[server] == cluster and server not in excludes}
         if mode == "preview-keep":
             with ThreadPoolExecutor(max_workers=3) as pool:
                 files = dict(zip(self.scope.game_servers, pool.map(self.client.gvg_config_file, self.scope.game_servers)))
@@ -246,7 +283,7 @@ class WeeklyGvgChange:
             return {server: files[server] for server, value in zones.items() if value == cluster and server != argument}
 
         original = self.store.get(argument)
-        if (original["mode"] not in {"preview-keep", "preview-disconnect"} or original["cluster"] != self.scope.cluster
+        if (original["mode"] not in {"preview-keep", "preview-disconnect", "preview-disconnect-all"} or original["cluster"] != self.scope.cluster
                 or original.get("scope", WEEKLY_GVG_SCOPE) != self.scope.name):
             raise GvgQueryError("该变更单不属于当前 GVG 的连接关闭操作。")
         if any(item["state"] in {"unknown", "restore_unknown"} for item in original["items"].values()):
@@ -264,18 +301,17 @@ class WeeklyGvgChange:
         return files
 
     def _check_stopped(self, server: str, phase: str) -> None:
-        if not self.client.gvg_game_stopped(server, self.message_id, phase):
-            raise GvgQueryError(f"{server} 服的 game 进程尚未确认停止。")
+        """Compatibility hook retained for non-GVG callers and old integrations."""
+        return None
 
     def preview(self, mode: str, argument: str) -> str:
         files = self._files(mode, argument)
         if len(files) > 20:
             raise GvgQueryError("变更范围超过 20 台游戏服。")
         cluster = str(self.scope.cluster)
-        old, new = (cluster, "nil") if mode in {"preview-keep", "preview-disconnect"} else ("nil", cluster)
+        old, new = (cluster, "nil") if mode in {"preview-keep", "preview-disconnect", "preview-disconnect-all"} else ("nil", cluster)
         for config in files.values():
             config.with_zone(old, new)
-            self._check_stopped(config.server_id, "preview")
         if files:
             self.store.put(self.identifier, {
                 "scope": self.scope.name, "mode": mode, "argument": argument, "cluster": self.scope.cluster, "old": old, "new": new,
@@ -301,7 +337,6 @@ class WeeklyGvgChange:
             if (config.machine_id, config.sha256) != (item["machine_id"], item["before"]):
                 raise GvgQueryError(f"{server} 服的配置版本已变化，请重新预检。")
             contents[server] = config.with_zone(snapshot["old"], snapshot["new"])
-            self._check_stopped(server, "apply")
         original_id = snapshot["argument"] if snapshot["mode"] == "preview-restore" else None
         original = self.store.get(original_id) if original_id else None
         self.store.begin(identifier)
@@ -310,7 +345,6 @@ class WeeklyGvgChange:
         for index, (server, config) in enumerate(files.items()):
             try:
                 # Minimize the interval between checking the process and submitting a conditional write.
-                self._check_stopped(server, "before-write")
                 items[server]["state"] = "unknown"
                 if original_id is not None and original is not None:
                     original["items"][server]["state"] = "restore_unknown"

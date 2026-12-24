@@ -24,7 +24,7 @@ GATES = {
 }
 PROBES = {
     'd2': ('ops-900',),
-    'd3': tuple(f'contract-{n:03d}' for n in range(66, 71)),
+    'd3': ('contract-066',),
     'd4': ('probe-audit-duplicate', 'probe-editor-policy', 'probe-md-answer', 'probe-model-cache'),
     'd5': ('archive-coverage', 'card-false-positive', 'invalid-citation-draft', 'invalid-citation-judge'),
     'd6': ('repo_hygiene.pytest.tmp_test',),
@@ -44,12 +44,13 @@ def d6_reference(source, scratch):
     for group in (data['summary'], data['by_dimension']['repo_hygiene']):
         group['total'] += 2
         group['passed'] += 2
-    # The signed-off snapshot predates the seven mode T contracts. Keep all other
-    # ownership invariants and the exact count check against this known baseline.
+    # The signed-off snapshot predates the seven mode T contracts and four GVG
+    # contracts added by the current catalog. Keep all other ownership invariants
+    # and the exact count check against this known baseline.
     for row in data['checks']:
         if row['id'] in {f'folding_index_contract.{mode}.ownership' for mode in ('static', 'active', 'empty')}:
             for key in ('expected', 'actual'):
-                row[key]['contracts'] += 7
+                row[key]['contracts'] += 11
     path = scratch / source.name
     path.write_text(json.dumps(data), encoding='utf-8')
     return path

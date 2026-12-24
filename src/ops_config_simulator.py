@@ -12,8 +12,11 @@ from typing import Any
 
 from .gmt_season import PHASE_LABELS, is_gmt_season_apply, is_gmt_season_preview
 from .gmt_server_tab import GMT_TAB_PATH, is_gmt_preview
-from .gvg_connection import GVG_QUERY_PATH
-from .gvg_topology import GVG_TOPOLOGY_PATH, build_topology_plan, topology_request
+from .gvg_connection import GVG_QUERY_PATH, change_request
+from .gvg_topology import (
+    GVG_TOPOLOGY_PATH, build_forced_topology_plan, build_topology_plan,
+    forced_topology_request, topology_request,
+)
 from .muliu_firewall import MuliuFirewall, MuliuFirewallError
 from .muliu_plan import MuliuPlanError, MuliuPlanKind, MuliuStep
 from .muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner, MuliuPlanningProgress
@@ -30,7 +33,8 @@ _LABELS = {
 _REGIONS = {"cn": "国服", "overseas": "海外"}
 logger = logging.getLogger(__name__)
 
-_STAGES = {"lookup", "initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden"}
+_STAGES = {"lookup", "initial", "initial_repair", "semantic_review", "semantic_review_repair", "semantic_review_overridden",
+           "gvg_connection_fast_path", "forced_topology_fast_path"}
 _STAGES |= {"full_fallback_" + stage for stage in _STAGES}
 _TOPOLOGY_STAGE = "topology_fast_path"
 _STAGES.add(_TOPOLOGY_STAGE)
@@ -167,8 +171,25 @@ class OpsConfigSimulator:
 
         async def pipeline() -> None:
             nonlocal phase
+            forced_topology = forced_topology_request(text)
             topology = topology_request(text)
-            if topology is None:
+            shortcut_change = change_request(text)
+            if forced_topology is not None:
+                generation = MuliuPlanGeneration(
+                    plan=build_forced_topology_plan(forced_topology[0]), raw_responses=(),
+                    response_stages=("forced_topology_fast_path",),
+                )
+                mark(0, "pass", "已通过强制海外 GVG 快捷路径生成确认计划")
+            elif topology is None and shortcut_change is not None:
+                mode, scope, argument = shortcut_change
+                region = "cn" if scope == "weeklygvg" else "overseas"
+                generation = MuliuPlanGeneration(
+                    plan=MuliuPlan("GVG 连接配置批量预检", [MuliuStep(
+                        GVG_QUERY_PATH, [mode, scope, argument], "只读预检 GVG 连接配置，写入后重启游戏服生效",
+                    )], route_scope=region), raw_responses=(), response_stages=("gvg_connection_fast_path",),
+                )
+                mark(0, "pass", "已通过 GVG 连接配置快捷路径生成预检计划")
+            elif topology is None:
                 generation = await self._planner.create_plan_with_trace(text)
                 mark(0, "pass", "已生成有效决策")
             else:

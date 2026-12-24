@@ -30,7 +30,8 @@ BACKEND_GVG_QUERY = "gvg_query"
 BACKEND_GVG_CHANGE = "gvg_change"
 BACKEND_GMT_TAB = "gmt_tab"
 BACKEND_GMT_SEASON = "gmt_season"
-_BACKEND_VALUES = frozenset({BACKEND_BAYE_CHECK, BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE, BACKEND_GMT_TAB, BACKEND_GMT_SEASON})
+BACKEND_MULIU = "muliu"
+_BACKEND_VALUES = frozenset({BACKEND_BAYE_CHECK, BACKEND_GVG_QUERY, BACKEND_GVG_CHANGE, BACKEND_GMT_TAB, BACKEND_GMT_SEASON, BACKEND_MULIU})
 
 _SEASON_CONTRACTS = {
     "query-overseas-season-status": ("read", (QUERY_STATUS, "{target_id}"), ()),
@@ -96,6 +97,17 @@ class MuliuCallContract:
             return not self.variable_patterns
         return (self.args == ("4", "{timestamp}", "--backup", "yes")
                 and {k: v.pattern for k, v in self.variable_patterns.items()} == {"timestamp": "[0-9]{9,12}"})
+
+    def is_forced_overseas_devgvg(self) -> bool:
+        return (
+            self.path in {"/home/serverGeneralScript/shutdown", "/home/serverGeneralScript/start"}
+            and self.args == ("devgvg",)
+            and not self.variable_patterns
+            and self.runner == "bash"
+            and self.backend == BACKEND_MULIU
+            and self.risk == "write"
+            and self.route_scopes == {"overseas"}
+        )
 
     def is_overseas_season(self) -> bool:
         if (self.path != GMT_SEASON_PATH or self.backend != BACKEND_GMT_SEASON
@@ -364,7 +376,33 @@ class MuliuCallContracts:
     def compile_step(self, contract_name: object, params: object, description: object) -> dict[str, object]:
         """Compile model input to the existing parse_plan wire format."""
         contract = self.contract_by_name(contract_name)
-        return {"path": contract.path, "args": contract.compile_args(params), "description": description}
+        args = contract.compile_args(params)
+        candidate = MuliuStep(contract.path, args, description)
+        if not contract.matches(candidate):
+            # Natural-language time values are intentionally converted by the
+            # planner before the final contract validation. Keep this narrow
+            # deferment limited to the three registered time variables.
+            deferred_time_names = {"timestamp", "season_start_time", "duration"}
+            mismatches = []
+            templates = contract.args
+            if contract.repeat:
+                layout = contract._repeat_layout()
+                if layout is not None:
+                    head, tail, _ = layout
+                    count = (len(args) - len(head) - len(tail)) // len(contract.repeat)
+                    templates = head + contract.repeat * count + tail
+            for template, actual in zip(templates, args):
+                name = template_variable_name(template)
+                if name is not None and contract.variable_patterns[name].fullmatch(actual) is None:
+                    mismatches.append(name)
+            if mismatches and set(mismatches).issubset(deferred_time_names):
+                return {"path": contract.path, "args": args, "description": description}
+            if any(other is not contract and other.matches(candidate) for other in self.contracts):
+                return {"path": contract.path, "args": args, "description": description}
+            raise MuliuCallContractError(
+                "步骤不符合任何已登记调用合同：合同 {} 的参数不符合已登记正则或固定模板".format(contract.name)
+            )
+        return {"path": contract.path, "args": args, "description": description}
 
     def match_contract_name(self, step: MuliuStep, step_number: int = 1) -> str:
         return self._matching_contract(step, step_number).name
@@ -408,6 +446,15 @@ class MuliuCallContracts:
             if step.path == "/home/serverGeneralScript/starttime" and step.args[:1] == ["4"]:
                 if plan.route_scope != "overseas" or len(plan.steps) != 1 or not contract.allows_scoped_write():
                     raise MuliuCallContractError("starttime 4 必须单步显式指定海外路由，国服 Weekly GVG 使用 2022")
+        if any(contract.is_forced_overseas_devgvg() for contract in matched_contracts):
+            if plan.route_scope != "overseas" or not all(contract.is_forced_overseas_devgvg() for contract in matched_contracts):
+                raise MuliuCallContractError("强制海外 DEV GVG 仅允许海外固定 shutdown/start 合同")
+            names = tuple(contract.name for contract in matched_contracts)
+            if names not in {
+                ("shutdown-overseas-devgvg",), ("start-overseas-devgvg",),
+                ("shutdown-overseas-devgvg", "start-overseas-devgvg"),
+            }:
+                raise MuliuCallContractError("强制海外 DEV GVG 只允许单步或先 shutdown 后 start")
         try:
             is_topology = validate_topology_steps(plan)
         except MuliuPlanError as exc:
@@ -416,7 +463,8 @@ class MuliuCallContracts:
             if any(contract.route_scopes for contract in matched_contracts):
                 raise MuliuCallContractError("该已登记范围调用必须声明 cn 或 overseas 路由范围")
             return
-        if (len(matched_contracts) != 1 and not is_topology) or not self.permits_route_scope(plan, plan.route_scope):
+        if (len(matched_contracts) != 1 and not is_topology
+                and not all(contract.is_forced_overseas_devgvg() for contract in matched_contracts)) or not self.permits_route_scope(plan, plan.route_scope):
             raise MuliuCallContractError("计划声明的范围路由未由已登记只读调用合同允许，也不符合海外中心专用合同")
 
     @staticmethod
@@ -461,7 +509,10 @@ class MuliuCallContracts:
                 raise MuliuCallContractError(
                     "同一路径不能登记不同 runner：{}".format(contract.path)
                 )
-        return MuliuRunnerManifest(contracts=tuple(contract for contract in self.contracts if not contract.backend))
+        return MuliuRunnerManifest(contracts=tuple(
+            contract for contract in self.contracts
+            if not contract.backend or contract.is_forced_overseas_devgvg()
+        ))
 
     def extract_server_ids(self, plan: MuliuPlan) -> tuple[str, ...]:
         """Extract only contract-declared target-server values from an exact plan.
@@ -486,7 +537,7 @@ class MuliuCallContracts:
         """Exclude all dedicated backends and range contracts, even in mixed plans."""
         for index, step in enumerate(plan.steps, 1):
             contract = self._matching_contract(step, index)
-            if contract.backend or contract.route_scopes or step.path == GVG_TOPOLOGY_PATH:
+            if contract.backend not in {"", BACKEND_MULIU} or contract.route_scopes or step.path == GVG_TOPOLOGY_PATH:
                 return False
         return bool(plan.steps)
 
@@ -498,7 +549,7 @@ class MuliuCallContracts:
             return False
         return all(
             route_scope in contract.route_scopes and (
-                contract.risk == "read" or contract.allows_scoped_write()
+                contract.risk == "read" or contract.allows_scoped_write() or contract.is_forced_overseas_devgvg()
                 or (len(plan.steps) == 1 and contract.is_overseas_season())
             )
             for step_number, step in enumerate(plan.steps, start=1)
@@ -725,8 +776,12 @@ def _parse_contract(raw_contract: object, index: int) -> MuliuCallContract:
     if backend == BACKEND_GMT_SEASON or path == GMT_SEASON_PATH or name in _SEASON_CONTRACTS:
         if not contract.is_overseas_season():
             raise MuliuCallContractError("{}.backend 必须使用海外 GMT 赛季专用合同".format(label))
-    elif route_scopes and risk != "read" and not contract.allows_scoped_write():
-        raise MuliuCallContractError("{}.route_scopes 仅允许用于 read 合同或海外固定 starttime 4".format(label))
+    elif route_scopes and risk != "read" and not (
+        contract.allows_scoped_write() or contract.is_forced_overseas_devgvg()
+    ):
+        raise MuliuCallContractError(
+            "{}.route_scopes 仅允许用于 read 合同、海外固定 starttime 4 或海外固定 DEV GVG 直启停".format(label)
+        )
     return contract
 
 

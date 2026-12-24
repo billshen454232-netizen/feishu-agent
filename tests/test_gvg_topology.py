@@ -7,7 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from src.config import MuliuConfig
-from src.gvg_topology import GVG_TOPOLOGY_PATH, parse_topology_preview, topology_request
+from src.gvg_topology import (
+    FORCE_GVG_WARNING, FORCE_START_PATH, FORCE_SHUTDOWN_PATH, GVG_TOPOLOGY_PATH,
+    build_forced_topology_plan, forced_topology_request, parse_topology_preview, topology_request,
+)
 from src.muliu_executor import MuliuExecutionError, MuliuExecutor, MuliuSubmittedError
 from src.muliu_plan import MuliuPlan, MuliuStep
 from src.muliu_script_catalog import MuliuCallContractError, MuliuScriptCatalog
@@ -52,6 +55,25 @@ def test_topology_request_accepts_explicit_scope_aliases(text, mode, scope):
 ])
 def test_topology_request_yields_ambiguous_compound_and_query_requests(text):
     assert topology_request(text) is None
+
+
+@pytest.mark.parametrize(("text", "mode"), [
+    ("强制重启海外 DEV GVG 4", "restart"),
+    ("强制关闭海外dev中心服4", "stop"),
+    ("强制停服 海外中心服4", "stop"),
+    ("强制启动 overseas_devgvg", "start"),
+    ("海外 GVG 4 强制起服", "start"),
+])
+def test_forced_overseas_aliases_are_explicit_and_build_fixed_plan(text, mode):
+    assert forced_topology_request(text) == (mode, "overseas_devgvg")
+    plan = build_forced_topology_plan(mode)
+    assert plan.route_scope == "overseas"
+    assert all(FORCE_GVG_WARNING in step.description for step in plan.steps)
+    assert [(step.path, step.args) for step in plan.steps] == {
+        "stop": [(FORCE_SHUTDOWN_PATH, ["devgvg"])],
+        "start": [(FORCE_START_PATH, ["devgvg"])],
+        "restart": [(FORCE_SHUTDOWN_PATH, ["devgvg"]), (FORCE_START_PATH, ["devgvg"])],
+    }[mode]
 
 
 @pytest.mark.parametrize(("scope", "cluster"), [("weeklygvg", "4"), ("devgvg", "260005"), ("qagvg", "260006")])

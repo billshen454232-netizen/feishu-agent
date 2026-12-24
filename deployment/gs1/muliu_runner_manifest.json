@@ -104,6 +104,30 @@
       "risk": "write"
     },
     {
+      "name": "shutdown-overseas-devgvg",
+      "path": "/home/serverGeneralScript/shutdown",
+      "args": [
+        "devgvg"
+      ],
+      "variables": {},
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
+      "name": "start-overseas-devgvg",
+      "path": "/home/serverGeneralScript/start",
+      "args": [
+        "devgvg"
+      ],
+      "variables": {},
+      "runner": [
+        "bash"
+      ],
+      "risk": "write"
+    },
+    {
       "name": "shutdown-mode",
       "path": "/home/serverGeneralScript/shutdown",
       "args": [

@@ -268,6 +268,29 @@ def test_contract_rejects_multiple_steps_over_catalog_limit():
         contracts.validate(plan)
 
 
+def test_production_catalog_keeps_ordinary_server_digit_contract_narrow():
+    catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+    contracts = parse_call_contracts(catalog_path.read_text(encoding="utf-8"))
+    normal_shutdown = MuliuStep("/home/serverGeneralScript/shutdown", ["123456789"], "普通服")
+    with pytest.raises(MuliuCallContractError):
+        contracts.validate(MuliuPlan("普通服", [normal_shutdown]))
+    contracts.validate(MuliuPlan("海外固定", [MuliuStep("/home/serverGeneralScript/shutdown", ["devgvg"], "固定")], route_scope="overseas"))
+
+
+def test_production_catalog_accepts_forced_overseas_devgvg_contracts_and_rejects_mixing():
+    catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
+    contracts = parse_call_contracts(catalog_path.read_text(encoding="utf-8"))
+    shutdown = MuliuStep("/home/serverGeneralScript/shutdown", ["devgvg"], "强制停服")
+    start = MuliuStep("/home/serverGeneralScript/start", ["devgvg"], "强制起服")
+    contracts.validate(MuliuPlan("强制停服", [shutdown], route_scope="overseas"))
+    contracts.validate(MuliuPlan("强制起服", [start], route_scope="overseas"))
+    contracts.validate(MuliuPlan("强制重启", [shutdown, start], route_scope="overseas"))
+    with pytest.raises(MuliuCallContractError):
+        contracts.validate(MuliuPlan("倒序", [start, shutdown], route_scope="overseas"))
+    with pytest.raises(MuliuCallContractError):
+        contracts.validate(MuliuPlan("混用", [shutdown, MuliuStep("/home/serverGeneralScript/shutdown", ["5000"], "普通服")], route_scope="overseas"))
+
+
 def test_production_catalog_accepts_ordered_registered_steps():
     catalog_path = Path(__file__).parents[1] / "config" / "muliu_script_catalog.md"
     contracts = parse_call_contracts(catalog_path.read_text(encoding="utf-8"))

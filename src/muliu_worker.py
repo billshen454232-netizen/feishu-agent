@@ -27,7 +27,7 @@ from .operation_message import mask_sensitive_operation_data
 from .muliu_routing import MuliuPlanRouteResolver, MuliuRouteSnapshot, MuliuRoutingError
 from .server_manager import ROUTE_API, ROUTES, ServerManagerClient, ServerManagerStepRunner, translate
 from .baye_check import BayeCheckCoordinator, BayeCheckError, BayeCheckSubmitUnknown
-from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY
+from .muliu_script_catalog import BACKEND_BAYE_CHECK, BACKEND_GMT_SEASON, BACKEND_GMT_TAB, BACKEND_GVG_CHANGE, BACKEND_GVG_QUERY, BACKEND_MULIU
 from .gmt_season import GMT_SEASON_PATH, GmtSeasonClient, SeasonRequest, is_gmt_season_apply
 from .gmt_server_tab import GMT_TAB_PATH, GmtClient, GmtError, GmtResultUnknown, PAGE as GMT_PAGE, QUERY as GMT_QUERY
 from .gvg_connection import GvgChangeStore, GvgQueryError, WeeklyGvgChange, WeeklyGvgScope, list_weekly_gvg
@@ -386,7 +386,7 @@ class MuliuWorker:
                 raise MuliuPlanError("GMT 战区赛季缺少受控 Worker 后端")
             # Dedicated backends are independently validated by the resolver.
             routed_config = (muliu_config_for_route(self._config.muliu, local_snapshot.region, local_snapshot.identifier)
-                             if "" in backends or BACKEND_BAYE_CHECK in backends else None)
+                             if "" in backends or BACKEND_BAYE_CHECK in backends or BACKEND_MULIU in backends else None)
         except (ConfigError, MuliuPlanError, MuliuRoutingError, ValueError) as exc:
             if lost.is_set():
                 return

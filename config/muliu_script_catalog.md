@@ -420,7 +420,9 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 - GVG 停服自动按拓扑先停关联游戏服，再停所选 GVG。AI 对停服和起服分别生成 `["preview-stop", "<scope>"]` 和 `["preview-start", "<scope>"]`，两种都沿用相应地区的拓扑路径和路由。
 - 用户要求重启（如「关掉连着的游戏服，重启 Weekly GVG 中心服」）时，AI 按顺序为同一组 GVG 生成这两个预检步骤。系统会把起服预检调整为停服后的场景，展示两个批次的确认卡。执行器核实停服成功后才启动 GVG。停下的普通游戏服另行起服。`preview-start-after-stop`、`stop` 和 `start` 是系统参数，由模型之外的流程生成。
 - **分步发送**：GVG 启停不可和模式 F `starttime` 修改开服时间或普通服启停（如重启 2016）混在同一条消息。按顺序逐条发送，按提示确认并等待当前操作完成后再发下一条。例如「关闭国服 weekly gvg」→「2022 服开服时间设置为当前时间」→「启动国服 weekly gvg」→ 另发「启动 2016 服」。
-- **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」「恢复 GVG 变更单 <单号>」「海外 DEV GVG 只保留 5000 的连接配置」「恢复海外 DEV GVG 变更单 <单号>」。两区也支持单服「海外 DEV GVG 连接 5000」「海外 DEV GVG 断开 5000」，仅限 nil 与本区 4 互换。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型仅能规划连接配置的 `list` 查询。`preview-connect`、`preview-disconnect`、`preview-keep`、`preview-restore` 和 `apply` 都由系统生成。配置改动检测 game 停服状态，不自动启停进程。
+- **配置变更入口**：「国服 Weekly GVG 只保留 2016 的连接配置」「恢复 GVG 变更单 <单号>」「海外 DEV GVG 只保留 5000 的连接配置」「恢复海外 DEV GVG 变更单 <单号>」。两区也支持单服「海外 DEV GVG 连接 5000」「海外 DEV GVG 断开 5000」，仅限 nil 与本区 4 互换。由 Gateway 直接解析请求，Worker 只读预检后生成确认卡。模型仅能规划连接配置的 `list` 查询。`preview-connect`、`preview-disconnect`、`preview-keep`、`preview-disconnect-all`、`preview-restore` 和 `apply` 都由系统生成。配置写入前核对文件摘要，写后回读，最多 20 台，游戏服重启后加载新配置，不要求修改前先停服。
+- **批量置 nil**：支持「把海外连接 GVG 4 的游戏服配置全部置 nil」「断开所有连接海外 DEV GVG 的游戏服」「批量全部置 nil，排除 5000、5001」等写法，也支持国服 Weekly GVG。只扫描本区登记的普通游戏服中当前指向中心 4 的配置，排除项必须属于同区登记普通服，中心节点不在扫描范围内，仍复用变更快照和按单恢复。
+- **海外 DEV GVG 保底直启停**：明确带「强制」的「强制重启/强制关闭/强制启动 海外 DEV GVG 4」只生成海外固定 `devgvg` 合同，跳过拓扑扫描，必须由原请求人确认。强制重启严格先停后启，期间不关闭关联游戏服，关联服会短暂报错断连。
 
 ### 模式 S：查询或修改测试服的 GMT 选服页签
 
@@ -543,6 +545,26 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
       },
       "runner": "bash",
       "risk": "write"
+    },
+    {
+      "name": "shutdown-overseas-devgvg",
+      "path": "/home/serverGeneralScript/shutdown",
+      "args": ["devgvg"],
+      "variables": {},
+      "runner": "bash",
+      "risk": "write",
+      "route_scopes": ["overseas"],
+      "backend": "muliu"
+    },
+    {
+      "name": "start-overseas-devgvg",
+      "path": "/home/serverGeneralScript/start",
+      "args": ["devgvg"],
+      "variables": {},
+      "runner": "bash",
+      "risk": "write",
+      "route_scopes": ["overseas"],
+      "backend": "muliu"
     },
     {
       "name": "shutdown-mode",
@@ -1162,6 +1184,20 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
       "args": ["{mode}", "weeklygvg", "{server_id}"],
       "variables": {"mode": "preview-connect|preview-disconnect", "server_id": "[0-9]{3,8}"},
       "runner": "bash", "risk": "read", "route_scopes": ["cn"], "backend": "gvg_query"
+    },
+    {
+      "name": "preview-weekly-gvg-disconnect-all",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["preview-disconnect-all", "weeklygvg", "{exclude_server_ids}"],
+      "variables": {"exclude_server_ids": "none|[0-9]{3,8}(?:,[0-9]{3,8}){0,19}"},
+      "runner": "bash", "risk": "read", "route_scopes": ["cn"], "backend": "gvg_query"
+    },
+    {
+      "name": "preview-overseas-gvg-disconnect-all",
+      "path": "/home/serverGeneralScript/_bot/gvg_connection",
+      "args": ["preview-disconnect-all", "overseas_devgvg", "{exclude_server_ids}"],
+      "variables": {"exclude_server_ids": "none|[0-9]{3,8}(?:,[0-9]{3,8}){0,19}"},
+      "runner": "bash", "risk": "read", "route_scopes": ["overseas"], "backend": "gvg_query"
     },
     {
       "name": "preview-overseas-gvg-switch",
