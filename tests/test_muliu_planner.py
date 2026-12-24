@@ -1089,6 +1089,7 @@ def assert_named_prompt(prompt):
 @pytest.mark.parametrize('text, target, stages, durations, expected', [
     ('把海外 6010 的匹配期时长改为 10 分钟，公示期改为 5 分钟', 6010, [6, 7], ['10 分钟', '5 分钟'], ['600', '300']),
     ('海外 601001 战区结算预告期改为 2 天', 601001, [3], ['2 天'], ['172800']),
+    ('海外 601001 匹配期改成一天', 601001, [6], ['一天'], ['86400']),
     ('海外 601001 关服时长改为 0 秒，跨服组队期改为 1d10h30m', 601001, [8, 5], [0, '1d10h30m'], ['0', '124200']),
 ])
 async def test_named_duration_preview_with_folded_catalog(production_catalog, text, target, stages, durations, expected):

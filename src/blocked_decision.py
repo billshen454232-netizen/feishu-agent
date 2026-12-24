@@ -22,7 +22,7 @@ class BlockCode(str, Enum):
 _FIELDS = {
     'server_id': '服号', 'source_server_id': '来源服号', 'target_server_id': '目标服号',
     'first_target_server_id': '第一目标服号', 'second_target_server_id': '第二目标服号',
-    'season': '赛季', 'scenario': '剧本', 'timestamp': '具体日期和时间', 'scope': '区域和环境',
+    'season': '赛季', 'scenario': '剧本', 'timestamp': '具体日期和时间', 'duration': '阶段时长', 'scope': '区域和环境',
 }
 
 
@@ -75,10 +75,16 @@ def _missing_fields(reason: str, grounded: bool) -> tuple[str, ...]:
         return tuple(key for key in match[1].split(', ') if key in _FIELDS)
     if '时间无法确定性换算' in reason:
         return ('timestamp',)
-    need = re.search(r'(?:缺少|缺失|缺了|还缺|补充|提供|未指定|未提供|请给出|需要填写)([^。；\n]*)', reason)
+    if '时长无法确定性换算' in reason:
+        return ('duration',)
+    need = re.search(r'(?:缺少|缺失|缺了|还缺|补充|提供|未指定|未提供|请给出|需要填写|请说明|请确认)([^。；\n]*)', reason)
     if not need:
         return ()
-    fields = {'season': r'(?<!下)赛季', 'scenario': '剧本', 'timestamp': '时间|时刻|几点', 'scope': '区域|地区|环境'}
+    fields = {
+        'season': r'(?<!下)赛季', 'scenario': '剧本', 'timestamp': '时间|时刻|几点',
+        'duration': '时长|持续时间',
+        'scope': r'区域|地区|环境|国服还是海外|海外还是国服|是否(?:为|属于)?(?:国服|海外)|哪(?:个|一)?区',
+    }
     if not grounded:
         fields['server_id'] = '服号|服务器编号|服务器ID'
     return tuple(k for k, pattern in fields.items() if re.search(pattern, need[1], re.I))
@@ -103,7 +109,8 @@ def classify_block(kind: str, reason: str, text: str, grounding: AssetGrounding 
     if kind == 'MuliuRoutingError' and '单独发起' in reason:
         return BlockedDecision(BlockCode.BLOCK_DISALLOWED_COMBO, combo='standalone')
     missing = _missing_fields(reason, bool(targets))
-    if missing and (kind in ('clarify', 'reject') or 'params 键不匹配' in reason or '时间无法确定性换算' in reason):
+    if missing and (kind in ('clarify', 'reject') or 'params 键不匹配' in reason
+                    or '时间无法确定性换算' in reason or '时长无法确定性换算' in reason):
         return BlockedDecision(BlockCode.BLOCK_MISSING_PARAM, missing_fields=missing)
     if kind == 'clarify':
         return BlockedDecision(BlockCode.BLOCK_CLARIFY)
