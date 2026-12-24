@@ -1915,7 +1915,12 @@ class MessageJobProcessor:
                 grounding = AssetGrounding.build(assets, text)
             except ServerEnvironmentsError:
                 pass  # Do not infer missing assets from an unavailable registry.
-        decision = classify_block(kind, str(reason), text, grounding,
+        # Keep the full generation trace for audit, but render only the last
+        # validation failure, never the model output or a previous repair error.
+        detail = str(reason)
+        if isinstance(reason, MuliuPlanGenerationError) and reason.validation_errors:
+            detail = reason.validation_errors[-1] or detail
+        decision = classify_block(kind, detail, text, grounding,
                                   unknown_ids=getattr(reason, 'unknown_ids', ()),
                                   cross_region=getattr(reason, 'cross_region', False))
         logger.info('operation blocked block_kind=%s block_code=%s template_source=%s',

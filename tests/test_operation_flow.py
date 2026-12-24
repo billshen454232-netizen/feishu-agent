@@ -32,7 +32,7 @@ from src.muliu_executor import (
 from src.hotfix_thresholds import ThresholdStore
 from src.muliu_firewall import MuliuFirewall
 from src.muliu_intent import MuliuIntentRouter
-from src.muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep
+from src.muliu_plan import MuliuPlan, MuliuPlanKind, MuliuStep, parse_plan
 from src.muliu_planner import MuliuPlanGeneration, MuliuPlanGenerationError, MuliuPlanner
 from src.muliu_routing import MuliuPlanRouteResolver
 from src.muliu_script_catalog import MuliuScriptCatalog, parse_call_contracts
@@ -351,6 +351,52 @@ async def test_clear_2019_then_start_is_one_confirmed_ordered_plan(tmp_path):
     await processor.process_card_action(**click)
     await asyncio.sleep(0)
     assert len(executor.plans) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fallback, explicit', [(False, False), (False, True), (True, True)])
+async def test_overseas_6020_clear_config_start_one_group_card(tmp_path, fallback, explicit):
+    text = '海外6020清档，改成 5赛季10剧本，起服'
+    store = MessageJobStore(tmp_path / 'jobs.sqlite3')
+    store.initialize()
+    store.create_if_new('om_plan', 'evt', 'oc_group', 'ou_user', text, chat_type='group')
+    routes = production_route_resolver()
+    catalog = MuliuScriptCatalog(Path(__file__).parents[1] / 'config' / 'muliu_script_catalog.md')
+    names = ['clear-server', 'modify-game-config', 'start-server']
+    steps = [dict(contract=name, params=dict(server_id='6020'), description=name) for name in names]
+    steps[1]['params'].update(season='5', scenario='10')
+    operation = dict(kind='operation', summary=text, steps=steps)
+    if explicit:
+        operation['route_scope'] = 'overseas'
+    prompts = []
+
+    class AI:
+        async def generate(self, history, prompt):
+            prompts.append(prompt)
+            if fallback and len(prompts) == 1:
+                return json.dumps(dict(kind='clarify', summary='请确认修改的是本服配置还是页签', steps=[]))
+            return json.dumps(operation)
+
+    planner = MuliuPlanner(AI(), catalog, 10, enable_catalog_folding=True, catalog_fold_top_k=1,
+                           environment_source=routes.assets)
+    config = make_config(runtime=RuntimeConfig(role='gateway'))
+    feishu = FakeFeishuClient()
+    processor = MessageJobProcessor(config, store, ConversationStore(4), None, feishu,
+                                    operation_planner=planner, muliu_firewall=production_firewall(config),
+                                    route_resolver=routes)
+    await processor.process_one('om_plan')
+    job = store.get('om_plan')
+    assert len(prompts) == 2 + int(fallback) and '全部已登记模式总览' in prompts[0]
+    assert all('D→E→C' in p and 'modify-game-config' in p for p in prompts)
+    if fallback:
+        assert catalog.read() in prompts[1]
+    assert job.status == 'awaiting_confirmation' and job.route_region == 'overseas'
+    assert len(feishu.cards) == 1 and job.confirmation_token and 'route-overseas' in str(feishu.cards)
+    assert store.claim_next_worker_job('worker') is None
+    plan = parse_plan(job.plan_json)
+    contracts = catalog.read_call_contracts()
+    assert [contracts.match_contract_name(step) for step in plan.steps] == names
+    assert plan.route_scope is None and [s.args for s in plan.steps] == [['6020'], ['6020', '5', '10'], ['6020']]
 
 
 @pytest.mark.asyncio
@@ -730,7 +776,7 @@ async def test_external_operation_reject_still_shows_contract_rejection(tmp_path
 
     assert store.get("om_reject").status == "done"
     assert script_knowledge.queries == []
-    assert feishu.replies == [("om_reject", "❌ 未执行\n原因：请求中有操作未登记或不符合安全规则。请核对操作内容，或联系管理员确认支持范围。")]
+    assert feishu.replies == [("om_reject", "❌ 未执行\n原因：当前未登记列出所有剧本名称的查询能力。")]
 
 
 @pytest.mark.asyncio

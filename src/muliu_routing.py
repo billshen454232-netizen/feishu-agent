@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from .muliu_plan import MuliuPlan
@@ -48,6 +48,28 @@ class MuliuRouteSnapshot:
         return cls(region=region, label=label, identifier=identifier)  # type: ignore[arg-type]
 
 
+def _server_region(assets: ServerEnvironments, server_ids: tuple[str, ...], scope: str | None = None) -> str:
+    try:
+        region = assets.route_region_for_server_ids(server_ids)
+    except ServerEnvironmentsError as exc:
+        unknown = tuple(dict.fromkeys(s for s in server_ids if assets.region_for_server_id(s) is None))
+        raise MuliuRoutingError(
+            f"无法为已确认计划选择唯一 Worker 路由：{exc}", unknown_ids=unknown,
+            cross_region=bool(server_ids) and not unknown,
+        ) from exc
+    if scope is not None and scope != region:
+        raise MuliuRoutingError("指定区域与目标服登记区域不一致，请核对服号和区域。", cross_region=True)
+    return region
+
+
+def normalize_server_scope(plan: MuliuPlan, contracts: MuliuCallContracts, assets: ServerEnvironments) -> MuliuPlan:
+    """An ordinary plan's explicit scope is an assertion, never a routing authority."""
+    if plan.route_scope is None or not contracts.uses_ordinary_server_routing(plan):
+        return plan
+    _server_region(assets, contracts.extract_server_ids(plan), plan.route_scope)
+    return replace(plan, route_scope=None)
+
+
 class MuliuPlanRouteResolver:
     """Resolve target servers only through registered call-contract variables."""
 
@@ -65,6 +87,15 @@ class MuliuPlanRouteResolver:
 
     def resolve(self, plan: MuliuPlan) -> MuliuRouteSnapshot:
         try:
+            if not plan.steps:
+                raise MuliuRoutingError("计划未包含可路由的目标服号")
+            if plan.route_scope is not None and self._call_contracts.uses_ordinary_server_routing(plan):
+                # Validate the same unscoped wire plan the planner would persist.
+                normalized = replace(plan, route_scope=None)
+                self._call_contracts.validate(normalized)
+                server_ids = self._call_contracts.extract_server_ids(normalized)
+                region = _server_region(self.assets(), server_ids, plan.route_scope)
+                return MuliuRouteSnapshot.from_region(region)
             self._call_contracts.validate(plan)
             if any(step.path == GVG_TOPOLOGY_PATH for step in plan.steps):
                 name = plan.steps[0].args[1]
@@ -108,16 +139,8 @@ class MuliuPlanRouteResolver:
             if plan.route_scope is not None:
                 return MuliuRouteSnapshot.from_region(plan.route_scope)
 
-            environments = self.assets()
             server_ids = self._call_contracts.extract_server_ids(plan)
-            try:
-                region = environments.route_region_for_server_ids(server_ids)
-            except ServerEnvironmentsError as exc:
-                unknown = tuple(dict.fromkeys(s for s in server_ids if environments.region_for_server_id(s) is None))
-                raise MuliuRoutingError(
-                    f"无法为已确认计划选择唯一 Worker 路由：{exc}", unknown_ids=unknown,
-                    cross_region=bool(server_ids) and not unknown,
-                ) from exc
+            region = _server_region(self.assets(), server_ids)
         except MuliuRoutingError:
             raise
         except (ServerEnvironmentsError, ValueError) as exc:

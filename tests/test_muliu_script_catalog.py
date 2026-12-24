@@ -521,6 +521,20 @@ def production_contracts():
     return MuliuScriptCatalog(path).read_call_contracts()
 
 
+def test_ordinary_scope_never_grants_static_scoped_write(production_contracts):
+    step = MuliuStep(**production_contracts.compile_step('clear-server', {'server_id': '6020'}, '清档'))
+    plan = MuliuPlan('清档', [step], route_scope='overseas')
+    assert production_contracts.uses_ordinary_server_routing(plan)
+    assert not production_contracts.permits_route_scope(plan, 'overseas')
+    with pytest.raises(MuliuCallContractError):
+        production_contracts.validate(plan)  # No asset proof at this boundary.
+    center = MuliuStep(**production_contracts.compile_step('reset-overseas-gvg-start-time', {}, '还原'))
+    mixed = MuliuPlan('混合', [step, center], route_scope='overseas')
+    assert not production_contracts.uses_ordinary_server_routing(mixed)
+    with pytest.raises(MuliuCallContractError):
+        production_contracts.validate(mixed)
+
+
 @pytest.mark.parametrize("name, params, expected, route_scope", [
     ("merge-single-source-single-target",
      {"scenario": "4001", "target_server_id": 7011, "season": 1, "source_server_id": 7010},

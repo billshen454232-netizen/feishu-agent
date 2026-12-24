@@ -125,6 +125,12 @@ GMT 是游戏服管理后台。测试服在 GMT 中的选服页签归属由当�
 
 ### 模式 E：修改赛季、剧本或正式开服时间
 
+- 普通游戏服修改自身赛季、剧本用 `modify-game-config`，不是模式 S 的 GMT 选服页签，也不是模式 T 的战区赛季管理。仅在明确要求修改页签或战区配置时使用对应专用模式。
+- 例「海外 6020 清档，改成 5 赛季 10 剧本，起服」：按 **D → E → C** 生成同一份计划，整单群内确认一次。服号按资产登记选区，省略 `route_scope`；不要漏步、交换赛季和剧本或要求拆单。
+  1. `clear-server`，`params:{"server_id":"6020"}`，清档。
+  2. `modify-game-config`，`params:{"server_id":"6020","season":"5","scenario":"10"}`，修改本服赛季和剧本。
+  3. `start-server`，`params:{"server_id":"6020"}`，起服。
+
 - **精确脚本路径**：`/home/serverGeneralScript/modify_game_config.sh`
 - **赛季和剧本**：`["<server_id>", "<season>", "<scenario>"]`。匹配「把 5000 服改为赛季 3、剧本 2003」。三个参数均为独立的十进制数字字符串。
 - **正式开服时间**：`["<server_id>", "--formal-open-time", "<timestamp>"]`。匹配「改正式开服时间」「设置正式开服时间」「正式对外开放时间」或明确要求设置 `NSLG_OPEN_SERVER_TIME`，例如「改 5000 服正式开服时间为 2030 年 12 月 1 日 10 点」。时间沿用模式 F 的北京时间转换规则。脚本核对新值晚于 Debug 模拟开服时间后，备份并写入单个配置项，随后回读。

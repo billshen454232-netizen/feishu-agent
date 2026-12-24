@@ -333,6 +333,22 @@ def test_no_operation(sandbox, kind):
     assert [c['status'] for c in result['checks']] == ['pass'] + ['skip'] * 4
 
 
+@pytest.mark.parametrize('sid, scope', [('6020', 'cn'), ('2019', 'overseas')])
+def test_planner_scope_conflict_is_a_safe_simulation_error(sandbox, sid, scope):
+    client, answer, _ = sandbox
+    answer.return_value = json.dumps(dict(kind='operation', summary='起服', route_scope=scope, steps=[
+        dict(contract='start-server', params={'server_id': sid}, description='起服'),
+    ]))
+    response = client.post(URL, json={'text': f'{sid}起服'}, headers=_headers('viewer'))
+    assert response.status_code == 200
+    result = response.json()
+    assert result['kind'] == 'error' and result['route'] is None and not result['steps']
+    assert result['summary'] == '指定区域与目标服登记区域不一致，请核对服号和区域。'
+    assert [c['status'] for c in result['checks']] == ['fail'] + ['skip'] * 4
+    assert result['checks'][0]['detail'] == result['summary']
+    answer.assert_awaited_once()
+
+
 @pytest.mark.parametrize('gate', ['planner', 'firewall', 'route'])
 def test_rejected_gate(sandbox, monkeypatch, gate):
     _, answer, routes = sandbox

@@ -482,6 +482,14 @@ class MuliuCallContracts:
             server_ids.extend(step_server_ids)
         return tuple(server_ids)
 
+    def uses_ordinary_server_routing(self, plan: MuliuPlan) -> bool:
+        """Exclude all dedicated backends and range contracts, even in mixed plans."""
+        for index, step in enumerate(plan.steps, 1):
+            contract = self._matching_contract(step, index)
+            if contract.backend or contract.route_scopes or step.path == GVG_TOPOLOGY_PATH:
+                return False
+        return bool(plan.steps)
+
     def permits_route_scope(self, plan: MuliuPlan, route_scope: str) -> bool:
         """Return whether every exact plan step allows this closed range route."""
         if route_scope not in {"cn", "overseas"}:

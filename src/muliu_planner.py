@@ -18,6 +18,7 @@ from .asset_grounding import AssetGrounding
 from .planner_lookup import LOOKUP_RULE, lookup_object, run_lookup
 from .server_environments import ServerEnvironments, ServerEnvironmentsError
 from .muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, MuliuStep, parse_plan
+from .muliu_routing import normalize_server_scope
 from .muliu_script_catalog import (
     MuliuCallContractError,
     MuliuCallContracts,
@@ -40,6 +41,7 @@ _NAMED_STEP_RULES = """- 每个 operation 步骤只允许 `contract`、`params`�
 - 海外 GMT 战区赛季使用模式 T，须单步并指定 `route_scope:"overseas"`。修改仅生成对应 preview，查询生成 query，apply 仅系统生成。`season_start_time` 保留用户给出的东八区时间文本（如“明天10点”），系统负责转换。仅前置配置单改一项时另一项填 `none`。
 - 模式 T 修改结算阶段时长用 `preview-overseas-season-durations`，不是匹配服务器、关服或修改预告开始时间。仅阶段 1 期间可改 2=锁名额预告期、3=结算预告期、4=本服组队期、5=跨服组队期、6=匹配期、7=公示期、8=关服期。只填指定项，`stage_id` 与 `duration` 用对应数组，时长原样保留，禁止心算秒数。如 `{"target_id":"6010","stage_id":["6","7"],"duration":["10 分钟","5 分钟"]}`。
 - 模式 T 的 `target_id` 若为海外战区号（如 501201、600001），不要求登记在普通测试服资产表中。只要未登记为国服（cn），初判、语义复核和修复均不得仅因未在受控资产表登记而 reject 或 clarify；参数齐全时按模式 T 生成 preview/query，由海外 Worker 直连 GMT 实时核验战区归属与成员合法性。普通游戏服号仍须登记，匹配的 `next_server_id` 必须已登记为海外普通服。
+- 普通游戏服修改自身赛季、剧本用模式 E `modify-game-config`，不是模式 S 的 GMT 页签或模式 T 的战区赛季。例「海外6020清档，改成5赛季10剧本，起服」按 D→E→C 保留 `clear-server` → `modify-game-config` → `start-server`，三步同服，整单确认。中间步骤填 `{"server_id":"6020","season":"5","scenario":"10"}`。普通服按资产选区，省略 `route_scope`。
 - 普通变量填非空字符串或数字；声明在 `repeat` 段内的变量填非空数组，多变量数组必须等长并按索引对应；固定槽仍填单个值。
 - 唯一例外：模式 T 匹配下赛季服务器只需目标战区/服号和下赛季目标服号，剧本号可省略。例「给海外战区 501201 匹配下赛季服务器 5013」直接生成 `preview-overseas-season-match`，`params` 为 `{"target_id":"501201","next_server_id":["5013"]}`。省略 `scenario_id` 等同 `auto`，由海外 Worker 预检自动读取战区已配置的唯一开放剧本，初判、复核和修复不得追问赛季或剧本，不得猜号。用户显式给出剧本号时原样传 `scenario_id` 数组，一个共用或逐服一一对应。
 - 给 `{timestamp}` 填日期时间时不要自己换算 Unix 秒；填写北京时间（例如“2026.11.7 10点”写 `2026-11-07T10:00`，“下午3点”写 `15:00`；未写年份用当前年份），或保留明确的相对时间（如“今天 18:00”）。用户直接给出数字时间戳时原样填写；未说具体几点时返回 `clarify`。"""
@@ -253,9 +255,12 @@ class MuliuPlanner:
         first: MuliuPlanGeneration | MuliuPlanGenerationError
         try:
             first = await run(folded.catalog_text, folded.selected_modes)
-            if first.plan.kind is not MuliuPlanKind.REJECT:
+            if first.plan.kind is MuliuPlanKind.CLARIFY and 'lookup' not in first.response_stages:
+                reason = "clarify"
+            elif first.plan.kind is MuliuPlanKind.REJECT:
+                reason = "reject"
+            else:
                 return first
-            reason = "reject"
         except MuliuPlanGenerationError as error:
             if 'lookup' in error.response_stages:
                 raise
@@ -290,10 +295,11 @@ class MuliuPlanner:
         final_only = '\n只返回终态决策，禁止再次返回 lookup。\n'
         context = facts + final_only + prompt_catalog
         initial = context if fallback else facts + '\n' + LOOKUP_RULE + '\n' + prompt_catalog
+        assets = trace.grounding.assets if trace.grounding else None
         raw = await self._generate(self._build_prompt(user_text, initial))
         request = lookup_object(raw)
         if request is None:
-            return await self._finish_pass(raw, user_text, context, call_contracts)
+            return await self._finish_pass(raw, user_text, context, call_contracts, assets)
         try:
             if fallback:
                 raise ValueError('全量回退禁止检索')
@@ -314,7 +320,7 @@ class MuliuPlanner:
             raise MuliuPlanGenerationError(error, raw_responses=(raw, response), validation_errors=(None, error),
                                            response_stages=('lookup', 'lookup'), repair_attempts=0)
         try:
-            terminal = await self._finish_pass(response, user_text, context, call_contracts)
+            terminal = await self._finish_pass(response, user_text, context, call_contracts, assets)
         except MuliuPlanGenerationError as exc:
             exc.raw_responses = (raw,) + exc.raw_responses
             exc.response_stages = ('lookup',) + exc.response_stages
@@ -325,14 +331,16 @@ class MuliuPlanner:
                        validation_errors=(None,) + terminal.validation_errors)
 
     async def _finish_pass(self, raw_plan: str, user_text: str, prompt_catalog: str,
-                           call_contracts: MuliuCallContracts) -> MuliuPlanGeneration:
+                           call_contracts: MuliuCallContracts, assets: ServerEnvironments | None) -> MuliuPlanGeneration:
         try:
-            plan, normalized_single_step = self._parse_and_validate_contract(raw_plan, call_contracts, user_text=user_text)
+            plan, normalized_single_step = self._parse_and_validate_contract(
+                raw_plan, call_contracts, user_text=user_text, assets=assets,
+            )
         except MuliuPlanError as first_error:
             _record_stage("initial", str(first_error))
             return await self._repair_invalid_plan(
                 user_text=user_text, script_catalog=prompt_catalog, call_contracts=call_contracts,
-                invalid_response=raw_plan, first_error=first_error,
+                invalid_response=raw_plan, first_error=first_error, assets=assets,
             )
         _record_stage("initial")
         if plan.kind is MuliuPlanKind.CLARIFY:
@@ -342,7 +350,7 @@ class MuliuPlanner:
             )
         return await self._review_valid_plan(
             user_text=user_text, script_catalog=prompt_catalog, call_contracts=call_contracts,
-            candidate_plan=plan, candidate_response=raw_plan,
+            candidate_plan=plan, candidate_response=raw_plan, assets=assets,
             normalized_single_step=normalized_single_step, candidate_stage="initial",
         )
 
@@ -368,6 +376,7 @@ class MuliuPlanner:
         candidate_response: str,
         normalized_single_step: bool,
         candidate_stage: str,
+        assets: ServerEnvironments | None,
     ) -> MuliuPlanGeneration:
         review_prompt = self._build_semantic_review_prompt(
             user_text=user_text,
@@ -380,7 +389,7 @@ class MuliuPlanner:
             reviewed_plan, reviewed_normalized = self._parse_and_validate_contract(
                 reviewed_response,
                 call_contracts,
-                user_text=user_text,
+                user_text=user_text, assets=assets,
             )
         except MuliuPlanError as first_error:
             _record_stage("semantic_review", str(first_error))
@@ -392,7 +401,7 @@ class MuliuPlanner:
                 candidate_response=candidate_response,
                 candidate_stage=candidate_stage,
                 candidate_normalized=normalized_single_step,
-                invalid_response=reviewed_response,
+                invalid_response=reviewed_response, assets=assets,
                 first_error=first_error,
             )
 
@@ -447,6 +456,7 @@ class MuliuPlanner:
         candidate_response: str,
         candidate_stage: str,
         candidate_normalized: bool,
+        assets: ServerEnvironments | None,
         invalid_response: str,
         first_error: MuliuPlanError,
     ) -> MuliuPlanGeneration:
@@ -473,7 +483,7 @@ class MuliuPlanner:
                 plan, normalized_single_step = self._parse_and_validate_contract(
                     latest_response,
                     call_contracts,
-                    user_text=user_text,
+                    user_text=user_text, assets=assets,
                 )
                 validation_errors.append(None)
                 normalized_single_step = candidate_normalized or normalized_single_step
@@ -511,6 +521,7 @@ class MuliuPlanner:
     async def _repair_invalid_plan(
         self,
         user_text: str,
+        assets: ServerEnvironments | None,
         script_catalog: str,
         call_contracts: MuliuCallContracts,
         invalid_response: str,
@@ -539,7 +550,7 @@ class MuliuPlanner:
                 plan, normalized_single_step = self._parse_and_validate_contract(
                     latest_response,
                     call_contracts,
-                    user_text=user_text,
+                    user_text=user_text, assets=assets,
                 )
             except MuliuPlanError as error:
                 latest_error = error
@@ -567,7 +578,7 @@ class MuliuPlanner:
                     candidate_plan=plan,
                     candidate_response=latest_response,
                     normalized_single_step=normalized_single_step,
-                    candidate_stage="initial_repair",
+                    candidate_stage="initial_repair", assets=assets,
                 )
             except MuliuPlanGenerationError as error:
                 raise MuliuPlanGenerationError(
@@ -606,6 +617,7 @@ class MuliuPlanner:
         call_contracts: MuliuCallContracts,
         *,
         user_text: str = "",
+        assets: ServerEnvironments | None = None,
     ) -> tuple[MuliuPlan, bool]:
         raw_plan, normalized_single_step, declared_contract_names = self._compile_model_steps(raw_plan, call_contracts)
         plan = parse_plan(raw_plan, max_steps=self._max_steps, allow_legacy_kind=False)
@@ -621,6 +633,9 @@ class MuliuPlanner:
                 plan = parse_plan(json.dumps(preview), max_steps=self._max_steps, allow_legacy_kind=False)
                 declared_contract_names = {0: name}
         plan = convert_time_arguments(plan, call_contracts)
+        # A scope conflict must not enter model repair or catalog fallback.
+        if assets is not None:
+            plan = normalize_server_scope(plan, call_contracts, assets)
         call_contracts.validate(plan)
         names = [call_contracts.match_contract_name(step, index) for index, step in enumerate(plan.steps, 1)]
         for index, declared_name in declared_contract_names.items():

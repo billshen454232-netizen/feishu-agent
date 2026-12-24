@@ -8,6 +8,8 @@ import pytest
 from src.muliu_catalog_index import CatalogRecallHintStore
 from src.muliu_plan import MuliuPlan, MuliuPlanError, MuliuPlanKind, MuliuStep
 from src.muliu_planner import MuliuPlanGenerationError, MuliuPlanner, convert_time_arguments
+from src.muliu_routing import MuliuRoutingError
+from src.server_environments import ServerEnvironments
 from src.muliu_script_catalog import (
     MuliuCallContract, MuliuCallContractError, MuliuCallContracts, MuliuScriptCatalog, parse_call_contracts,
 )
@@ -104,11 +106,11 @@ def assert_trace(trace, responses, stages, attempts):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['operation', 'clarify', 'knowledge', 'team_kb'])
+@pytest.mark.parametrize('kind', ['operation', 'knowledge', 'team_kb'])
 async def test_folded_pass_uses_full_contracts_without_fallback(kind):
     # The patch contract is deliberately outside the recalled shutdown section.
     raw = VALID_PATCH_PLAN if kind == 'operation' else decision(kind)
-    responses = [raw] if kind == 'clarify' else [raw, raw]
+    responses = [raw, raw]
     ai = FakeAIClient(responses)
     catalog = SingleReadCatalog()
     planner = MuliuPlanner(ai, catalog, 10, enable_catalog_folding=True, catalog_fold_top_k=1)
@@ -146,6 +148,38 @@ async def test_folded_fallback_shares_snapshot_and_expands_once(rejected):
     assert all('全部已登记模式总览' in prompt for _, prompt in ai.prompts[:2])
     assert all(catalog.text in prompt for _, prompt in ai.prompts[2:])
     assert [bool(x) for x in result.validation_errors] == [not rejected, not rejected, True, False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('repair', [False, True])
+@pytest.mark.parametrize('success', [False, True])
+async def test_folded_clarify_retries_once_without_reviewing_clarifications(repair, success):
+    first = (['invalid'] if repair else []) + [decision('clarify')]
+    final = [VALID_PATCH_PLAN] * 2 if success else [decision('clarify').replace('example', '请确认目标')]
+    ai = FakeAIClient(first + final)
+    catalog = SingleReadCatalog()
+    store = CatalogRecallHintStore(':memory:')
+    planner = MuliuPlanner(ai, catalog, 10, enable_catalog_folding=True, catalog_fold_top_k=1,
+                           recall_hint_store=store)
+    result = await planner.create_plan_with_trace('关服')
+    stages = ['initial'] + (['initial_repair'] if repair else []) + ['full_fallback_initial']
+    if success:
+        stages.append('full_fallback_semantic_review')
+        assert result.plan.kind is MuliuPlanKind.OPERATION and store.list_hints()[0]['target_modes'] == ['H']
+    else:
+        assert result.plan.kind is MuliuPlanKind.CLARIFY and result.plan.summary == '请确认目标'
+        assert not store.list_hints()
+    assert_trace(result, first + final, stages, int(repair))
+    assert '全部已登记模式总览' in ai.prompts[0][1] and catalog.text in ai.prompts[len(first)][1]
+
+
+@pytest.mark.asyncio
+async def test_lookup_clarify_does_not_retry_even_when_folded():
+    lookup = json.dumps(dict(kind='lookup', summary='核对', requests=[dict(tool='load_modes', mode_ids=['D'])]))
+    responses = [lookup, decision('clarify')]
+    planner = MuliuPlanner(FakeAIClient(responses), SingleReadCatalog(), 10, enable_catalog_folding=True)
+    result = await planner.create_plan_with_trace('清档')
+    assert_trace(result, responses, ['lookup', 'initial'], 0)
 
 
 @pytest.mark.asyncio
@@ -1217,6 +1251,32 @@ async def test_named_merge_review_shows_bindings_and_can_correct_swapped_labels(
     for _, prompt in ai.prompts:
         assert request in prompt
         assert_named_prompt(prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sid, scope', [('2019', 'cn'), ('6020', 'overseas')])
+async def test_server_scope_checked_on_initial_and_review_repairs(production_catalog, sid, scope):
+    assets = ServerEnvironments.load(Path(__file__).parents[1] / 'config/server_environments.json')
+    raw = operation_steps([named_step('start-server', {'server_id': sid})], route_scope=scope)
+    ai = FakeAIClient(['invalid', raw, 'invalid', raw])
+    result = await MuliuPlanner(ai, production_catalog, 10, environment_source=assets).create_plan_with_trace(sid + '起服')
+    assert result.plan.route_scope is None and result.plan.steps[0].args == [sid]
+    assert result.repair_attempts == 2 and 'route_scope' not in review_candidate(ai.prompts[2][1])
+    with pytest.raises(MuliuPlanGenerationError):
+        await MuliuPlanner(FakeAIClient([raw]), production_catalog, 10, plan_repair_attempts=0).create_plan(sid + '起服')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sid, scope', [('2019', 'overseas'), ('6020', 'cn'), ('9999', 'overseas')])
+async def test_conflicting_server_scope_cannot_be_repaired_away(production_catalog, sid, scope):
+    assets = ServerEnvironments.load(Path(__file__).parents[1] / 'config/server_environments.json')
+    ai = FakeAIClient([operation_steps([named_step('start-server', {'server_id': sid})], route_scope=scope)])
+    planner = MuliuPlanner(ai, production_catalog, 10, environment_source=assets, enable_catalog_folding=True)
+    with pytest.raises(MuliuRoutingError) as caught:
+        await planner.create_plan(sid + '起服')
+    assert caught.value.cross_region == (sid != '9999')
+    assert caught.value.unknown_ids == (('9999',) if sid == '9999' else ())
+    assert len(ai.prompts) == 1
 
 
 @pytest.mark.asyncio

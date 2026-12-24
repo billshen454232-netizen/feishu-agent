@@ -172,6 +172,39 @@ async def test_route_facts_and_lookup_logged_without_exposing_internals(blocked_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind,code,reason', [
+    ('clarify', 'CLARIFY', '请确认是修改本服赛季和剧本，还是切换 GMT 页签？'),
+    ('reject', 'UNSUPPORTED_ACTION', '本服配置与页签修改不能同单。'),
+    ('plan', 'PLAN_ERROR', '目标服号与剧本的组合不得重复。'),
+    ('generation', 'PLAN_ERROR', '双目标合服的来源服与两个目标服必须互不相同。'),
+])
+async def test_safe_block_reason_and_audit(blocked_worker, caplog, kind, code, reason):
+    private = ' contract route_scope schema JSON /etc/private Bearer client-secret\nTraceback: C:\\private\\bad.py'
+    if kind == 'generation':
+        result = MuliuPlanGenerationError('模型返回格式错误', raw_responses=('internal', 'internal'),
+            validation_errors=('先前错误不应外显', reason + private), repair_attempts=1)
+    elif kind == 'plan':
+        result = MuliuPlanError(reason + private)
+    else:
+        result = MuliuPlanGeneration(MuliuPlan(reason + private, [], MuliuPlanKind(kind)), ())
+    processor, store, feishu, ai, queue, audit = blocked_worker(result, text='海外6020清档，改成 5赛季10剧本，起服')
+    await processor.process_one('om_blocked')
+    _assert_blocked_done(store, feishu, queue, audit, format_rejection(reason))
+    assert audit[0].block_code == 'BLOCK_' + code and audit[0].template_source == 'sanitized_reason'
+    assert not ai.calls and not store.get('om_blocked').confirmation_token
+    assert 'client-secret' not in caplog.text and 'user-secret' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_scope_conflict_explains_mismatch_not_mixed_request(blocked_worker):
+    error = MuliuRoutingError('指定区域与目标服登记区域不一致，请核对服号和区域。', cross_region=True)
+    processor, store, feishu, _, queue, audit = blocked_worker(error, text='海外6020起服')
+    await processor.process_one('om_blocked')
+    _assert_blocked_done(store, feishu, queue, audit, format_rejection(str(error)))
+    assert audit[0].block_code == 'BLOCK_CROSS_REGION'
+
+
+@pytest.mark.asyncio
 async def test_blocked_guidance_defaults_to_no_extra_ai_call(blocked_worker, caplog):
     reason = "请提供服号"
     decision = MuliuPlanGeneration(MuliuPlan(reason, [], MuliuPlanKind.CLARIFY), ())
